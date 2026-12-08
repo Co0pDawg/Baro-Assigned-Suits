@@ -2,8 +2,9 @@
 -- When a bot searches for diving gear (AIObjectiveGetItem with IsFindDivingGearSubObjective), the mod scans the
 -- sub's suits once and picks a starting tier: the bot's own suit, else unassigned suits, else other crew members'
 -- suits. CheckItem then rejects suits below the current tier. If the search ends with no usable candidate (none
--- found, or every one unreachable), the tier drops to the next one that has suits and the search restarts.
--- Inside a tier, vanilla's own priorities decide. Masks and other gear are never touched.
+-- found, or every one unreachable) and the tier gate rejected a suit in that pass, the tier drops to the next one
+-- that has suits and the search restarts. When the gate rejected nothing (a mask search, say), vanilla gives up as
+-- usual. Inside a tier, vanilla's own priorities decide. Masks and other gear are never touched.
 
 local AI = {}
 
@@ -14,7 +15,8 @@ AI.TIERS = { "own", "unassigned", "other" } -- best first
 local TIER_RANK = { own = 3, unassigned = 2, other = 1 }
 
 -- Per-bot search state, keyed by the bot's entity ID:
--- { objective = AIObjectiveGetItem, tier = "own"|"unassigned"|"other"|nil, available = {...}, abandon_delay = n }
+-- { objective = AIObjectiveGetItem, tier = "own"|"unassigned"|"other"|nil, available = {...}, abandon_delay = n,
+--   rejected = true when the tier gate rejected a suit in the current search pass }
 -- tier nil means the sub has no usable suit for this search, and the mod leaves it alone.
 AI.state = {}
 
@@ -108,16 +110,21 @@ function AI.scan_available(items, bot, ownership)
 end
 
 -- Starts (or keeps) the state for this bot's search. items is the sub's item list, the one vanilla searches.
+-- A pass that starts over (currentSearchIndex 0) forgets the previous pass's rejections.
 function AI.begin_search(objective, bot, items, ownership)
     local id = bot.ID
     local entry = AI.state[id]
-    if entry ~= nil and entry.objective == objective then return entry end
+    if entry ~= nil and entry.objective == objective then
+        if try_call(function() return objective.currentSearchIndex end) == 0 then entry.rejected = false end
+        return entry
+    end
     local available = AI.scan_available(items, bot, ownership)
     entry = {
         objective = objective,
         available = available,
         tier = available and AI.start_tier(available) or nil,
         abandon_delay = try_call(function() return objective.abandonDelayIfItemNotFound end),
+        rejected = false,
     }
     AI.state[id] = entry
     return entry
@@ -142,19 +149,22 @@ function AI.check_item(objective, item, original, ownership)
     local bot_name = ownership.character_name(objective.character)
     if bot_name == nil then return nil end
     if AI.allowed(AI.classify_suit(item, bot_name, ownership), entry.tier) then return nil end
+    entry.rejected = true
     return false
 end
 
--- HandlePotentialItems After: when the search found nothing usable, drop to the next tier and restart the search.
--- Returns the new tier, or nil when nothing changed.
+-- HandlePotentialItems After: when the search found nothing usable and the tier gate rejected a suit, drop to the
+-- next tier and restart the search. A lower tier can only let in suits the gate rejected, so with no rejection the
+-- empty result is vanilla's own and is left alone. Returns the new tier, or nil when nothing changed.
 function AI.escalate(objective)
     local entry = AI.state_for(objective)
-    if entry == nil then return nil end
+    if entry == nil or entry.rejected ~= true then return nil end
     if objective.targetItem ~= nil or objective.isDoneSeeking ~= true then return nil end
     if objective.itemCandidates.Count ~= 0 then return nil end
     local lower = AI.next_tier(entry.tier, entry.available)
     if lower == nil then return nil end -- vanilla abandons as usual
     entry.tier = lower
+    entry.rejected = false
     objective.currentSearchIndex = 0
     objective.isDoneSeeking = false
     if entry.abandon_delay ~= nil then
@@ -238,7 +248,10 @@ function AI.install(AS, authoritative)
         end
         local bot = instance.character
         local entry = AI.state[bot.ID]
-        if entry ~= nil and entry.objective == instance then return end
+        if entry ~= nil and entry.objective == instance then
+            AI.begin_search(instance, bot, nil, AS.Ownership) -- keeps the state; resets rejections on a new pass
+            return
+        end
         AI.begin_search(instance, bot, bot.Submarine.GetItems(true), AS.Ownership)
     end
 

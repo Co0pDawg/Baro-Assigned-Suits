@@ -305,6 +305,7 @@ end
 -- A bot on a sub whose GetItems(true) returns items (vanilla's own search list).
 local function make_bot(name, items)
     local bot = make_char({ name = name })
+    bot.items = items
     bot.get_items_calls = 0
     bot.Submarine = {
         GetItems = function(also_connected)
@@ -341,8 +342,20 @@ local function check_item(hook, objective, item, original)
     return run_patch(hook, "CheckItem", objective, { item = item, OriginalReturnValue = original })
 end
 
--- Vanilla finished a search with nothing usable (none found, or HandlePotentialItems dropped every unreachable one).
-local function finish_empty(hook, objective)
+-- One vanilla search pass from index 0: CheckItem runs on every item on the bot's sub. accepts(item) is vanilla's
+-- own verdict; by default it accepts the suits (a suit search), so the tier gate decides.
+local function search_pass(hook, objective, accepts)
+    accepts = accepts or function(item) return Ownership.is_diving_suit(item) end
+    objective.currentSearchIndex = 0
+    run_patch(hook, "FindTargetItemBefore", objective)
+    for _, item in ipairs(objective.character.items) do
+        check_item(hook, objective, item, accepts(item))
+    end
+end
+
+-- A search pass that ends with nothing usable (none found, or HandlePotentialItems dropped every unreachable one).
+local function finish_empty(hook, objective, accepts)
+    search_pass(hook, objective, accepts)
     objective.isDoneSeeking = true
     objective.currentSearchIndex = 99
     objective.itemCandidates.Count = 0
@@ -579,6 +592,22 @@ test("own tier: own suit allowed, unassigned and others' rejected, masks and van
     assert_nil(check_item(hook, obj, s.own, false), "a vanilla rejection stays as it is")
 end)
 
+test("a mask search (suits on the sub, no mask found) gives up as vanilla does: no restart", function()
+    local _, hook = install_ai()
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    -- Vanilla's lightdiving tag check rejects every suit before the mod sees it; the mask was unreachable.
+    finish_empty(hook, obj, function(item) return item == s.mask end)
+    assert_eq(obj.currentSearchIndex, 99, "no restart")
+    assert_true(obj.isDoneSeeking)
+    assert_eq(obj.abandonDelayIfItemNotFound, 4.9, "the abandon delay keeps counting down")
+
+    local suits = make_objective(make_bot(BOT_NAME, s.list))
+    search_pass(hook, suits) -- this pass rejected the unassigned and other suits ...
+    finish_empty(hook, suits, function() return false end) -- ... but a new pass that rejects nothing forgets that
+    assert_eq(suits.currentSearchIndex, 99, "a new pass starts with no rejections")
+end)
+
 test("escalation: own unreachable -> unassigned -> other; no lower tier -> no change", function()
     local AS, hook = install_ai()
     local s = tier_items()
@@ -617,6 +646,7 @@ test("escalation waits while candidates remain, a target is chosen, or the searc
         function(o) o.targetItem = s.own end,
         function(o) o.isDoneSeeking = false end,
     }
+    search_pass(hook, obj) -- the gate rejected suits, so only the three conditions hold escalation back
     for index, mutate in ipairs(cases) do
         obj.isDoneSeeking = true
         obj.currentSearchIndex = 99
@@ -694,7 +724,7 @@ test("a failing engine read is logged once and changes nothing", function()
     local AS, hook = install_ai()
     local s = tier_items()
     local obj = make_objective(make_bot(BOT_NAME, s.list))
-    run_patch(hook, "FindTargetItemBefore", obj)
+    search_pass(hook, obj)
     obj.isDoneSeeking = true
     obj.currentSearchIndex = 99
     obj.itemCandidates = setmetatable({}, { __index = function() error("cannot access Count") end })
