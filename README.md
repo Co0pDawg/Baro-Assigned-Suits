@@ -59,7 +59,7 @@ Older config files may still contain `emergencyOxygenThreshold`, `ownSuitPriorit
 - **Custom save path.** LuaCs only lets mods write under the default save folder. If you set a custom save path in the game settings, the config can't be written; the mod logs the error and uses the defaults.
 - **Renaming.** Ownership follows the character's name. A renamed character loses its suits, and two crew members with the same name share them.
 - **Shallow own suit.** When the game isn't forcing a bot to find better pressure protection, a bot may take its own suit even when that suit isn't rated for the current depth and an unassigned one is.
-- **Suit-up order slots.** The suit-up order takes a bot's lowest order slot. A new order you give that bot can push it out, as with any low-priority order; press F8 twice to give it again.
+- **Suit-up order slots.** The suit-up order takes a bot's lowest order slot (priority 1). Giving it removes an order the bot already has in that lowest slot, and a new order you give that bot later can push the suit-up order out, as with any low-priority order; press F8 twice to give it again.
 - **Crew list icon.** In multiplayer the suit-up order doesn't show as an icon in other players' crew lists. The bots still follow it.
 - **Tankless suits.** A bot wearing a suit with no oxygen tank in it may still take the suit off when it runs short of air in a breathable room. That's the game's own rule.
 - **Unreachable suits cost time.** Each tier whose suits all turn out to be out of reach costs the bot one more search, so it may take a moment longer to fall back to an unassigned or someone else's suit.

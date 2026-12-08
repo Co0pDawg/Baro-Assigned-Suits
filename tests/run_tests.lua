@@ -1506,6 +1506,11 @@ test("Prepare's suit fetch (deepdiving tag) is tier-gated; tanks and masks are n
     assert_true(suit_fetch.EvaluateAllItems)
     assert_nil(check_item(hook, suit_fetch, s.own))
     assert_false(check_item(hook, suit_fetch, s.free), "own tier first, as in a vanilla diving gear search")
+    finish_empty(hook, suit_fetch) -- the own suit was unreachable: escalate before Prepare's fetch abandons
+    assert_eq(suit_fetch.currentSearchIndex, 0, "the search restarts")
+    assert_false(suit_fetch.isDoneSeeking)
+    assert_eq(suit_fetch.abandonDelayIfItemNotFound, 5, "the abandon delay is restored")
+    assert_nil(check_item(hook, suit_fetch, s.free), "now the unassigned tier")
 
     for _, tags in ipairs({ { "oxygensource" }, { "lightdiving" }, { "scooter" } }) do
         local fetch = prepare_fetch(tags)
@@ -1516,6 +1521,32 @@ test("Prepare's suit fetch (deepdiving tag) is tier-gated; tanks and masks are n
         assert_eq(reads, 1, tags[1] .. ": tags read once, not every frame")
         assert_nil(check_item(hook, fetch, s.free), tags[1])
     end
+end)
+
+test("EK hardsuits (Workshop 3852995209, exact tags) are suits, pass the prefilter and are tier-gated", function()
+    -- Items/ek_suits.xml: every suit is Wearable slots="OuterClothes"; the shearclaw outfit is not a suit.
+    local ek_tags = {
+        "divinggear_wearableindoors,diving,provocative,deepdiving,divingsuit,light,ekutility_utility_hardsuit,"
+            .. "ek_nooutpoststock",
+        "diving,provocative,deepdiving,divingsuit,light,ek_armored_hardsuit,ek_nooutpoststock",
+        "divinggear_wearableindoors,diving,provocative,deepdiving,divingsuit,ek_armored_hardsuit2,ek_nooutpoststock",
+    }
+    for _, tags in ipairs(ek_tags) do
+        local suit = make_item({ tags = tags })
+        suit.AllowedSlots = clr_enumerable({ "OuterClothes" })
+        assert_true(Ownership.is_diving_suit(suit), tags)
+        assert_true(suit.HasTag("deepdiving"), tags)
+    end
+    local outfit = make_item({ tags = "smallitem,provocative,divinggear_wearableindoors" })
+    assert_false(Ownership.is_diving_suit(outfit), "the shearclaw outfit")
+
+    local _, hook = install_ai()
+    local own = make_suit("EK Armored Hardsuit", BOT_NAME, ek_tags[2])
+    local free = make_suit("EK Utility Hardsuit", nil, ek_tags[1])
+    local obj = make_objective(make_bot(BOT_NAME, { free, own }))
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_nil(check_item(hook, obj, own))
+    assert_false(check_item(hook, obj, free))
 end)
 
 test("several suits per person: one worn by someone else, the bot still takes its other own suit", function()
