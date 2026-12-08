@@ -1,0 +1,360 @@
+-- Singleplayer + Multiplayer networking and mid-round sync for AssignedSuits.
+-- Authoritative state (Item.Tags) lives on Singleplayer and on the Multiplayer Server;
+-- MP clients send assignment requests via LuaCs Networking and receive sync updates.
+
+local Net = {}
+
+Net.NET_ASSIGN_REQ = "AssignedSuits.AssignReq"
+Net.NET_SYNC_SUIT = "AssignedSuits.SyncSuit"
+Net.NET_SYNC_ALL = "AssignedSuits.SyncAll"
+Net.NET_REQ_SYNC = "AssignedSuits.ReqSync"
+
+local function get_ownership()
+    if AssignedSuits ~= nil and AssignedSuits.Ownership ~= nil then
+        return AssignedSuits.Ownership
+    end
+    return Net.Ownership
+end
+
+local function try_call(fn, ...)
+    local ok, a = pcall(fn, ...)
+    if ok then return a end
+    return nil
+end
+
+local function client_is_admin(client)
+    if client == nil then return false end
+    return try_call(function()
+        if _G.ClientPermissions == nil then return false end
+        return client.HasPermission(_G.ClientPermissions.ConsoleCommands)
+            or client.HasPermission(_G.ClientPermissions.ManageCampaign)
+    end) == true
+end
+
+function Net.validate_assign_request(sender, item, clear, owner_name, ownership)
+    ownership = ownership or get_ownership()
+    if item == nil or try_call(function() return item.Removed end) == true then
+        return false, "Diving suit no longer exists."
+    end
+    if not ownership.is_diving_suit(item) then
+        return false, "Target item is not a diving suit."
+    end
+    if sender ~= nil then
+        local alive = try_call(function()
+            return sender.Character ~= nil and sender.Character.IsDead ~= true
+        end) == true
+        if not alive and not client_is_admin(sender) then
+            return false, "You must have a living character to change suit assignments."
+        end
+    end
+    if clear == true then
+        return true, true, nil
+    end
+    local cleaned = ownership.character_name(owner_name)
+    if cleaned == nil then
+        return false, "Invalid crew member name."
+    end
+    return true, false, cleaned
+end
+
+function Net.collect_assigned_entries(items, ownership)
+    ownership = ownership or get_ownership()
+    local entries = {}
+    local list = items
+    if list == nil and _G.Item ~= nil then
+        list = try_call(function() return _G.Item.ItemList end)
+    end
+    for _, item in ipairs(ownership.to_array(list)) do
+        local removed = try_call(function() return item.Removed end) == true
+        local id = try_call(function() return item.ID end)
+        if not removed and id ~= nil and ownership.is_diving_suit(item) then
+            local owner = ownership.get_suit_owner(item)
+            if owner ~= nil then
+                entries[#entries + 1] = {
+                    id = id,
+                    item = item,
+                    owner = owner,
+                }
+            end
+        end
+    end
+    table.sort(entries, function(a, b) return (tonumber(a.id) or 0) < (tonumber(b.id) or 0) end)
+    return entries
+end
+
+function Net.invalidate_item_ui(item)
+    if not _G.CLIENT or item == nil then return end
+    pcall(function()
+        local slot = _G.Inventory and _G.Inventory.SelectedSlot
+        if slot ~= nil and slot.Item == item then
+            slot.ForceTooltipRefresh = true
+        end
+    end)
+    pcall(function()
+        local controlled = _G.Character and _G.Character.Controlled
+        if controlled ~= nil and item.GetHUDTexts ~= nil then
+            item.GetHUDTexts(controlled, true)
+        end
+    end)
+end
+
+function Net.apply_local_assignment(item, owner_name, ownership)
+    ownership = ownership or get_ownership()
+    if item == nil then return false, "no item" end
+    local ok, result
+    if owner_name == nil or ownership.trim(tostring(owner_name)) == "" then
+        ok, result = ownership.clear_suit_owner(item)
+    else
+        ok, result = ownership.set_suit_owner(item, owner_name)
+    end
+    if ok then
+        Net.invalidate_item_ui(item)
+    end
+    return ok, result
+end
+
+-- Applies a full server snapshot, clearing stale suitowner: tags from suits omitted by the server.
+function Net.apply_sync_all(items, entries, ownership)
+    ownership = ownership or get_ownership()
+    local by_id = {}
+    for _, entry in ipairs(entries or {}) do
+        if entry.id ~= nil then
+            by_id[entry.id] = entry.owner
+        end
+    end
+
+    local seen_ids = {}
+    local list = items
+    if list == nil and _G.Item ~= nil then
+        list = try_call(function() return _G.Item.ItemList end)
+    end
+    for _, item in ipairs(ownership.to_array(list)) do
+        local removed = try_call(function() return item.Removed end) == true
+        local id = try_call(function() return item.ID end)
+        if not removed and id ~= nil and ownership.is_diving_suit(item) then
+            seen_ids[id] = true
+            local target_owner = by_id[id]
+            if target_owner ~= nil then
+                Net.apply_local_assignment(item, target_owner, ownership)
+            elseif ownership.get_suit_owner(item) ~= nil then
+                Net.apply_local_assignment(item, nil, ownership)
+            end
+        end
+    end
+
+    for id, owner_name in pairs(by_id) do
+        if not seen_ids[id] and _G.Entity ~= nil then
+            local item = try_call(function() return _G.Entity.FindEntityByID(id) end)
+            if item ~= nil and ownership.is_diving_suit(item) then
+                Net.apply_local_assignment(item, owner_name, ownership)
+            end
+        end
+    end
+end
+
+local function send_sync_suit_to_all(item_id, owner_name, ownership)
+    if not _G.SERVER or _G.Networking == nil or _G.Client == nil then return end
+    for _, client in ipairs(ownership.to_array(try_call(function() return _G.Client.ClientList end))) do
+        local conn = try_call(function() return client.Connection end)
+        if conn ~= nil then
+            pcall(function()
+                local msg = _G.Networking.Start(Net.NET_SYNC_SUIT)
+                msg.WriteUInt16(item_id)
+                msg.WriteString(owner_name or "")
+                _G.Networking.Send(msg, conn, _G.DeliveryMethod.Reliable)
+            end)
+        end
+    end
+end
+
+local function send_sync_all_to_client(client, ownership)
+    if not _G.SERVER or _G.Networking == nil or client == nil then return end
+    local conn = try_call(function() return client.Connection end)
+    if conn == nil then return end
+    local entries = Net.collect_assigned_entries(nil, ownership)
+    pcall(function()
+        local msg = _G.Networking.Start(Net.NET_SYNC_ALL)
+        msg.WriteUInt16(#entries)
+        for _, entry in ipairs(entries) do
+            msg.WriteUInt16(entry.id)
+            msg.WriteString(entry.owner)
+        end
+        _G.Networking.Send(msg, conn, _G.DeliveryMethod.Reliable)
+    end)
+end
+
+function Net.broadcast_all(AS)
+    local ownership = (AS and AS.Ownership) or get_ownership()
+    if not _G.SERVER or _G.Client == nil then return end
+    for _, client in ipairs(ownership.to_array(try_call(function() return _G.Client.ClientList end))) do
+        send_sync_all_to_client(client, ownership)
+    end
+end
+
+function Net.request_sync()
+    if _G.Networking == nil then return false end
+    local ok = pcall(function()
+        local msg = _G.Networking.Start(Net.NET_REQ_SYNC)
+        _G.Networking.Send(msg, _G.DeliveryMethod.Reliable)
+    end)
+    return ok
+end
+
+function Net.assign_suit(item, owner_name, AS)
+    local ownership = (AS and AS.Ownership) or get_ownership()
+    local ok_val, _, cleaned = Net.validate_assign_request(nil, item, false, owner_name, ownership)
+    if not ok_val then return false, cleaned end
+
+    if Net.mp_client then
+        local id = try_call(function() return item.ID end)
+        if id == nil then return false, "Missing item ID." end
+        local sent, err = pcall(function()
+            local msg = _G.Networking.Start(Net.NET_ASSIGN_REQ)
+            msg.WriteUInt16(id)
+            msg.WriteBoolean(false)
+            msg.WriteString(cleaned)
+            _G.Networking.Send(msg, _G.DeliveryMethod.Reliable)
+        end)
+        if not sent then return false, tostring(err) end
+        return true, cleaned, true
+    end
+
+    local applied, res = Net.apply_local_assignment(item, cleaned, ownership)
+    if not applied then return false, res end
+    if _G.SERVER then
+        local id = try_call(function() return item.ID end)
+        if id ~= nil then
+            send_sync_suit_to_all(id, cleaned, ownership)
+        end
+    end
+    return true, cleaned
+end
+
+function Net.clear_suit(item, AS)
+    local ownership = (AS and AS.Ownership) or get_ownership()
+    local ok_val, _, err_msg = Net.validate_assign_request(nil, item, true, nil, ownership)
+    if not ok_val then return false, err_msg end
+
+    if Net.mp_client then
+        local id = try_call(function() return item.ID end)
+        if id == nil then return false, "Missing item ID." end
+        local sent, err = pcall(function()
+            local msg = _G.Networking.Start(Net.NET_ASSIGN_REQ)
+            msg.WriteUInt16(id)
+            msg.WriteBoolean(true)
+            msg.WriteString("")
+            _G.Networking.Send(msg, _G.DeliveryMethod.Reliable)
+        end)
+        if not sent then return false, tostring(err) end
+        return true, nil, true
+    end
+
+    local prev = ownership.get_suit_owner(item)
+    local cleared, cerr = Net.apply_local_assignment(item, nil, ownership)
+    if not cleared then return false, cerr end
+    if _G.SERVER then
+        local id = try_call(function() return item.ID end)
+        if id ~= nil then
+            send_sync_suit_to_all(id, "", ownership)
+        end
+    end
+    return true, prev
+end
+
+function Net.install(AS, authoritative, client)
+    Net.Ownership = AS.Ownership
+    Net.mp_client = (client == true) and not authoritative
+
+    if authoritative and _G.SERVER then
+        pcall(function()
+            _G.Networking.Receive(Net.NET_ASSIGN_REQ, function(message, sender)
+                local read_ok, item_id, clear, raw_owner = pcall(function()
+                    return message.ReadUInt16(), message.ReadBoolean(), message.ReadString()
+                end)
+                if not read_ok then return end
+
+                local item = try_call(function() return _G.Entity.FindEntityByID(item_id) end)
+                local valid, is_clear, cleaned_or_err = Net.validate_assign_request(sender, item, clear, raw_owner, AS.Ownership)
+                if not valid then
+                    if AS.Commands ~= nil then
+                        AS.Commands.send_reply(sender, "[AssignedSuits] " .. tostring(cleaned_or_err))
+                    end
+                    return
+                end
+
+                local suit_name = AS.Ownership.item_display_name(item)
+                if is_clear then
+                    local ok, prev = Net.clear_suit(item, AS)
+                    if ok and AS.Commands ~= nil then
+                        local msg = prev and ("Unassigned " .. suit_name .. " (was " .. prev .. ").")
+                            or (suit_name .. " was already unassigned.")
+                        AS.Commands.send_reply(sender, "[AssignedSuits] " .. msg)
+                    end
+                else
+                    local crew = AS.Ownership.get_crew_list()
+                    local resolved = AS.Ownership.resolve_crew_member(cleaned_or_err, crew)
+                    local canonical = resolved and resolved.name or cleaned_or_err
+                    local ok, assigned_or_err = Net.assign_suit(item, canonical, AS)
+                    if ok and AS.Commands ~= nil then
+                        AS.Commands.send_reply(sender, "[AssignedSuits] Assigned " .. suit_name .. " to " .. assigned_or_err .. ".")
+                    elseif not ok and AS.Commands ~= nil then
+                        AS.Commands.send_reply(sender, "[AssignedSuits] " .. tostring(assigned_or_err))
+                    end
+                end
+            end)
+        end)
+
+        pcall(function()
+            _G.Networking.Receive(Net.NET_REQ_SYNC, function(_, sender)
+                send_sync_all_to_client(sender, AS.Ownership)
+            end)
+        end)
+
+        Hook.Add("roundStart", "AssignedSuits.NetRoundStart", function()
+            pcall(Net.broadcast_all, AS)
+        end)
+
+        Hook.Add("client.connected", "AssignedSuits.ClientConnected", function(connected_client)
+            pcall(send_sync_all_to_client, connected_client, AS.Ownership)
+        end)
+    elseif Net.mp_client then
+        pcall(function()
+            _G.Networking.Receive(Net.NET_SYNC_SUIT, function(message)
+                local read_ok, item_id, owner_name = pcall(function()
+                    return message.ReadUInt16(), message.ReadString()
+                end)
+                if not read_ok then return end
+                local item = try_call(function() return _G.Entity.FindEntityByID(item_id) end)
+                if item ~= nil then
+                    Net.apply_local_assignment(item, owner_name, AS.Ownership)
+                end
+            end)
+        end)
+
+        pcall(function()
+            _G.Networking.Receive(Net.NET_SYNC_ALL, function(message)
+                local read_ok, count = pcall(function() return message.ReadUInt16() end)
+                if not read_ok or count == nil then return end
+                local entries = {}
+                for _ = 1, count do
+                    local ok_pair, item_id, owner_name = pcall(function()
+                        return message.ReadUInt16(), message.ReadString()
+                    end)
+                    if not ok_pair then break end
+                    entries[#entries + 1] = { id = item_id, owner = owner_name }
+                end
+                Net.apply_sync_all(nil, entries, AS.Ownership)
+            end)
+        end)
+
+        Hook.Add("roundStart", "AssignedSuits.ClientRoundStart", function()
+            Net.request_sync()
+        end)
+
+        if try_call(function() return _G.Game.RoundStarted end) == true then
+            Net.request_sync()
+        end
+    end
+end
+
+return Net
