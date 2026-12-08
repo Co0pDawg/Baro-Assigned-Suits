@@ -461,6 +461,33 @@ test("ownership keys by character name, case-insensitively", function()
     assert_eq(AI.classify_suit(make_suit("Free"), BOT_NAME, Ownership), "unassigned")
 end)
 
+-- A stand-in for a C# collection as MoonSharp exposes it in game: it works in a generic for (here a function
+-- iterator) and has no working GetEnumerator(); calling that from Lua fails in game.
+local function clr_enumerable(values)
+    local i = 0
+    return function()
+        i = i + 1
+        return values[i]
+    end
+end
+
+test("to_array reads C# collections by generic for, not GetEnumerator (in-game F7 bug)", function()
+    local got = Ownership.to_array(clr_enumerable({ "a", "b", "c" }))
+    assert_eq(#got, 3)
+    assert_eq(got[3], "c")
+    -- A combat suit whose AllowedSlots is a real C# collection must still count as a diving suit.
+    local suit = make_item({ name = "combat", tags = "diving,deepdiving,human" })
+    suit.AllowedSlots = clr_enumerable({ "OuterClothes" })
+    assert_true(Ownership.is_diving_suit(suit), "suit with enumerable AllowedSlots")
+    local shirt = make_item({ name = "shirt", tags = "diving,deepdiving" })
+    shirt.AllowedSlots = clr_enumerable({ "InnerClothes" })
+    assert_false(Ownership.is_diving_suit(shirt), "slots read and not outer clothes")
+    -- Unreadable slots (empty) no longer reject a suit; the tags decide.
+    local unknown = make_item({ name = "unknown", tags = "diving,deepdiving,human" })
+    unknown.AllowedSlots = clr_enumerable({})
+    assert_true(Ownership.is_diving_suit(unknown), "unreadable slots")
+end)
+
 test("is_diving_suit accepts every vanilla suit and rejects masks, tanks, lockers and tools (real tags)", function()
     for _, suit in ipairs(VANILLA_SUITS) do
         local item = make_item({ identifier = suit.id, tags = suit.tags, allowed_slots = { "OuterClothes" } })

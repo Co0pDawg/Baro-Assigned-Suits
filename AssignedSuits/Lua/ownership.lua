@@ -48,6 +48,16 @@ function Ownership.to_array(list)
         end
         return out
     end
+    -- C# collections: MoonSharp enumerates any IEnumerable used directly in a generic for (LuaCs's own
+    -- CompatibilityLib does `for item in character.Inventory.AllItems do`). Calling GetEnumerator() from Lua fails
+    -- in game (the enumerator type isn't registered), so it is only a fallback.
+    local ok = pcall(function()
+        for value in list do
+            out[#out + 1] = value
+        end
+    end)
+    if ok then return out end
+    out = {}
     pcall(function()
         local enum = list.GetEnumerator()
         while enum.MoveNext() do
@@ -226,7 +236,11 @@ local function allows_outer_clothes(item)
     if allowed == nil then
         return nil -- slot info unavailable (e.g. lightweight mock)
     end
-    for _, slot in ipairs(Ownership.to_array(allowed)) do
+    local slots = Ownership.to_array(allowed)
+    if #slots == 0 then
+        return nil -- couldn't read the slots; let the tags decide rather than reject every suit
+    end
+    for _, slot in ipairs(slots) do
         if slot_is_outer_clothes(slot) then
             return true
         end
