@@ -3,10 +3,7 @@
 
 local function default_config()
     return {
-        hotkey = "Alt+E",
-        emergencyOxygenThreshold = 35,
-        ownSuitPriorityMultiplier = 100,
-        otherSuitPriorityMultiplier = 0.0005,
+        hotkey = "F7",
         enableTooltip = true,
         enableBotAI = true,
         debug = false,

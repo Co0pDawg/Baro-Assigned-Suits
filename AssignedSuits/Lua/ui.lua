@@ -181,7 +181,10 @@ function UI.format_tooltip_text(base_text, owner_name)
     return base .. "\n" .. line
 end
 
-function UI.build_picker_entries(suit, crew_list, ownership)
+-- restrict_to: on a multiplayer client without admin or captain rights, the player's own character name.
+-- The picker then lists only that character, and Unassign is offered only for the player's own suit.
+-- The server enforces the same rule (Net.check_permission); this only hides choices it would refuse.
+function UI.build_picker_entries(suit, crew_list, ownership, restrict_to)
     ownership = ownership or get_ownership()
     local current_owner = ownership.get_suit_owner(suit)
     local entries = {}
@@ -190,27 +193,48 @@ function UI.build_picker_entries(suit, crew_list, ownership)
         local job = type(member) == "table" and member.job or nil
         local is_bot = type(member) == "table" and member.is_bot == true or false
         local is_current = current_owner ~= nil and ownership.same_owner(current_owner, name)
-
-        local label = (is_current and "* " or "") .. name
-        if job ~= nil and job ~= "" then
-            label = label .. " (" .. job .. ")"
+        -- Skip anyone but the player's own character when restricted: the server would refuse it.
+        if restrict_to == nil or ownership.same_owner(name, restrict_to) then
+            local label = (is_current and "* " or "") .. name
+            if job ~= nil and job ~= "" then
+                label = label .. " (" .. job .. ")"
+            end
+            if is_bot then
+                label = label .. " [Bot]"
+            end
+            entries[#entries + 1] = {
+                name = name,
+                label = label,
+                is_current = is_current,
+                is_bot = is_bot,
+                job = job,
+            }
         end
-        if is_bot then
-            label = label .. " [Bot]"
-        end
-        entries[#entries + 1] = {
-            name = name,
-            label = label,
-            is_current = is_current,
-            is_bot = is_bot,
-            job = job,
-        }
     end
+    local can_unassign = current_owner ~= nil
+        and (restrict_to == nil or ownership.same_owner(current_owner, restrict_to))
     return {
         suit_name = ownership.item_display_name(suit),
         current_owner = current_owner,
         entries = entries,
+        can_unassign = can_unassign,
     }
+end
+
+-- Client side: the name to restrict the picker to, or nil for no restriction (singleplayer, an admin or captain,
+-- or when the client's rights can't be read; the server then refuses what isn't allowed).
+function UI.picker_restriction(AS)
+    if try_call(function() return _G.Game.IsMultiplayer end) ~= true then return nil end
+    local ok, privileged = pcall(function()
+        local client = _G.Game.Client
+        return client.HasPermission(_G.ClientPermissions.ConsoleCommands)
+            or client.HasPermission(_G.ClientPermissions.ManageCampaign)
+    end)
+    if not ok or privileged == true then return nil end
+    local controlled = try_call(function() return _G.Character.Controlled end)
+    if controlled == nil or try_call(function() return controlled.IsDead end) == true then return nil end
+    if AS.Net.is_captain(controlled) then return nil end
+    return AS.Ownership.character_name(controlled)
 end
 
 -- Barotrauma runtime integration ------------------------------------------------------------------
@@ -282,14 +306,17 @@ function UI.open_picker(suit, AS)
     local parent_rect = try_call(function() return _G.GUI.Screen.Selected.Frame.RectTransform end)
     if parent_rect == nil then return false end
 
-    local model = UI.build_picker_entries(suit, AS.Ownership.get_crew_list(), AS.Ownership)
+    local restrict_to = UI.picker_restriction(AS)
+    local model = UI.build_picker_entries(suit, AS.Ownership.get_crew_list(), AS.Ownership, restrict_to)
     local ok, err = pcall(function()
         local frame = _G.GUI.Frame(_G.GUI.RectTransform(_G.Vector2(0.24, 0.48), parent_rect, _G.GUI.Anchor.Center))
         frame.CanBeFocused = true
         UI.picker_frame = frame
         UI.picker_suit = suit
 
-        local layout = _G.GUI.LayoutGroup(_G.GUI.RectTransform(_G.Vector2(0.92, 0.92), frame.RectTransform, _G.GUI.Anchor.Center))
+        local layout = _G.GUI.LayoutGroup(
+            _G.GUI.RectTransform(_G.Vector2(0.92, 0.92), frame.RectTransform, _G.GUI.Anchor.Center)
+        )
         layout.Stretch = true
         layout.RelativeSpacing = 0.02
 
@@ -348,13 +375,14 @@ function UI.open_picker(suit, AS)
             _G.GUI.RectTransform(_G.Vector2(1, 0.1), layout.RectTransform),
             "Unassign Suit", _G.GUI.Alignment.Center, "GUIButtonSmall"
         )
-        unassign_btn.Enabled = model.current_owner ~= nil
+        unassign_btn.Enabled = model.can_unassign
         unassign_btn.OnClicked = function()
             local ok_clear, prev, pending = AS.Net.clear_suit(suit, AS)
             if not ok_clear then
                 UI.notify("Could not unassign suit: " .. tostring(prev), true)
             elseif not pending then
-                UI.notify(prev and ("Unassigned " .. model.suit_name .. " (was " .. prev .. ").") or ("Unassigned " .. model.suit_name .. "."))
+                UI.notify(prev and ("Unassigned " .. model.suit_name .. " (was " .. prev .. ").")
+                    or ("Unassigned " .. model.suit_name .. "."))
             end
             UI.close_picker()
             return true
@@ -439,7 +467,8 @@ function UI.install(AS)
         if result ~= nil then return result end
     end, after)
 
-    local hud_texts_ok = register("reg_ItemTexts", "System.Collections.Generic.List`1[[Barotrauma.ColoredText, Barotrauma]]")
+    local hud_texts_ok = register("reg_ItemTexts",
+        "System.Collections.Generic.List`1[[Barotrauma.ColoredText, Barotrauma]]")
     if hud_texts_ok and ColoredTextCtor ~= nil then
         patch("WorldHudTexts", "Barotrauma.Item", "GetHUDTexts", nil, function(instance, ptable)
             if AS.Config.enableTooltip == false then return end
@@ -512,7 +541,6 @@ function UI.install(AS)
     end)
 
     Hook.Add("roundEnd", "AssignedSuits.UIRoundEnd", UI.close_picker)
-    Hook.Add("stop", "AssignedSuits.UIStop", UI.close_picker)
 end
 
 return UI

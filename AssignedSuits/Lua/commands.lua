@@ -2,7 +2,7 @@
 
 local Commands = {}
 
-Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | hotkey <key> | threshold <0-100> | reload | debug <on|off> | help]"
+Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | hotkey <key> | reload | debug <on|off> | help]"
 
 local function try_call(fn, ...)
     local ok, a = pcall(fn, ...)
@@ -141,6 +141,11 @@ function Commands.execute_chat(parsed, actor_char, selected_slot, sender_client,
     local suit_name = AS.Ownership.item_display_name(suit)
 
     if parsed.cmd == "unassignsuit" then
+        local allowed, reason = AS.Net.authorize(sender_client, suit, nil, AS.Ownership)
+        if not allowed then
+            reply(reason)
+            return true
+        end
         local ok, prev, pending = AS.Net.clear_suit(suit, AS)
         if not ok then
             reply("Could not unassign " .. suit_name .. ": " .. tostring(prev))
@@ -155,7 +160,7 @@ function Commands.execute_chat(parsed, actor_char, selected_slot, sender_client,
     end
 
     if parsed.cmd == "assignsuit" then
-        local owner_name = nil
+        local owner_name
         local arg = parsed.arg
         if arg == nil or string.lower(arg) == "me" then
             owner_name = AS.Ownership.character_name(actor_char)
@@ -179,6 +184,11 @@ function Commands.execute_chat(parsed, actor_char, selected_slot, sender_client,
             end
         end
 
+        local allowed, reason = AS.Net.authorize(sender_client, suit, owner_name, AS.Ownership)
+        if not allowed then
+            reply(reason)
+            return true
+        end
         local ok, res, pending = AS.Net.assign_suit(suit, owner_name, AS)
         if not ok then
             reply("Could not assign " .. suit_name .. ": " .. tostring(res))
@@ -201,7 +211,6 @@ function Commands.console(args, AS)
         return
     elseif sub == "list" or sub == "status" then
         AS.log("v" .. AS.VERSION .. " | hotkey=" .. tostring(AS.Config.hotkey)
-            .. " | emergencyOxygenThreshold=" .. tostring(AS.Config.emergencyOxygenThreshold)
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
             .. " | tooltip=" .. tostring(AS.Config.enableTooltip))
         local patch_list = {}
@@ -240,27 +249,16 @@ function Commands.console(args, AS)
     elseif sub == "hotkey" then
         local spec = trim(tostring(args[2] or ""))
         if spec == "" then
-            AS.log("Current hotkey: " .. tostring(AS.Config.hotkey) .. " (usage: assignedsuits hotkey Alt+E)")
+            AS.log("Current hotkey: " .. tostring(AS.Config.hotkey) .. " (usage: assignedsuits hotkey F7)")
             return
         end
         if AS.UI ~= nil and AS.UI.parse_hotkey(spec) == nil then
-            AS.log("Invalid hotkey '" .. spec .. "'. Example: Alt+E, Ctrl+Shift+U, F6.")
+            AS.log("Invalid hotkey '" .. spec .. "'. Example: F7, Ctrl+Shift+U, Alt+K.")
             return
         end
         AS.Config.hotkey = spec
         AS.save_config()
         AS.log("Hotkey set to " .. spec .. " and saved.")
-        return
-    elseif sub == "threshold" then
-        local val = tonumber(args[2])
-        if val == nil or val ~= val or val < 0 or val > 100 then
-            AS.log("Current emergencyOxygenThreshold: " .. tostring(AS.Config.emergencyOxygenThreshold)
-                .. " (usage: assignedsuits threshold <0-100>)")
-            return
-        end
-        AS.Config.emergencyOxygenThreshold = val
-        AS.save_config()
-        AS.log("emergencyOxygenThreshold set to " .. val .. " and saved.")
         return
     elseif sub == "reload" then
         AS.load_config()
@@ -273,7 +271,7 @@ function Commands.console(args, AS)
         elseif arg == "off" or arg == "false" then
             AS.Config.debug = false
         else
-            AS.Config.debug = not (AS.Config.debug == true)
+            AS.Config.debug = AS.Config.debug ~= true
         end
         AS.save_config()
         AS.log("debug = " .. tostring(AS.Config.debug))

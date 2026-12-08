@@ -31,6 +31,68 @@ local function client_is_admin(client)
     end) == true
 end
 
+-- True when the character is alive and its job is captain (Character.Info.Job.Prefab.Identifier).
+function Net.is_captain(character)
+    return try_call(function()
+        if character == nil or character.IsDead == true then return false end
+        return string.lower(tostring(character.Info.Job.Prefab.Identifier)) == "captain"
+    end) == true
+end
+
+-- Server side: a nil sender is the server console (or singleplayer) and is privileged.
+function Net.is_privileged(client)
+    if client == nil then return true end
+    if client_is_admin(client) then return true end
+    return Net.is_captain(try_call(function() return client.Character end))
+end
+
+-- Name of the sender's living character, or nil.
+function Net.sender_character_name(client, ownership)
+    ownership = ownership or get_ownership()
+    local character = try_call(function() return client.Character end)
+    if character == nil or try_call(function() return character.IsDead end) == true then return nil end
+    return ownership.character_name(character)
+end
+
+Net.REFUSE_ASSIGN = "You can only assign suits to yourself; ask the captain or an admin."
+Net.REFUSE_UNASSIGN = "You can only unassign your own suit; ask the captain or an admin."
+
+-- Pure multiplayer permission rule ("own suit plus admins").
+-- requested_owner is the new owner's name, or nil to clear the assignment.
+-- A non-privileged sender may assign a suit to themself when it is unassigned or already theirs,
+-- and may clear only their own suit. Clearing a suit that is already unassigned is allowed (it changes nothing).
+function Net.check_permission(is_privileged, sender_name, current_owner, requested_owner, ownership)
+    ownership = ownership or get_ownership()
+    if is_privileged then return true end
+    if sender_name == nil then
+        return false, "You must have a living character to change suit assignments."
+    end
+    if requested_owner == nil then
+        if current_owner == nil or ownership.same_owner(current_owner, sender_name) then return true end
+        return false, Net.REFUSE_UNASSIGN
+    end
+    if not ownership.same_owner(requested_owner, sender_name) then
+        return false, Net.REFUSE_ASSIGN
+    end
+    if current_owner ~= nil and not ownership.same_owner(current_owner, sender_name) then
+        return false, Net.REFUSE_ASSIGN
+    end
+    return true
+end
+
+-- Applies check_permission to a request from a connected client (nil = server console or singleplayer).
+function Net.authorize(sender, item, requested_owner, ownership)
+    ownership = ownership or get_ownership()
+    if sender == nil then return true end
+    return Net.check_permission(
+        Net.is_privileged(sender),
+        Net.sender_character_name(sender, ownership),
+        ownership.get_suit_owner(item),
+        requested_owner,
+        ownership
+    )
+end
+
 function Net.validate_assign_request(sender, item, clear, owner_name, ownership)
     ownership = ownership or get_ownership()
     if item == nil or try_call(function() return item.Removed end) == true then
@@ -261,6 +323,33 @@ function Net.clear_suit(item, AS)
     return true, prev
 end
 
+-- Server handler for NET_ASSIGN_REQ. Returns the reply text for the sender.
+function Net.handle_assign_request(sender, item, clear, raw_owner, AS)
+    -- validate_assign_request returns false, message on refusal; true, is_clear, cleaned_name otherwise.
+    local valid, is_clear_or_err, cleaned = Net.validate_assign_request(sender, item, clear, raw_owner, AS.Ownership)
+    if not valid then return tostring(is_clear_or_err) end
+    local is_clear = is_clear_or_err
+
+    local suit_name = AS.Ownership.item_display_name(item)
+    local requested = nil
+    if not is_clear then
+        local resolved = AS.Ownership.resolve_crew_member(cleaned, AS.Ownership.get_crew_list())
+        requested = resolved and resolved.name or cleaned
+    end
+    local allowed, reason = Net.authorize(sender, item, requested, AS.Ownership)
+    if not allowed then return reason end
+
+    if is_clear then
+        local ok, prev = Net.clear_suit(item, AS)
+        if not ok then return tostring(prev) end
+        if prev == nil then return suit_name .. " was already unassigned." end
+        return "Unassigned " .. suit_name .. " (was " .. prev .. ")."
+    end
+    local ok, assigned_or_err = Net.assign_suit(item, requested, AS)
+    if not ok then return tostring(assigned_or_err) end
+    return "Assigned " .. suit_name .. " to " .. tostring(assigned_or_err) .. "."
+end
+
 function Net.install(AS, authoritative, client)
     Net.Ownership = AS.Ownership
     Net.mp_client = (client == true) and not authoritative
@@ -274,32 +363,13 @@ function Net.install(AS, authoritative, client)
                 if not read_ok then return end
 
                 local item = try_call(function() return _G.Entity.FindEntityByID(item_id) end)
-                local valid, is_clear, cleaned_or_err = Net.validate_assign_request(sender, item, clear, raw_owner, AS.Ownership)
-                if not valid then
-                    if AS.Commands ~= nil then
-                        AS.Commands.send_reply(sender, "[AssignedSuits] " .. tostring(cleaned_or_err))
-                    end
+                local ok, reply = pcall(Net.handle_assign_request, sender, item, clear, raw_owner, AS)
+                if not ok then
+                    AS.log_once("AssignRequest", reply)
                     return
                 end
-
-                local suit_name = AS.Ownership.item_display_name(item)
-                if is_clear then
-                    local ok, prev = Net.clear_suit(item, AS)
-                    if ok and AS.Commands ~= nil then
-                        local msg = prev and ("Unassigned " .. suit_name .. " (was " .. prev .. ").")
-                            or (suit_name .. " was already unassigned.")
-                        AS.Commands.send_reply(sender, "[AssignedSuits] " .. msg)
-                    end
-                else
-                    local crew = AS.Ownership.get_crew_list()
-                    local resolved = AS.Ownership.resolve_crew_member(cleaned_or_err, crew)
-                    local canonical = resolved and resolved.name or cleaned_or_err
-                    local ok, assigned_or_err = Net.assign_suit(item, canonical, AS)
-                    if ok and AS.Commands ~= nil then
-                        AS.Commands.send_reply(sender, "[AssignedSuits] Assigned " .. suit_name .. " to " .. assigned_or_err .. ".")
-                    elseif not ok and AS.Commands ~= nil then
-                        AS.Commands.send_reply(sender, "[AssignedSuits] " .. tostring(assigned_or_err))
-                    end
+                if AS.Commands ~= nil then
+                    AS.Commands.send_reply(sender, "[AssignedSuits] " .. tostring(reply))
                 end
             end)
         end)

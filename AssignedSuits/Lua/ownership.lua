@@ -450,7 +450,9 @@ function Ownership.get_crew_list()
         }
     end
 
-    local crew_mgr = try_call(function() return _G.Game and _G.Game.GameSession and _G.Game.GameSession.CrewManager or nil end)
+    local crew_mgr = try_call(function()
+        return _G.Game and _G.Game.GameSession and _G.Game.GameSession.CrewManager or nil
+    end)
     if crew_mgr ~= nil then
         for _, ch in ipairs(Ownership.to_array(try_call(function() return crew_mgr.GetCharacters() end))) do
             add_char(ch)

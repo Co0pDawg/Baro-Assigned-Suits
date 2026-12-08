@@ -1,4 +1,4 @@
--- AssignedSuits: persistent per-suit crew ownership, bot AI preference + emergency fallback,
+-- AssignedSuits: persistent per-suit crew ownership, bot suit preference (own, then unassigned, then other),
 -- hotkey crew-picker UI, slot/world tooltips, and SP/MP sync.
 
 AssignedSuits = {}
@@ -91,10 +91,6 @@ function AS.load_config()
         end
         for key, default in pairs(defaults) do
             loaded[key] = checked_value(loaded, key, default, path)
-        end
-        if loaded.emergencyOxygenThreshold < 0 or loaded.emergencyOxygenThreshold > 100 then
-            AS.log("emergencyOxygenThreshold out of range (0..100); using default (" .. defaults.emergencyOxygenThreshold .. ").")
-            loaded.emergencyOxygenThreshold = defaults.emergencyOxygenThreshold
         end
         AS.Config = loaded
         return
