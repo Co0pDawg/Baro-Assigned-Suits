@@ -1396,7 +1396,7 @@ test("F8 toggle: issues to eligible bots via Character.SetOrder; a second press 
     for i = 1, 2 do
         local call = bots[i].set_order_calls[1]
         assert_eq(#bots[i].set_order_calls, 1)
-        assert_eq(call.order.ManualPriority, 1)
+        assert_eq(call.order.ManualPriority, 3, "vanilla's priority for a hand-given Prepare")
         assert_nil(call.order.OrderGiver)
         assert_true(call.is_new)
         assert_false(call.speak)
@@ -1486,6 +1486,52 @@ test("a broken scooter strip at runtime dismisses the mod's orders and stops sui
     assert_true(SuitUp.strip_broken)
     assert_true(SuitUp.disabled)
     assert_eq(#bot.orders, 0, "the mod's order is dismissed, so the bot never goes for a scooter")
+
+    -- Once broken, later Act calls return at once: no more strip attempts, no repeated dismissals each frame.
+    local real_strip, calls = SuitUp.strip_scooter, 0
+    SuitUp.strip_scooter = function(...)
+        calls = calls + 1
+        return real_strip(...)
+    end
+    hook.patches["AssignedSuits.SuitUpNoScooter"].fn(get_items, {})
+    SuitUp.strip_scooter = real_strip
+    assert_eq(calls, 0)
+end)
+
+test("server: the suit-up request receiver is installed even when suit-up is off, and replies OFF_TEXT", function()
+    stub_permissions()
+    local replies = {}
+    local function server_env()
+        local AS = suitup_world({ make_order_bot("A") }, nil)
+        AS.Commands = { send_reply = function(_, text) replies[#replies + 1] = text end }
+        local receivers = {}
+        _G.SERVER = true
+        _G.Networking = { Receive = function(name, fn) receivers[name] = fn end }
+        _G.Hook = make_hook()
+        return AS, receivers
+    end
+    local AS, receivers = server_env()
+    _G.Hook.fail_method = "Act"
+    SuitUp.install(AS, true)
+    assert_true(SuitUp.disabled)
+    assert_true(receivers[SuitUp.NET_REQ] ~= nil, "registered before the early return")
+    local captain = make_client(make_char({ name = "Cap", is_bot = false, job_id = "captain" }))
+    receivers[SuitUp.NET_REQ](nil, captain)
+    assert_eq(replies[1], "[AssignedSuits] " .. SuitUp.OFF_TEXT)
+
+    AS, receivers = server_env()
+    SuitUp.install(AS, true)
+    assert_eq(AS.patches["SuitUp"], "on", "no prefab lookup at install")
+    receivers[SuitUp.NET_REQ](nil, captain)
+    assert_eq(replies[2], "[AssignedSuits] 1 bot suiting up.")
+
+    receivers[SuitUp.NET_REQ](nil, captain)
+    assert_eq(replies[3], "[AssignedSuits] Suit-up dismissed for 1 bot.")
+    _G.OrderPrefab = clr_property({}, "Prefabs", function() return {} end)
+    receivers[SuitUp.NET_REQ](nil, captain)
+    assert_eq(replies[4], "[AssignedSuits] " .. SuitUp.OFF_TEXT, "a missing prefab at toggle time")
+    assert_true(SuitUp.disabled)
+    assert_contains(AS.once[1], "prepareforexpedition not found")
 end)
 
 test("Prepare's suit fetch (deepdiving tag) is tier-gated; tanks and masks are not; non-matches read once", function()

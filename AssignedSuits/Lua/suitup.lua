@@ -8,7 +8,9 @@
 local SuitUp = {}
 
 SuitUp.ORDER_ID = "prepareforexpedition"
-SuitUp.PRIORITY = 1
+-- Vanilla's own priority for a hand-given Prepare for expedition (CharacterInfo.HighestManualOrderPriority).
+-- A lower one would be pushed out by the bot's next order.
+SuitUp.PRIORITY = 3
 SuitUp.NET_REQ = "AssignedSuits.SuitUpReq"
 SuitUp.REFUSE = "Only the captain or an admin can order everyone to suit up."
 SuitUp.OFF_TEXT = "Suit-up is off after an error; type assignedsuits in the console for details."
@@ -183,6 +185,7 @@ end
 
 -- Server handler for a client's request: the captain or an admin may toggle.
 function SuitUp.handle_request(sender, AS)
+    if SuitUp.disabled then return SuitUp.OFF_TEXT end
     if not AS.Net.is_privileged(sender) then return SuitUp.REFUSE end
     return SuitUp.toggle(AS)
 end
@@ -232,6 +235,22 @@ function SuitUp.install(AS, authoritative)
     if not authoritative then return end
     local patches = AS.patches
 
+    -- The request receiver goes in first, so a client always gets a reply (OFF_TEXT when suit-up is off).
+    if _G.SERVER then
+        local net_ok, net_err = pcall(function()
+            _G.Networking.Receive(SuitUp.NET_REQ, function(_, sender)
+                local handled, reply = pcall(SuitUp.handle_request, sender, AS)
+                if not handled then
+                    AS.log_once("SuitUpRequest", reply)
+                    return
+                end
+                AS.Commands.send_reply(sender, "[AssignedSuits] " .. tostring(reply))
+            end)
+        end)
+        patches["SuitUpRequest"] = net_ok and "on" or ("FAILED: " .. tostring(net_err))
+        if not net_ok then AS.log("could not receive suit-up requests: " .. tostring(net_err)) end
+    end
+
     local ok, err = pcall(function()
         Hook.Patch("AssignedSuits.SuitUpNoScooter", "Barotrauma.AIObjectiveGetItems", "Act", { "System.Single" },
             function(instance)
@@ -252,32 +271,8 @@ function SuitUp.install(AS, authoritative)
         AS.log("suit-up is off: could not patch Barotrauma.AIObjectiveGetItems.Act: " .. tostring(err))
         return
     end
-
-    local prefab_ok, prefab = pcall(SuitUp.find_prefab, AS.Ownership)
-    if not prefab_ok or prefab == nil then
-        SuitUp.disabled = true
-        patches["SuitUp"] = "OFF: order " .. SuitUp.ORDER_ID .. " not found; F8 does nothing"
-        AS.log("suit-up is off: " .. patches["SuitUp"])
-        return
-    end
+    -- The order prefab is looked up when F8 is pressed; a missing one then turns suit-up off with a log line.
     patches["SuitUp"] = "on"
-
-    if _G.SERVER then
-        local net_ok, net_err = pcall(function()
-            _G.Networking.Receive(SuitUp.NET_REQ, function(_, sender)
-                local handled, reply = pcall(SuitUp.handle_request, sender, AS)
-                if not handled then
-                    AS.log_once("SuitUpRequest", reply)
-                    return
-                end
-                AS.Commands.send_reply(sender, "[AssignedSuits] " .. tostring(reply))
-            end)
-        end)
-        if not net_ok then
-            patches["SuitUp"] = "FAILED: " .. tostring(net_err)
-            SuitUp.disabled = true
-        end
-    end
 end
 
 return SuitUp

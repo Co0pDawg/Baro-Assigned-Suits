@@ -344,7 +344,7 @@ function UI.open_picker(suit, AS)
     local model = UI.build_picker_entries(suit, AS.Ownership.get_crew_list(), AS.Ownership, restrict_to,
         suits_by_owner)
     local ok, err = pcall(function()
-        local frame = _G.GUI.Frame(_G.GUI.RectTransform(_G.Vector2(0.24, 0.48), parent_rect, _G.GUI.Anchor.Center))
+        local frame = _G.GUI.Frame(_G.GUI.RectTransform(_G.Vector2(0.3, 0.48), parent_rect, _G.GUI.Anchor.Center))
         frame.CanBeFocused = true
         UI.picker_frame = frame
         UI.picker_suit = suit
@@ -386,6 +386,8 @@ function UI.open_picker(suit, AS)
                 _G.GUI.RectTransform(_G.Vector2(1, 0.14), list.Content.RectTransform),
                 entry.label, _G.GUI.Alignment.CenterLeft, "GUIButtonSmall"
             )
+            -- A long row (name, job and suits) is cut at the button's edge instead of spilling past it.
+            pcall(function() btn.TextBlock.OverflowClip = true end)
             btn.OnClicked = function()
                 local ok_assign, res, pending = AS.Net.assign_suit(suit, entry.name, AS)
                 if not ok_assign then
