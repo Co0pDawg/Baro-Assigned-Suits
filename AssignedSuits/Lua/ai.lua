@@ -1,5 +1,6 @@
 -- Bot AI diving suit preference for AssignedSuits. Works with the LuaCs Lua sandbox on.
--- When a bot searches for diving gear (AIObjectiveGetItem with IsFindDivingGearSubObjective), the mod scans the
+-- When a bot searches for diving gear (AIObjectiveGetItem with IsFindDivingGearSubObjective, or a search for the
+-- "deepdiving" tag such as the Prepare for expedition order's), the mod scans the
 -- sub's suits once and picks a starting tier: the bot's own suit, else unassigned suits, else other crew members'
 -- suits. CheckItem then rejects suits below the current tier. If the search ends with no usable candidate (none
 -- found, or every one unreachable) and the tier gate rejected a suit in that pass, the tier drops to the next one
@@ -19,6 +20,7 @@ local TIER_RANK = { own = 3, unassigned = 2, other = 1 }
 --   rejected = true when the tier gate rejected a suit in the current search pass }
 -- tier nil means the sub has no usable suit for this search, and the mod leaves it alone.
 AI.state = {}
+AI.skipped = {}
 
 -- Set after any runtime error in the bot AI. The mod then leaves every search to vanilla until the next reload.
 AI.disabled = false
@@ -182,6 +184,7 @@ end
 
 function AI.clear_state()
     AI.state = {}
+    AI.skipped = {} -- per bot ID: the last search that didn't qualify
 end
 
 local AI_PATCHES = { "FindTargetItemBefore", "CheckItem", "HandlePotentialItems" }
@@ -198,15 +201,28 @@ function AI.disable(AS, context, err)
     AS.log_once(context, err)
 end
 
+-- True when the search is for a diving suit by tag: IdentifiersOrTags holds "deepdiving" (Tags.HeavyDivingGear).
+-- The Prepare for expedition order (F8 suit-up) searches this way, without IsFindDivingGearSubObjective.
+-- A mask search ("lightdiving" only) never matches.
+function AI.searches_suits(objective)
+    local tags = try_call(function() return objective.IdentifiersOrTags end)
+    if tags == nil then return false end
+    for _, tag in ipairs(get_ownership().to_array(tags)) do
+        if string.lower(tostring(tag)) == "deepdiving" then return true end
+    end
+    return false
+end
+
 -- True when the objective is a bot's own diving gear search that this mod should steer.
 function AI.qualifies(objective, config)
     if config ~= nil and config.enableBotAI == false then return false end
-    if try_call(function() return objective.IsFindDivingGearSubObjective end) ~= true then return false end
     if try_call(function() return objective.ContainTarget end) ~= nil then return false end
     local character = try_call(function() return objective.character end)
     -- Outpost NPCs, bandits and other teams' bots keep vanilla's choice.
     if try_call(function() return character.IsOnPlayerTeam end) ~= true then return false end
-    return AI.is_bot(character)
+    if not AI.is_bot(character) then return false end
+    if try_call(function() return objective.IsFindDivingGearSubObjective end) == true then return true end
+    return AI.searches_suits(objective) -- read last: it walks a collection
 end
 
 -- Barotrauma runtime integration ------------------------------------------------------------------
@@ -285,16 +301,23 @@ function AI.install(AS, authoritative)
     end
 
     local function find_before(instance)
-        if AI.disabled or not AI.qualifies(instance, AS.Config) then return end
-        if instance.EvaluateAllItems ~= true then
-            -- Collect every match into itemCandidates, so vanilla's HandlePotentialItems drops unreachable ones.
-            instance.EvaluateAllItems = true
-        end
+        if AI.disabled or AS.Config.enableBotAI == false then return end
         local bot = instance.character
-        local entry = AI.state[bot.ID]
+        local id = bot.ID
+        local entry = AI.state[id]
         if entry ~= nil and entry.objective == instance then
             AI.begin_search(instance, bot, nil, AS.Ownership) -- keeps the state; resets rejections on a new pass
             return
+        end
+        -- FindTargetItem runs every frame while a bot searches; remember the search that didn't qualify.
+        if AI.skipped[id] == instance then return end
+        if not AI.qualifies(instance, AS.Config) then
+            AI.skipped[id] = instance
+            return
+        end
+        if instance.EvaluateAllItems ~= true then
+            -- Collect every match into itemCandidates, so vanilla's HandlePotentialItems drops unreachable ones.
+            instance.EvaluateAllItems = true
         end
         AI.begin_search(instance, bot, bot.Submarine.GetItems(true), AS.Ownership)
     end

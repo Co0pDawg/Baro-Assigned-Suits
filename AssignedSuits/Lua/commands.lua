@@ -2,7 +2,8 @@
 
 local Commands = {}
 
-Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | hotkey <key> | reload | debug <on|off> | help]"
+Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key>"
+    .. " | reload | debug <on|off> | help]"
 
 local function try_call(fn, ...)
     local ok, a = pcall(fn, ...)
@@ -211,6 +212,7 @@ function Commands.console(args, AS)
         return
     elseif sub == "list" or sub == "status" then
         AS.log("v" .. AS.VERSION .. " | hotkey=" .. tostring(AS.Config.hotkey)
+            .. " | suitUpHotkey=" .. tostring(AS.Config.suitUpHotkey)
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
             .. " | tooltip=" .. tostring(AS.Config.enableTooltip))
         local patch_list = {}
@@ -246,19 +248,27 @@ function Commands.console(args, AS)
             function(line) AS.log(line) end
         )
         return
-    elseif sub == "hotkey" then
+    elseif sub == "suitup" then
+        if AS.SuitUp == nil then return end
+        local text = AS.SuitUp.request(AS)
+        AS.log(text or "Suit-up request sent; the server replies in chat.")
+        return
+    elseif sub == "hotkey" or sub == "suithotkey" then
+        local field = sub == "hotkey" and "hotkey" or "suitUpHotkey"
+        local example = sub == "hotkey" and "F7" or "F8"
         local spec = trim(tostring(args[2] or ""))
         if spec == "" then
-            AS.log("Current hotkey: " .. tostring(AS.Config.hotkey) .. " (usage: assignedsuits hotkey F7)")
+            AS.log("Current " .. field .. ": " .. tostring(AS.Config[field])
+                .. " (usage: assignedsuits " .. sub .. " " .. example .. ")")
             return
         end
         if AS.UI ~= nil and AS.UI.parse_hotkey(spec) == nil then
-            AS.log("Invalid hotkey '" .. spec .. "'. Example: F7, Ctrl+Shift+U, Alt+K.")
+            AS.log("Invalid hotkey '" .. spec .. "'. Example: " .. example .. ", Ctrl+Shift+U, Alt+K.")
             return
         end
-        AS.Config.hotkey = spec
+        AS.Config[field] = spec
         AS.save_config()
-        AS.log("Hotkey set to " .. spec .. " and saved.")
+        AS.log((sub == "hotkey" and "Hotkey" or "Suit-up hotkey") .. " set to " .. spec .. " and saved.")
         return
     elseif sub == "reload" then
         AS.load_config()

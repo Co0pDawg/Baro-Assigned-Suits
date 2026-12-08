@@ -4,6 +4,7 @@
 local function default_config()
     return {
         hotkey = "F7",
+        suitUpHotkey = "F8",
         enableTooltip = true,
         enableBotAI = true,
         debug = false,

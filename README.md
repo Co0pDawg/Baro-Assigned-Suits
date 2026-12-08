@@ -1,6 +1,6 @@
 # Assigned Suits
 
-A Barotrauma Lua mod for assigning diving suits to specific crew members, for singleplayer and multiplayer. Bots take their own suit first.
+A Barotrauma Lua mod for assigning diving suits to specific crew members, for singleplayer and multiplayer. Bots take their own suit first, and one key tells every bot to suit up.
 
 Not yet tested with SBAI (3822006749).
 
@@ -14,13 +14,15 @@ Not yet tested with SBAI (3822006749).
 - **Ownership.** Each suit remembers its owner as an item tag, `suitowner:<encoded name>`, keyed by the character's name (not case-sensitive). The tag is saved with the campaign and survives a save and reload.
   - Only diving suits can be assigned: the vanilla diving, abyss, combat, respawn and broken suits, the clown exosuit, PUCS and the exosuit, plus modded suits worn as outer clothes.
   - Diving masks, oxygen tanks and lockers can't be assigned.
+  - A person can own several suits. Assigning a suit to someone keeps the suits they already own.
 - **Bots.** When a bot looks for a diving suit, it ranks the suits it can use in three tiers:
   1. its own suit;
   2. unassigned suits;
   3. other crew members' suits.
 
-  The bot first looks only at the best tier that has a usable suit on the sub. If every suit in that tier turns out to be out of reach, it moves on to the next tier and searches again. So it takes another crew member's suit only when it can't use any own or unassigned suit. Within a tier, the game's usual choice decides (distance, condition, depth rating). Masks and other gear are left to the game. Only your own crew's bots are affected; outpost NPCs and other teams keep the game's choice. This works with the LuaCs Lua sandbox on (the default). If any part of the bot logic fails (for example after a game update), the mod switches bot suit preference off until the Lua reloads, so bots behave exactly as in vanilla. `assignedsuits status` then shows the patches as `OFF`.
-- **Picker and tooltips.** Press **F7** while hovering over a suit's inventory slot, looking at a suit or a locker that holds one suit, or wearing a suit. A crew picker opens; choose someone to assign the suit to, or press **Unassign Suit**. Suit tooltips and the world HUD show `Assigned to: <name>`. The hotkey does nothing while you type in chat or the console.
+  A suit that someone else is wearing or carrying doesn't count. So if a bot owns an exosuit and a diving suit and you wear its exosuit, the bot takes its diving suit. The bot first looks only at the best tier that has a usable suit on the sub. If every suit in that tier turns out to be out of reach, it moves on to the next tier and searches again. So it takes another crew member's suit only when it can't use any own or unassigned suit. Within a tier, the game's usual choice decides (distance, condition, depth rating). Masks and other gear are left to the game. Only your own crew's bots are affected; outpost NPCs and other teams keep the game's choice. This works with the LuaCs Lua sandbox on (the default). If any part of the bot logic fails (for example after a game update), the mod switches bot suit preference off until the Lua reloads, so bots behave exactly as in vanilla. `assignedsuits status` then shows the patches as `OFF`.
+- **Suit-up (F8).** Press **F8** to give every bot on your crew the game's own **Prepare for expedition** order, without the scooter: each bot puts on a suit (its own first, by the tiers above), takes up to two oxygen tanks, and keeps the suit on. Press **F8** again to dismiss those orders; bots then take their suits off once they're in a dry, safe room. The order stays across campaign rounds until you dismiss it. F8 never touches a Prepare for expedition order you gave by hand, and skips player-controlled characters. In multiplayer only the captain or an admin can use it; anyone else gets "Only the captain or an admin can order everyone to suit up." If anything in suit-up fails, F8 is switched off (`assignedsuits status` shows `SuitUp` as `OFF`) and the rest of the mod keeps working.
+- **Picker and tooltips.** Press **F7** while hovering over a suit's inventory slot, looking at a suit or a locker that holds one suit, or wearing a suit. A crew picker opens; choose someone to assign the suit to, or press **Unassign Suit**. Each row shows the suits that person owns, e.g. `Bob (Mechanic) [Bot] — Exosuit, Diving Suit`, `— Exosuit, Diving Suit +1` for three or more, or `— no suit`. Suit tooltips and the world HUD show `Assigned to: <name>`. The hotkey does nothing while you type in chat or the console.
 - **Multiplayer permissions** (decided by the server; singleplayer has no restrictions):
   - Admins (Console Commands or Manage Campaign permission) and a living **captain** may assign any suit to anyone and unassign any suit.
   - Everyone else may assign a suit **only to their own character**, and only when the suit is unassigned or already theirs. They may unassign only their own suit. Anything else is refused with a chat reply: "You can only assign suits to yourself; ask the captain or an admin."
@@ -35,7 +37,7 @@ Chat commands act on the hovered, looked-at or worn suit:
 - `!unassignsuit`: clears the suit's owner.
 - `!suits`: lists the assigned suits and counts the unassigned ones.
 
-Console (**F3**): `assignedsuits [list | assign <name|me> | unassign | hotkey <key> | reload | debug <on|off> | help]`.
+Console (**F3**): `assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key> | reload | debug <on|off> | help]`. `assignedsuits suitup` does the same as F8.
 `assignedsuits` on its own shows the version, the settings, the state of each game patch and the assigned suits. The server console has admin rights.
 
 ## Configuration
@@ -45,6 +47,7 @@ The mod writes `AssignedSuits.json` in the game's save folder (`Game.SaveFolder`
 | Key | Default | Meaning |
 |---|---|---|
 | `hotkey` | `"F7"` | Picker hotkey. Modifiers are allowed, e.g. `Ctrl+Shift+U`. Change it in game with `assignedsuits hotkey <key>`. |
+| `suitUpHotkey` | `"F8"` | Suit-up hotkey. Change it in game with `assignedsuits suithotkey <key>`. |
 | `enableTooltip` | `true` | Shows `Assigned to:` in suit tooltips and the world HUD. |
 | `enableBotAI` | `true` | Applies the bot tiers. |
 | `debug` | `false` | Extra logging. |
@@ -56,6 +59,9 @@ Older config files may still contain `emergencyOxygenThreshold`, `ownSuitPriorit
 - **Custom save path.** LuaCs only lets mods write under the default save folder. If you set a custom save path in the game settings, the config can't be written; the mod logs the error and uses the defaults.
 - **Renaming.** Ownership follows the character's name. A renamed character loses its suits, and two crew members with the same name share them.
 - **Shallow own suit.** When the game isn't forcing a bot to find better pressure protection, a bot may take its own suit even when that suit isn't rated for the current depth and an unassigned one is.
+- **Suit-up order slots.** The suit-up order takes a bot's lowest order slot. A new order you give that bot can push it out, as with any low-priority order; press F8 twice to give it again.
+- **Crew list icon.** In multiplayer the suit-up order doesn't show as an icon in other players' crew lists. The bots still follow it.
+- **Tankless suits.** A bot wearing a suit with no oxygen tank in it may still take the suit off when it runs short of air in a breathable room. That's the game's own rule.
 - **Unreachable suits cost time.** Each tier whose suits all turn out to be out of reach costs the bot one more search, so it may take a moment longer to fall back to an unassigned or someone else's suit.
 
 ## Verification

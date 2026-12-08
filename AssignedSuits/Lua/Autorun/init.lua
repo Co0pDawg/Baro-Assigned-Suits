@@ -1,5 +1,5 @@
 -- AssignedSuits: persistent per-suit crew ownership, bot suit preference (own, then unassigned, then other),
--- hotkey crew-picker UI, slot/world tooltips, and SP/MP sync.
+-- hotkey crew-picker UI, slot/world tooltips, SP/MP sync, and a suit-up hotkey for every bot.
 
 AssignedSuits = {}
 AssignedSuits.Path = ...
@@ -29,6 +29,7 @@ end
 local load_defaults = dofile(AS.Path .. "/Lua/defaultConfig.lua")
 AS.Ownership = dofile(AS.Path .. "/Lua/ownership.lua")
 AS.AI = dofile(AS.Path .. "/Lua/ai.lua")
+AS.SuitUp = dofile(AS.Path .. "/Lua/suitup.lua")
 AS.Net = dofile(AS.Path .. "/Lua/net.lua")
 AS.Commands = dofile(AS.Path .. "/Lua/commands.lua")
 if CLIENT then
@@ -105,6 +106,7 @@ local authoritative = (SERVER == true) or (try_call(function() return Game.IsSin
 local client = (CLIENT == true)
 
 AS.AI.install(AS, authoritative)
+AS.SuitUp.install(AS, authoritative)
 AS.Net.install(AS, authoritative, client)
 AS.Commands.install(AS, authoritative, client)
 if client and AS.UI ~= nil then
@@ -113,4 +115,5 @@ end
 
 AS.log("loaded (v" .. AS.VERSION .. ", "
     .. (authoritative and client and "singleplayer" or (authoritative and "server" or "client"))
-    .. "). Type assignedsuits in console or press " .. tostring(AS.Config.hotkey) .. ".")
+    .. "). Type assignedsuits in console or press " .. tostring(AS.Config.hotkey) .. "; "
+    .. tostring(AS.Config.suitUpHotkey) .. " suits up the bots.")

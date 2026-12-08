@@ -84,12 +84,13 @@ function UI.parse_hotkey(spec)
     return parsed
 end
 
-function UI.is_hotkey_triggered(config, key_hit_fn, key_down_fn, input_blocked)
+-- key_field: the config key holding the hotkey ("hotkey" for the picker, "suitUpHotkey" for suit-up).
+function UI.is_hotkey_triggered(config, key_hit_fn, key_down_fn, input_blocked, key_field)
     if input_blocked then return false end
     if config == nil or type(key_hit_fn) ~= "function" or type(key_down_fn) ~= "function" then
         return false
     end
-    local spec = UI.parse_hotkey(config.hotkey)
+    local spec = UI.parse_hotkey(config[key_field or "hotkey"])
     if spec == nil then return false end
 
     local alt_down = key_down_fn("LeftAlt") == true or key_down_fn("RightAlt") == true
@@ -181,10 +182,37 @@ function UI.format_tooltip_text(base_text, owner_name)
     return base .. "\n" .. line
 end
 
+-- Suit names per owner (normalized name -> list), from one pass over Ownership.collect_suits().
+function UI.suits_by_owner(suits, ownership)
+    ownership = ownership or get_ownership()
+    local by_owner = {}
+    for _, entry in ipairs(suits or {}) do
+        local key = ownership.normalize_name(entry.owner)
+        if key ~= "" then
+            by_owner[key] = by_owner[key] or {}
+            local names = by_owner[key]
+            names[#names + 1] = entry.name
+        end
+    end
+    return by_owner
+end
+
+-- "no suit", "Exosuit", "Exosuit, Diving Suit", or "Exosuit, Diving Suit +1" for three or more.
+function UI.format_suit_list(names)
+    names = names or {}
+    if #names == 0 then return "no suit" end
+    local text = table.concat({ names[1], names[2] }, ", ")
+    if #names > 2 then text = text .. " +" .. (#names - 2) end
+    return text
+end
+
+UI.SUIT_SEPARATOR = " — " -- an em dash
+
 -- restrict_to: on a multiplayer client without admin or captain rights, the player's own character name.
 -- The picker then lists only that character, and Unassign is offered only for the player's own suit.
 -- The server enforces the same rule (Net.check_permission); this only hides choices it would refuse.
-function UI.build_picker_entries(suit, crew_list, ownership, restrict_to)
+-- suits_by_owner (from UI.suits_by_owner): when given, each label ends with the member's suits.
+function UI.build_picker_entries(suit, crew_list, ownership, restrict_to, suits_by_owner)
     ownership = ownership or get_ownership()
     local current_owner = ownership.get_suit_owner(suit)
     local entries = {}
@@ -201,6 +229,10 @@ function UI.build_picker_entries(suit, crew_list, ownership, restrict_to)
             end
             if is_bot then
                 label = label .. " [Bot]"
+            end
+            if suits_by_owner ~= nil then
+                label = label .. UI.SUIT_SEPARATOR
+                    .. UI.format_suit_list(suits_by_owner[ownership.normalize_name(name)])
             end
             entries[#entries + 1] = {
                 name = name,
@@ -307,7 +339,10 @@ function UI.open_picker(suit, AS)
     if parent_rect == nil then return false end
 
     local restrict_to = UI.picker_restriction(AS)
-    local model = UI.build_picker_entries(suit, AS.Ownership.get_crew_list(), AS.Ownership, restrict_to)
+    -- If the suit list can't be read, the picker still opens, just without each member's suits.
+    local suits_by_owner = try_call(function() return UI.suits_by_owner(AS.Ownership.collect_suits(), AS.Ownership) end)
+    local model = UI.build_picker_entries(suit, AS.Ownership.get_crew_list(), AS.Ownership, restrict_to,
+        suits_by_owner)
     local ok, err = pcall(function()
         local frame = _G.GUI.Frame(_G.GUI.RectTransform(_G.Vector2(0.24, 0.48), parent_rect, _G.GUI.Anchor.Center))
         frame.CanBeFocused = true
@@ -522,6 +557,12 @@ function UI.install(AS)
             end
 
             if try_call(function() return _G.Game.RoundStarted end) ~= true then return end
+            if AS.SuitUp ~= nil
+                and UI.is_hotkey_triggered(AS.Config, key_hit, key_down, UI.is_input_blocked(), "suitUpHotkey")
+            then
+                local text = AS.SuitUp.request(AS)
+                if text ~= nil then UI.notify(text) end
+            end
             if UI.is_hotkey_triggered(AS.Config, key_hit, key_down, UI.is_input_blocked()) then
                 if UI.picker_frame ~= nil then
                     UI.close_picker()

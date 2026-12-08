@@ -13,6 +13,7 @@ end
 local default_config_fn = load_module("defaultConfig")
 local Ownership = load_module("ownership")
 local AI = load_module("ai")
+local SuitUp = load_module("suitup")
 local Net = load_module("net")
 local Commands = load_module("commands")
 local UI = load_module("ui")
@@ -33,6 +34,8 @@ local function reset_globals()
     Net.mp_client = false
     AI.disabled = false
     AI.clear_state()
+    SuitUp.disabled = false
+    SuitUp.strip_broken = false
     UI.picker_frame = nil
     UI.picker_suit = nil
 end
@@ -226,6 +229,7 @@ local function make_env(crew_chars, world_items)
     local env = {
         Ownership = Ownership,
         AI = AI,
+        SuitUp = SuitUp,
         Net = Net,
         Commands = Commands,
         UI = UI,
@@ -241,6 +245,7 @@ local function make_env(crew_chars, world_items)
     _G.Item = { ItemList = world_items or {} }
     _G.Game = { GameSession = nil }
     AI.Ownership = Ownership
+    SuitUp.Ownership = Ownership
     Net.Ownership = Ownership
     UI.Ownership = Ownership
     return env
@@ -1076,6 +1081,12 @@ test("hotkey: F7 by default; not while typing; not with Alt; Alt+E still parses"
     local down_alt = function(k) return k == "LeftAlt" end
 
     assert_eq(UI.parse_hotkey(cfg.hotkey).key, "F7")
+    assert_eq(UI.parse_hotkey(cfg.suitUpHotkey).key, "F8")
+    local hit_f8 = function(k) return k == "F8" end
+    assert_true(UI.is_hotkey_triggered(cfg, hit_f8, down_none, false, "suitUpHotkey"))
+    assert_false(UI.is_hotkey_triggered(cfg, hit_f8, down_none, true, "suitUpHotkey"), "not while typing")
+    assert_false(UI.is_hotkey_triggered(cfg, hit_f8, down_none, false), "F8 is not the picker key")
+    assert_false(UI.is_hotkey_triggered(cfg, hit_f7, down_none, false, "suitUpHotkey"), "F7 is not suit-up")
     assert_true(UI.is_hotkey_triggered(cfg, hit_f7, down_none, false))
     assert_false(UI.is_hotkey_triggered(cfg, hit_f7, down_none, true), "typing in chat must not open the picker")
     assert_false(UI.is_hotkey_triggered(cfg, hit_f7, down_alt, false))
@@ -1180,6 +1191,7 @@ test("no Hook.Patch targets a compiler-generated member (AI, UI and the MP clien
     }
     _G.CLIENT = true
     AI.install(AS, true)
+    SuitUp.install(AS, true)
     UI.install(AS)
     _G.Game.IsMultiplayer = true
     _G.Game.AddCommand = function() end
@@ -1193,8 +1205,8 @@ test("no Hook.Patch targets a compiler-generated member (AI, UI and the MP clien
         assert_nil(string.find(target, "DisplayClass", 1, true), "compiler-generated target: " .. target)
     end
     local all = table.concat(seen, " ")
-    for _, expected in ipairs({ "FindTargetItem", "CheckItem", "HandlePotentialItems", "GetTooltip", "GetHUDTexts",
-        "AddToGUIUpdateList", "SendChatMessage" }) do
+    for _, expected in ipairs({ "FindTargetItem", "CheckItem", "HandlePotentialItems", "AIObjectiveGetItems.Act",
+        "GetTooltip", "GetHUDTexts", "AddToGUIUpdateList", "SendChatMessage" }) do
         assert_contains(all, expected, "patch call not recorded")
     end
 end)
@@ -1224,9 +1236,340 @@ test("init.lua loads an old config that still holds the removed keys", function(
     assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT)
     local config = _G.AssignedSuits.Config
     assert_eq(config.hotkey, "F9")
+    assert_eq(config.suitUpHotkey, "F8", "a config saved before suit-up gets the F8 default")
     assert_false(config.enableTooltip)
     assert_true(config.enableBotAI)
     assert_eq(next(written), nil, "loading must not rewrite the config")
+end)
+
+-- Tests: E. suit-up (F8), F. picker labels, G. several suits per person ------------------------------------
+
+-- A C# collection property: every read returns a fresh one-shot enumerable, as MoonSharp does for a game List.
+local function clr_property(object, name, values_fn)
+    local mt = getmetatable(object) or {}
+    local getters = mt.getters or {}
+    getters[name] = values_fn
+    mt.getters = getters
+    mt.__index = function(_, key)
+        local getter = getters[key]
+        if getter ~= nil then return clr_enumerable(getter()) end
+        return nil
+    end
+    return setmetatable(object, mt)
+end
+
+local function make_order(id, giver, priority)
+    local order = { Identifier = identifier(id), OrderGiver = giver, ManualPriority = priority or 3 }
+    order.WithManualPriority = function(p) return make_order(id, giver, p) end
+    order.GetDismissal = function() return { dismissal_of = order } end
+    return order
+end
+
+-- A bot whose CurrentOrders is a game-like collection, and whose SetOrder records calls and updates the orders
+-- the way Character.SetOrder does (a new order replaces one with the same identifier; a dismissal removes it).
+local function make_order_bot(name, opts)
+    opts = opts or {}
+    local bot = make_char({ name = name, is_bot = opts.is_bot, is_dead = opts.is_dead,
+        on_player_team = opts.on_player_team })
+    bot.orders = opts.orders or {}
+    bot.set_order_calls = {}
+    bot.SetOrder = function(order, is_new, speak, force)
+        if opts.set_order_error then error(opts.set_order_error) end
+        bot.set_order_calls[#bot.set_order_calls + 1] = { order = order, is_new = is_new, speak = speak, force = force }
+        local kept = {}
+        for _, o in ipairs(bot.orders) do
+            local replaced = order.dismissal_of == o
+                or (order.Identifier ~= nil and tostring(o.Identifier) == tostring(order.Identifier))
+            if not replaced then kept[#kept + 1] = o end
+        end
+        if order.dismissal_of == nil then kept[#kept + 1] = order end
+        bot.orders = kept
+    end
+    return clr_property(bot, "CurrentOrders", function() return bot.orders end)
+end
+
+-- The world for a suit-up toggle: Character.CharacterList and OrderPrefab.Prefabs as game-like collections.
+local function suitup_world(characters, controlled)
+    local AS = make_env({}, {})
+    local prefab = { Identifier = identifier("prepareforexpedition"), create_calls = {} }
+    prefab.CreateInstance = function(target_type)
+        prefab.create_calls[#prefab.create_calls + 1] = target_type
+        return make_order("prepareforexpedition", nil, 0)
+    end
+    _G.Character = clr_property({ Controlled = controlled }, "CharacterList", function() return characters end)
+    _G.OrderPrefab = clr_property({}, "Prefabs", function()
+        return { { Identifier = identifier("dismissed") }, prefab }
+    end)
+    return AS, prefab
+end
+
+test("suit-up decision: any mod order dismisses those; otherwise issue to bots with no Prepare order", function()
+    local a, b, c = {}, {}, {}
+    local action, bots = SuitUp.decide({ { bot = a, state = "none" }, { bot = b, state = "vanilla" },
+        { bot = c, state = "none" } })
+    assert_eq(action, "issue")
+    assert_eq(#bots, 2)
+    assert_eq(bots[1], a)
+    assert_eq(bots[2], c, "a bot with a vanilla Prepare order is left alone")
+
+    action, bots = SuitUp.decide({
+        { bot = a, state = "none" }, { bot = b, state = "mod" }, { bot = c, state = "vanilla" },
+    })
+    assert_eq(action, "dismiss")
+    assert_eq(#bots, 1)
+    assert_eq(bots[1], b)
+
+    assert_eq(SuitUp.result_text("issue", 6), "6 bots suiting up.")
+    assert_eq(SuitUp.result_text("issue", 1), "1 bot suiting up.")
+    assert_eq(SuitUp.result_text("dismiss", 6), "Suit-up dismissed for 6 bots.")
+    assert_eq(SuitUp.result_text("issue", 0), "No bots to suit up.")
+end)
+
+test("mod-order identification: prepareforexpedition with no order giver; vanilla always has a giver", function()
+    local player = make_char({ name = "Cooper", is_bot = false })
+    assert_true(SuitUp.is_mod_order(make_order("prepareforexpedition", nil, 1)))
+    assert_true(SuitUp.is_mod_order(make_order("PrepareForExpedition", nil, 2)), "priority shifts keep it ours")
+    assert_false(SuitUp.is_mod_order(make_order("prepareforexpedition", player, 1)), "vanilla: given by a player")
+    assert_false(SuitUp.is_mod_order(make_order("fixleaks", nil, 1)))
+    assert_false(SuitUp.is_mod_order(nil))
+
+    local bot = make_order_bot(BOT_NAME, {
+        orders = { make_order("fixleaks", player), make_order("prepareforexpedition") },
+    })
+    local state, order = SuitUp.order_state(bot, Ownership)
+    assert_eq(state, "mod")
+    assert_eq(tostring(order.Identifier), "prepareforexpedition")
+    bot.orders = { make_order("prepareforexpedition", player) }
+    assert_eq(SuitUp.order_state(bot, Ownership), "vanilla")
+    bot.orders = {}
+    assert_eq(SuitUp.order_state(bot, Ownership), "none")
+end)
+
+-- A Prepare order's optional-items fetch (AIObjectiveGetItems) with game-like collections.
+local function make_get_items(bot, source_id, tag_lists)
+    local subs = {}
+    for _, tags in ipairs(tag_lists) do
+        subs[#subs + 1] = clr_property({ Abandon = false }, "IdentifiersOrTags", function() return tags end)
+    end
+    local get_items = { character = bot, SourceObjective = { Identifier = identifier(source_id) } }
+    clr_property(get_items, "SubObjectives", function() return subs end)
+    return get_items, subs
+end
+
+test("no scooter: the mod order's scooter fetch is abandoned; tanks, suit and vanilla orders untouched", function()
+    local tags = { { "oxygensource" }, { "scooter" } }
+    local found = SuitUp.scooter_objectives(make_get_items(nil, "x", tags).SubObjectives, Ownership)
+    assert_eq(#found, 1, "pure list rule: only the scooter fetch")
+
+    local bot = make_order_bot(BOT_NAME, { orders = { make_order("prepareforexpedition", nil, 1) } })
+    local get_items, subs = make_get_items(bot, "prepareforexpedition", tags)
+    assert_eq(SuitUp.strip_scooter(get_items, Ownership), 1)
+    assert_false(subs[1].Abandon, "oxygen tanks stay")
+    assert_true(subs[2].Abandon, "the scooter fetch is abandoned before the bot moves for it")
+
+    local player = make_char({ name = "Cooper", is_bot = false })
+    local vanilla_bot = make_order_bot(BOT_NAME, { orders = { make_order("prepareforexpedition", player) } })
+    local vanilla_items, vanilla_subs = make_get_items(vanilla_bot, "prepareforexpedition", tags)
+    assert_eq(SuitUp.strip_scooter(vanilla_items, Ownership), 0)
+    assert_false(vanilla_subs[2].Abandon, "a vanilla Prepare order keeps its scooter")
+
+    local other_items, other_subs = make_get_items(bot, "findweapon", tags)
+    assert_eq(SuitUp.strip_scooter(other_items, Ownership), 0)
+    assert_false(other_subs[2].Abandon, "only fetches made for a Prepare for expedition order")
+end)
+
+test("F8 toggle: issues to eligible bots via Character.SetOrder; a second press dismisses only mod orders", function()
+    local player = make_char({ name = "Cooper", is_bot = false })
+    local controlled_bot = make_order_bot("Controlled")
+    local vanilla_order = make_order("prepareforexpedition", player)
+    local bots = {
+        make_order_bot("A"), make_order_bot("B"),
+        make_order_bot("Dead", { is_dead = true }),
+        make_order_bot("Bandit", { on_player_team = false }),
+        make_order_bot("Vanilla", { orders = { vanilla_order } }),
+        controlled_bot,
+    }
+    local AS, prefab = suitup_world({ player, table.unpack(bots) }, controlled_bot)
+
+    assert_eq(SuitUp.toggle(AS), "2 bots suiting up.")
+    assert_list(prefab.create_calls, { 0, 0 }, "CreateInstance(OrderTargetType.Entity), one order per bot")
+    for i = 1, 2 do
+        local call = bots[i].set_order_calls[1]
+        assert_eq(#bots[i].set_order_calls, 1)
+        assert_eq(call.order.ManualPriority, 1)
+        assert_nil(call.order.OrderGiver)
+        assert_true(call.is_new)
+        assert_false(call.speak)
+        assert_true(call.force)
+    end
+    for i = 3, 6 do assert_eq(#bots[i].set_order_calls, 0, bots[i].Name) end
+
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 2 bots.")
+    for i = 1, 2 do
+        local call = bots[i].set_order_calls[2]
+        assert_true(call.order.dismissal_of ~= nil, "dismissal order")
+        assert_false(call.is_new)
+        assert_false(call.speak)
+        assert_true(call.force)
+        assert_eq(#bots[i].orders, 0)
+    end
+    assert_eq(bots[5].orders[1], vanilla_order, "the vanilla Prepare order is never touched")
+
+    AS.logs = {}
+    Commands.console({ "suitup" }, AS)
+    assert_contains(table.concat(AS.logs, " | "), "2 bots suiting up.", "console subcommand toggles too")
+end)
+
+test("suit-up permission: captain, admin or server console toggles; a crewmate is refused; clients send", function()
+    stub_permissions()
+    local bot = make_order_bot("A")
+    local AS = suitup_world({ bot }, nil)
+    local crewmate = make_client(make_char({ name = "Bob", is_bot = false }))
+    assert_eq(SuitUp.handle_request(crewmate, AS), SuitUp.REFUSE)
+    assert_eq(#bot.set_order_calls, 0)
+    local captain = make_client(make_char({ name = "Cap", is_bot = false, job_id = "captain" }))
+    assert_eq(SuitUp.handle_request(captain, AS), "1 bot suiting up.")
+    local admin = make_client(make_char({ name = "Ad", is_bot = false }), { "ManageCampaign" })
+    assert_eq(SuitUp.handle_request(admin, AS), "Suit-up dismissed for 1 bot.")
+    assert_eq(SuitUp.handle_request(nil, AS), "1 bot suiting up.", "server console")
+
+    local sent = {}
+    _G.DeliveryMethod = { Reliable = "Reliable" }
+    _G.Networking = {
+        Start = function(name) return { name = name } end,
+        Send = function(msg) sent[#sent + 1] = msg.name end,
+    }
+    Net.mp_client = true
+    local calls = #bot.set_order_calls
+    assert_nil(SuitUp.request(AS), "the reply comes from the server")
+    assert_list(sent, { SuitUp.NET_REQ })
+    assert_eq(#bot.set_order_calls, calls, "a client never calls SetOrder")
+end)
+
+test("E failures switch off suit-up only: the tier gate keeps working, and the reverse", function()
+    local AS, hook = install_ai(nil, "Act")
+    SuitUp.install(AS, true)
+    assert_contains(AS.patches["SuitUpNoScooter"], "FAILED")
+    assert_contains(AS.patches["SuitUp"], "OFF")
+    assert_eq(SuitUp.toggle(AS), SuitUp.OFF_TEXT, "never issues an order without the scooter strip")
+    assert_false(AI.disabled)
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_false(check_item(hook, obj, s.free), "the tier gate still runs")
+
+    SuitUp.disabled = false
+    local broken = make_order_bot("A", { set_order_error = "SetOrder failed" })
+    local world = suitup_world({ broken }, nil)
+    world.patches["SuitUp"] = "on"
+    assert_eq(SuitUp.toggle(world), SuitUp.OFF_TEXT)
+    assert_true(SuitUp.disabled)
+    assert_contains(world.patches["SuitUp"], "OFF: disabled after an error")
+    assert_eq(#world.once, 1)
+    assert_false(AI.disabled, "a SetOrder error doesn't touch the tier gate")
+
+    SuitUp.disabled = false
+    AI.disable(AS, "CheckItem", "boom")
+    assert_false(SuitUp.disabled, "a tier-gate error doesn't touch suit-up")
+end)
+
+test("a broken scooter strip at runtime dismisses the mod's orders and stops suit-up", function()
+    local AS, hook = install_ai()
+    local bot = make_order_bot("A", { orders = { make_order("prepareforexpedition", nil, 1) } })
+    local world = suitup_world({ bot }, nil)
+    world.patches = AS.patches
+    SuitUp.install(world, true)
+    assert_eq(AS.patches["SuitUp"], "on")
+    local get_items = make_get_items(bot, "prepareforexpedition", { { "scooter" } })
+    getmetatable(get_items).getters.SubObjectives = function() error("cannot read SubObjectives") end
+    hook.patches["AssignedSuits.SuitUpNoScooter"].fn(get_items, {})
+    assert_true(SuitUp.strip_broken)
+    assert_true(SuitUp.disabled)
+    assert_eq(#bot.orders, 0, "the mod's order is dismissed, so the bot never goes for a scooter")
+end)
+
+test("Prepare's suit fetch (deepdiving tag) is tier-gated; tanks and masks are not; non-matches read once", function()
+    local _, hook = install_ai()
+    local s = tier_items()
+    local bot = make_bot(BOT_NAME, s.list)
+    local reads = 0
+    local function prepare_fetch(tags)
+        local obj = make_objective(bot)
+        obj.IsFindDivingGearSubObjective = false
+        return clr_property(obj, "IdentifiersOrTags", function()
+            reads = reads + 1
+            return tags
+        end)
+    end
+    local suit_fetch = prepare_fetch({ "deepdiving" })
+    run_patch(hook, "FindTargetItemBefore", suit_fetch)
+    assert_true(suit_fetch.EvaluateAllItems)
+    assert_nil(check_item(hook, suit_fetch, s.own))
+    assert_false(check_item(hook, suit_fetch, s.free), "own tier first, as in a vanilla diving gear search")
+
+    for _, tags in ipairs({ { "oxygensource" }, { "lightdiving" }, { "scooter" } }) do
+        local fetch = prepare_fetch(tags)
+        reads = 0
+        run_patch(hook, "FindTargetItemBefore", fetch)
+        run_patch(hook, "FindTargetItemBefore", fetch)
+        assert_false(fetch.EvaluateAllItems, tags[1])
+        assert_eq(reads, 1, tags[1] .. ": tags read once, not every frame")
+        assert_nil(check_item(hook, fetch, s.free), tags[1])
+    end
+end)
+
+test("several suits per person: one worn by someone else, the bot still takes its other own suit", function()
+    local _, hook = install_ai()
+    local other_char = make_char({ name = OTHER_NAME })
+    local exosuit = make_suit("Exosuit", BOT_NAME)
+    exosuit.ParentInventory = { Owner = other_char } -- Cooper wears Bob's exosuit
+    local diving = make_suit("Diving Suit", BOT_NAME)
+    local free = make_suit("free")
+    local bot = make_bot(BOT_NAME, { exosuit, free, diving })
+    local available = AI.scan_available(bot.items, bot, Ownership)
+    assert_true(available.own, "the diving suit is still the bot's own and usable")
+    local obj = make_objective(bot)
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_nil(check_item(hook, obj, diving), "takes its other own suit")
+    assert_false(check_item(hook, obj, free), "stays on the own tier")
+end)
+
+test("assigning a suit keeps the person's other suits (no swap)", function()
+    local AS = make_env({}, {})
+    local first = make_suit("Exosuit", "Bob")
+    local second = make_suit("Diving Suit")
+    assert_true(Net.assign_suit(second, "Bob", AS))
+    assert_eq(Ownership.get_suit_owner(first), "Bob")
+    assert_eq(Ownership.get_suit_owner(second), "Bob")
+end)
+
+test("picker labels list each member's suits from one pass over the sub's suits", function()
+    assert_eq(UI.format_suit_list({}), "no suit")
+    assert_eq(UI.format_suit_list(nil), "no suit")
+    assert_eq(UI.format_suit_list({ "Exosuit" }), "Exosuit")
+    assert_eq(UI.format_suit_list({ "Exosuit", "Diving Suit" }), "Exosuit, Diving Suit")
+    assert_eq(UI.format_suit_list({ "Exosuit", "Diving Suit", "PUCS" }), "Exosuit, Diving Suit +1")
+    assert_eq(UI.format_suit_list({ "A", "B", "C", "D" }), "A, B +2")
+
+    local exo = make_suit("Exosuit", "bob")
+    local diving = make_suit("Diving Suit", "Bob")
+    local ek = make_suit("EK Hardsuit", BOT_NAME, "diving,deepdiving,divingsuit,light,human")
+    local free = make_suit("Free Suit")
+    local by_owner = UI.suits_by_owner(Ownership.collect_suits(clr_enumerable({ exo, diving, ek, free })), Ownership)
+    local crew = {
+        { name = "Bob", job = "Mechanic", is_bot = true },
+        { name = BOT_NAME, job = "Assistant", is_bot = true },
+        { name = "Cooper", job = "Captain", is_bot = false },
+    }
+    local model = UI.build_picker_entries(ek, crew, Ownership, nil, by_owner)
+    assert_eq(model.entries[1].label, "Bob (Mechanic) [Bot]" .. UI.SUIT_SEPARATOR .. "Exosuit, Diving Suit")
+    assert_eq(model.entries[2].label, "* " .. BOT_NAME .. " (Assistant) [Bot]" .. UI.SUIT_SEPARATOR .. "EK Hardsuit")
+    assert_eq(model.entries[3].label, "Cooper (Captain)" .. UI.SUIT_SEPARATOR .. "no suit")
+    assert_eq(UI.SUIT_SEPARATOR, " — ", "an em dash")
+
+    local restricted = UI.build_picker_entries(free, crew, Ownership, "Bob", by_owner)
+    assert_eq(#restricted.entries, 1)
+    assert_eq(restricted.entries[1].label, "Bob (Mechanic) [Bot]" .. UI.SUIT_SEPARATOR .. "Exosuit, Diving Suit")
 end)
 
 -- Tests: chat commands, sync and replies ----------------------------------------------------------
