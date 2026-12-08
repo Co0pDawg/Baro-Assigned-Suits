@@ -31,6 +31,8 @@ local function reset_globals()
         _G[name] = nil
     end
     Net.mp_client = false
+    AI.disabled = false
+    AI.clear_state()
     UI.picker_frame = nil
     UI.picker_suit = nil
 end
@@ -132,6 +134,13 @@ local function make_item(opts)
             Name = opts.name or "Diving Suit",
             Tags = opts.prefab_tags,
         },
+        HasTag = function(t)
+            local target = string.lower(tostring(t))
+            for _, tag in ipairs(tag_list) do
+                if string.lower(tag) == target then return true end
+            end
+            return false
+        end,
         GetTags = function()
             local copy = {}
             for _, t in ipairs(tag_list) do copy[#copy + 1] = t end
@@ -246,6 +255,7 @@ local function make_hook()
         adds = {},
     }
     hook.Patch = function(id, class_name, method, params, fn, hook_type)
+        if method == hook.fail_method then error("no method " .. method) end
         if type(params) == "function" then
             hook_type = fn
             fn = params
@@ -281,8 +291,9 @@ local function sandbox_allows(type_name)
     return starts("Barotrauma.")
 end
 
--- Installs ai.lua as the server would, under the sandbox rules. fail_field = a field whose unlock fails.
-local function install_ai(fail_field)
+-- Installs ai.lua as the server would, under the sandbox rules. fail_field = a field whose unlock fails,
+-- fail_method = a method whose Hook.Patch fails.
+local function install_ai(fail_field, fail_method)
     local AS = make_env({}, {})
     local unlocked, registered = {}, {}
     _G.Descriptors = { ["Barotrauma.AIObjectiveGetItem"] = { name = "GetItem" } }
@@ -298,6 +309,7 @@ local function install_ai(fail_field)
         end,
     }
     _G.Hook = make_hook()
+    _G.Hook.fail_method = fail_method
     AI.install(AS, true)
     return AS, _G.Hook, unlocked, registered
 end
@@ -538,6 +550,24 @@ test("scan_available: counts usable suits by tier (real tags); skips broken, rem
     assert_false(available.other)
 end)
 
+test("scan_available: prefilters on HasTag('deepdiving'), the tag vanilla's suit search uses", function()
+    local bot = make_bot(BOT_NAME, {})
+    local shallow = make_suit("shallow", nil, "diving,human") -- is_diving_suit accepts it; vanilla never finds it
+    assert_true(Ownership.is_diving_suit(shallow))
+    local asked = {}
+    local has_tag = shallow.HasTag
+    shallow.HasTag = function(t)
+        asked[#asked + 1] = tostring(t)
+        return has_tag(t)
+    end
+    assert_false(AI.scan_available({ shallow }, bot, Ownership).unassigned)
+    assert_list(asked, { "deepdiving" })
+
+    local plain = make_suit("plain")
+    plain.HasTag = nil -- a failing HasTag read falls back to the tag scan
+    assert_true(AI.scan_available({ plain }, bot, Ownership).unassigned)
+end)
+
 test("AI.install: sandbox-allowed types only, the five fields used, three patches, roundEnd hook", function()
     local AS, hook, unlocked, registered = install_ai()
     assert_list(registered, { "Barotrauma.AIObjectiveGetItem", AI.CANDIDATE_LIST_TYPE })
@@ -569,6 +599,30 @@ test("AI.install: a failed setup step installs no patch and says so in the statu
     assert_contains(AS.patches["field_currentSearchIndex"], "FAILED")
     assert_contains(AS.patches["CheckItem"], "OFF")
     assert_contains(AS.logs[#AS.logs], "bot suit preference is off")
+end)
+
+test("AI.install: HandlePotentialItems patch fails -> no tier gate is installed", function()
+    local AS, hook = install_ai(nil, "HandlePotentialItems")
+    assert_contains(AS.patches["HandlePotentialItems"], "FAILED")
+    assert_contains(AS.patches["CheckItem"], "OFF")
+    assert_contains(AS.patches["FindTargetItemBefore"], "OFF")
+    assert_nil(hook.patches["AssignedSuits.CheckItem"])
+    assert_nil(hook.patches["AssignedSuits.FindTargetItemBefore"])
+end)
+
+test("AI.install: FindTargetItem or CheckItem patch fails -> the mod stays out of every search", function()
+    for _, method in ipairs({ "FindTargetItem", "CheckItem" }) do
+        local _, hook = install_ai(nil, method)
+        local s = tier_items()
+        local obj = make_objective(make_bot(BOT_NAME, s.list))
+        if hook.patches["AssignedSuits.FindTargetItemBefore"] then
+            run_patch(hook, "FindTargetItemBefore", obj)
+        end
+        assert_false(obj.EvaluateAllItems, method)
+        if hook.patches["AssignedSuits.CheckItem"] then
+            assert_nil(check_item(hook, obj, s.free), method)
+        end
+    end
 end)
 
 test("AI.install: a client (not authoritative) installs nothing", function()
@@ -704,6 +758,7 @@ test("non-qualifying searches are never steered", function()
         { "not a diving gear search", function(o) o.IsFindDivingGearSubObjective = false end },
         { "contain-target search", function(o) o.ContainTarget = {} end },
         { "dead bot", function(o) o.character.IsDead = true end },
+        { "outpost NPC or enemy (not on the player team)", function(o) o.character.IsOnPlayerTeam = false end },
     }
     for _, case in ipairs(cases) do
         local bot = make_bot(BOT_NAME, s.list)
@@ -732,6 +787,42 @@ test("a failing engine read is logged once and changes nothing", function()
     assert_eq(obj.currentSearchIndex, 99)
     assert_eq(#AS.once, 1)
     assert_contains(AS.once[1], "HandlePotentialItems")
+
+    -- The gate turns off for good: vanilla suit choice from now on, shown in the status output.
+    assert_nil(check_item(hook, obj, s.free), "the old search is no longer gated")
+    local fresh = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", fresh)
+    assert_false(fresh.EvaluateAllItems)
+    assert_eq(fresh.character.get_items_calls, 0)
+    assert_nil(check_item(hook, fresh, s.free))
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(table.concat(AS.logs, " | "), "CheckItem=OFF: disabled after an error")
+    assert_eq(#AS.once, 1)
+end)
+
+test("AI.disabled: check_item and escalate leave even an active search to vanilla", function()
+    local _, hook = install_ai()
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    search_pass(hook, obj)
+    AI.disabled = true -- state left in place, so only the flag stands between the search and the gate
+    assert_nil(AI.check_item(obj, s.free, true, Ownership))
+    obj.isDoneSeeking = true
+    assert_nil(AI.escalate(obj))
+    assert_true(obj.isDoneSeeking)
+end)
+
+test("enableBotAI=false: the search isn't widened, scanned or gated", function()
+    local AS, hook = install_ai()
+    AS.Config.enableBotAI = false
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_false(obj.EvaluateAllItems)
+    assert_eq(obj.character.get_items_calls, 0)
+    AS.Config.enableBotAI = true -- even switched back on, the search it never began isn't gated
+    assert_nil(check_item(hook, obj, s.free))
 end)
 
 -- Tests: B. multiplayer permissions -----------------------------------------------------------------

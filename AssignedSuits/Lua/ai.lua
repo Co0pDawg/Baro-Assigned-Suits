@@ -20,6 +20,9 @@ local TIER_RANK = { own = 3, unassigned = 2, other = 1 }
 -- tier nil means the sub has no usable suit for this search, and the mod leaves it alone.
 AI.state = {}
 
+-- Set after any runtime error in the bot AI. The mod then leaves every search to vanilla until the next reload.
+AI.disabled = false
+
 local function get_ownership()
     if AssignedSuits ~= nil and AssignedSuits.Ownership ~= nil then
         return AssignedSuits.Ownership
@@ -91,6 +94,8 @@ local function is_held_by_other(item, bot_id)
 end
 
 -- Which tiers have at least one suit the bot could use: not removed, not broken, not held by someone else.
+-- HasTag("deepdiving") is a cheap prefilter: vanilla's suit search looks for that tag (Tags.HeavyDivingGear), so an
+-- item without it is never found. LuaCs converts the string to an Identifier. If the read fails, the tag scan decides.
 function AI.scan_available(items, bot, ownership)
     ownership = ownership or get_ownership()
     local bot_name = ownership.character_name(bot)
@@ -98,7 +103,8 @@ function AI.scan_available(items, bot, ownership)
     local bot_id = try_call(function() return bot.ID end)
     local available = { own = false, unassigned = false, other = false }
     for _, item in ipairs(ownership.to_array(items)) do
-        if ownership.is_diving_suit(item)
+        if try_call(function() return item.HasTag("deepdiving") end) ~= false
+            and ownership.is_diving_suit(item)
             and try_call(function() return item.Removed end) ~= true
             and (tonumber(try_call(function() return item.Condition end)) or 0) > 0
             and not is_held_by_other(item, bot_id)
@@ -141,7 +147,7 @@ end
 
 -- CheckItem After: returns false to reject a suit below the current tier, nil to keep vanilla's result.
 function AI.check_item(objective, item, original, ownership)
-    if original ~= true then return nil end
+    if AI.disabled or original ~= true then return nil end
     local entry = AI.state_for(objective)
     if entry == nil then return nil end
     ownership = ownership or get_ownership()
@@ -157,6 +163,7 @@ end
 -- next tier and restart the search. A lower tier can only let in suits the gate rejected, so with no rejection the
 -- empty result is vanilla's own and is left alone. Returns the new tier, or nil when nothing changed.
 function AI.escalate(objective)
+    if AI.disabled then return nil end
     local entry = AI.state_for(objective)
     if entry == nil or entry.rejected ~= true then return nil end
     if objective.targetItem ~= nil or objective.isDoneSeeking ~= true then return nil end
@@ -177,12 +184,29 @@ function AI.clear_state()
     AI.state = {}
 end
 
+local AI_PATCHES = { "FindTargetItemBefore", "CheckItem", "HandlePotentialItems" }
+
+-- Turns the bot AI off after a runtime error: logs it once, drops all state, and shows it in the status output.
+function AI.disable(AS, context, err)
+    AI.disabled = true
+    AI.clear_state()
+    for _, name in ipairs(AI_PATCHES) do
+        if AS.patches[name] == "on" then
+            AS.patches[name] = "OFF: disabled after an error in " .. context .. "; bots use vanilla suit choice"
+        end
+    end
+    AS.log_once(context, err)
+end
+
 -- True when the objective is a bot's own diving gear search that this mod should steer.
 function AI.qualifies(objective, config)
     if config ~= nil and config.enableBotAI == false then return false end
     if try_call(function() return objective.IsFindDivingGearSubObjective end) ~= true then return false end
     if try_call(function() return objective.ContainTarget end) ~= nil then return false end
-    return AI.is_bot(try_call(function() return objective.character end))
+    local character = try_call(function() return objective.character end)
+    -- Outpost NPCs, bandits and other teams' bots keep vanilla's choice.
+    if try_call(function() return character.IsOnPlayerTeam end) ~= true then return false end
+    return AI.is_bot(character)
 end
 
 -- Barotrauma runtime integration ------------------------------------------------------------------
@@ -190,6 +214,7 @@ end
 function AI.install(AS, authoritative)
     AI.Ownership = AS.Ownership
     AI.clear_state()
+    AI.disabled = false
     if not authoritative then return end
 
     local patches = AS.patches
@@ -231,17 +256,36 @@ function AI.install(AS, authoritative)
     }) do
         ready = unlock_field(field_name) and ready
     end
-    if not ready then
-        local reason = "OFF: setup failed; bots use vanilla suit choice"
-        patches["FindTargetItemBefore"] = reason
-        patches["CheckItem"] = reason
-        patches["HandlePotentialItems"] = reason
+    local function setup_failed(reason)
+        for _, name in ipairs(AI_PATCHES) do
+            local current = patches[name]
+            if current == nil or string.sub(current, 1, 6) ~= "FAILED" then patches[name] = reason end
+        end
         AS.log("bot suit preference is off: " .. reason)
+    end
+    if not ready then
+        setup_failed("OFF: setup failed; bots use vanilla suit choice")
+        return
+    end
+
+    -- Escalation goes in first: without it the tier gate could keep a bot from ever reaching a lower tier.
+    if not patch("HandlePotentialItems", "HandlePotentialItems", { "System.Single" }, function(instance)
+        local ok, result = pcall(AI.escalate, instance)
+        if not ok then
+            AI.disable(AS, "HandlePotentialItems", result)
+            return
+        end
+        if result ~= nil and AS.Config.debug == true then
+            AS.log("bot " .. tostring(AS.Ownership.character_name(instance.character))
+                .. " found no reachable suit in its tier; now trying " .. result .. " suits")
+        end
+    end, Hook.HookMethodType.After) then
+        setup_failed("OFF: HandlePotentialItems patch failed; bots use vanilla suit choice")
         return
     end
 
     local function find_before(instance)
-        if not AI.qualifies(instance, AS.Config) then return end
+        if AI.disabled or not AI.qualifies(instance, AS.Config) then return end
         if instance.EvaluateAllItems ~= true then
             -- Collect every match into itemCandidates, so vanilla's HandlePotentialItems drops unreachable ones.
             instance.EvaluateAllItems = true
@@ -255,32 +299,24 @@ function AI.install(AS, authoritative)
         AI.begin_search(instance, bot, bot.Submarine.GetItems(true), AS.Ownership)
     end
 
-    patch("FindTargetItemBefore", "FindTargetItem", nil, function(instance)
+    local searching = patch("FindTargetItemBefore", "FindTargetItem", nil, function(instance)
         local ok, err = pcall(find_before, instance)
-        if not ok then AS.log_once("FindTargetItemBefore", err) end
+        if not ok then AI.disable(AS, "FindTargetItemBefore", err) end
     end, Hook.HookMethodType.Before)
 
-    patch("CheckItem", "CheckItem", { "Barotrauma.Item" }, function(instance, ptable)
+    local gating = patch("CheckItem", "CheckItem", { "Barotrauma.Item" }, function(instance, ptable)
         if AS.Config.enableBotAI == false then return end
         local ok, result = pcall(AI.check_item, instance, ptable["item"], ptable.OriginalReturnValue, AS.Ownership)
         if not ok then
-            AS.log_once("CheckItem", result)
+            AI.disable(AS, "CheckItem", result)
             return
         end
         if result == false then return false end
     end, Hook.HookMethodType.After)
 
-    patch("HandlePotentialItems", "HandlePotentialItems", { "System.Single" }, function(instance)
-        local ok, result = pcall(AI.escalate, instance)
-        if not ok then
-            AS.log_once("HandlePotentialItems", result)
-            return
-        end
-        if result ~= nil and AS.Config.debug == true then
-            AS.log("bot " .. tostring(AS.Ownership.character_name(instance.character))
-                .. " found no reachable suit in its tier; now trying " .. result .. " suits")
-        end
-    end, Hook.HookMethodType.After)
+    if not (searching and gating) then
+        AI.disable(AS, "install", "a bot AI patch failed to install")
+    end
 
     Hook.Add("roundEnd", "AssignedSuits.AIRoundEnd", AI.clear_state)
 end
