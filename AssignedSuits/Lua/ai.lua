@@ -1,18 +1,22 @@
--- Bot AI diving suit preference for AssignedSuits.
--- When a bot searches for diving gear (AIObjectiveGetItem with IsFindDivingGearSubObjective), the search is forced to
--- collect every passing item into itemCandidates. When the search ends, vanilla sorts that list by priority and
--- HandlePotentialItems takes the first reachable entry. This module reorders the sorted list into tiers:
--- the bot's own suit, then unassigned suits, then everything else (other crew members' suits and non-suit gear),
--- keeping vanilla's order inside each tier.
+-- Bot AI diving suit preference for AssignedSuits. Works with the LuaCs Lua sandbox on.
+-- When a bot searches for diving gear (AIObjectiveGetItem with IsFindDivingGearSubObjective), the mod scans the
+-- sub's suits once and picks a starting tier: the bot's own suit, else unassigned suits, else other crew members'
+-- suits. CheckItem then rejects suits below the current tier. If the search ends with no usable candidate (none
+-- found, or every one unreachable), the tier drops to the next one that has suits and the search restarts.
+-- Inside a tier, vanilla's own priorities decide. Masks and other gear are never touched.
 
 local AI = {}
 
--- Closed generic names, without assembly names, so they resolve in Barotrauma.dll (client) and DedicatedServer.dll.
+-- Closed generic name without assembly names, so it resolves in Barotrauma.dll (client) and DedicatedServer.dll.
+-- Registering it makes itemCandidates userdata, so its Count is readable. The sandbox allows System.Collections.*.
 AI.CANDIDATE_LIST_TYPE = "System.Collections.Generic.List`1[[System.ValueTuple`2[[Barotrauma.Item],[System.Single]]]]"
-AI.CANDIDATE_ENTRY_TYPE = "System.ValueTuple`2[[Barotrauma.Item],[System.Single]]"
+AI.TIERS = { "own", "unassigned", "other" } -- best first
+local TIER_RANK = { own = 3, unassigned = 2, other = 1 }
 
-local TIER_RANK = { own = 1, unassigned = 2 }
-local OTHER_RANK = 3
+-- Per-bot search state, keyed by the bot's entity ID:
+-- { objective = AIObjectiveGetItem, tier = "own"|"unassigned"|"other"|nil, available = {...}, abandon_delay = n }
+-- tier nil means the sub has no usable suit for this search, and the mod leaves it alone.
+AI.state = {}
 
 local function get_ownership()
     if AssignedSuits ~= nil and AssignedSuits.Ownership ~= nil then
@@ -47,91 +51,120 @@ function AI.classify_suit(item, bot_name, ownership)
     return "other"
 end
 
--- Pure ordering. items is the candidate list's items in vanilla order (1-based).
--- Returns the new order as an array of 1-based source positions, and whether it differs from vanilla's.
--- Diving suits rank own > unassigned > other; anything Ownership.is_diving_suit rejects ranks with "other".
-function AI.order_candidates(items, bot_name, ownership)
+-- Pure tier rules ------------------------------------------------------------------------------------
+
+-- The best tier with a usable suit, or nil when there is none.
+function AI.start_tier(available)
+    for _, tier in ipairs(AI.TIERS) do
+        if available[tier] then return tier end
+    end
+    return nil
+end
+
+-- True when a suit of item_tier may be taken while searching current_tier. Better tiers are always allowed.
+function AI.allowed(item_tier, current_tier)
+    return (TIER_RANK[item_tier] or 0) >= (TIER_RANK[current_tier] or 0)
+end
+
+-- The next worse tier that has a usable suit, or nil when there is none.
+function AI.next_tier(current, available)
+    local past_current = false
+    for _, tier in ipairs(AI.TIERS) do
+        if past_current and available[tier] then return tier end
+        if tier == current then past_current = true end
+    end
+    return nil
+end
+
+-- Engine-facing helpers -------------------------------------------------------------------------------
+
+-- True when another character (not the bot) carries or wears the item.
+local function is_held_by_other(item, bot_id)
+    return try_call(function()
+        local owner = item.ParentInventory.Owner
+        -- Only characters have Info; on an item (a locker) reading it raises, which counts as "not held".
+        if owner == nil or owner.Info == nil then return false end
+        return owner.ID ~= bot_id
+    end) == true
+end
+
+-- Which tiers have at least one suit the bot could use: not removed, not broken, not held by someone else.
+function AI.scan_available(items, bot, ownership)
     ownership = ownership or get_ownership()
-    local buckets = { {}, {}, {} }
-    for index, item in ipairs(items) do
-        local rank = OTHER_RANK
-        if ownership.is_diving_suit(item) then
-            rank = TIER_RANK[AI.classify_suit(item, bot_name, ownership)] or OTHER_RANK
-        end
-        local bucket = buckets[rank]
-        bucket[#bucket + 1] = index
-    end
-    local order = {}
-    local changed = false
-    for _, bucket in ipairs(buckets) do
-        for _, index in ipairs(bucket) do
-            order[#order + 1] = index
-            if index ~= #order then changed = true end
+    local bot_name = ownership.character_name(bot)
+    if bot_name == nil then return nil end
+    local bot_id = try_call(function() return bot.ID end)
+    local available = { own = false, unassigned = false, other = false }
+    for _, item in ipairs(ownership.to_array(items)) do
+        if ownership.is_diving_suit(item)
+            and try_call(function() return item.Removed end) ~= true
+            and (tonumber(try_call(function() return item.Condition end)) or 0) > 0
+            and not is_held_by_other(item, bot_id)
+        then
+            available[AI.classify_suit(item, bot_name, ownership)] = true
         end
     end
-    return order, changed
+    return available
 end
 
--- Reads the Item of one List<(Item, float)> entry. Raises when neither accessor works.
-function AI.read_entry_item(entry)
-    local ok, item = pcall(function() return entry.Item1 end)
-    if ok and item ~= nil then return item end
-    local ok_named, named = pcall(function() return entry.item end)
-    if ok_named and named ~= nil then return named end
-    error("cannot read the item of a candidate entry: " .. tostring(ok and "Item1 is nil" or item))
+-- Starts (or keeps) the state for this bot's search. items is the sub's item list, the one vanilla searches.
+function AI.begin_search(objective, bot, items, ownership)
+    local id = bot.ID
+    local entry = AI.state[id]
+    if entry ~= nil and entry.objective == objective then return entry end
+    local available = AI.scan_available(items, bot, ownership)
+    entry = {
+        objective = objective,
+        available = available,
+        tier = available and AI.start_tier(available) or nil,
+        abandon_delay = try_call(function() return objective.abandonDelayIfItemNotFound end),
+    }
+    AI.state[id] = entry
+    return entry
 end
 
--- Moves entries so that position p holds the entry first seen at order[p]. mirror tracks which original position
--- sits at each list position, and is updated after every engine call so a rollback can start from it.
-local function apply_order(list, entries, mirror, order)
-    for position = 1, #order do
-        local wanted = order[position]
-        if mirror[position] ~= wanted then
-            local current = nil
-            for probe = position + 1, #mirror do
-                if mirror[probe] == wanted then
-                    current = probe
-                    break
-                end
-            end
-            if current == nil then error("candidate order lost track of entry " .. tostring(wanted)) end
-            -- Insert first, then remove the old copy, so a failure never drops an entry.
-            list.Insert(position - 1, entries[wanted])
-            table.insert(mirror, position, wanted)
-            list.RemoveAt(current)
-            table.remove(mirror, current + 1)
-        end
-    end
+-- The active state for this objective, or nil when the mod isn't steering it.
+function AI.state_for(objective)
+    local id = try_call(function() return objective.character.ID end)
+    if id == nil then return nil end
+    local entry = AI.state[id]
+    if entry == nil or entry.tier == nil or entry.objective ~= objective then return nil end
+    return entry
 end
 
--- Reorders the engine's itemCandidates list in place. Every entry is read before the first change; if a read
--- fails the list is untouched. If a change fails, the original order is restored before the error is raised.
--- Returns true when the order changed.
-function AI.reorder_candidate_list(list, bot_name, ownership)
+-- CheckItem After: returns false to reject a suit below the current tier, nil to keep vanilla's result.
+function AI.check_item(objective, item, original, ownership)
+    if original ~= true then return nil end
+    local entry = AI.state_for(objective)
+    if entry == nil then return nil end
     ownership = ownership or get_ownership()
-    local count = list.Count
-    if count < 2 then return false end
+    if not ownership.is_diving_suit(item) then return nil end
+    local bot_name = ownership.character_name(objective.character)
+    if bot_name == nil then return nil end
+    if AI.allowed(AI.classify_suit(item, bot_name, ownership), entry.tier) then return nil end
+    return false
+end
 
-    local entries, items = {}, {}
-    for index = 0, count - 1 do
-        local entry = list[index]
-        entries[index + 1] = entry
-        items[index + 1] = AI.read_entry_item(entry)
+-- HandlePotentialItems After: when the search found nothing usable, drop to the next tier and restart the search.
+-- Returns the new tier, or nil when nothing changed.
+function AI.escalate(objective)
+    local entry = AI.state_for(objective)
+    if entry == nil then return nil end
+    if objective.targetItem ~= nil or objective.isDoneSeeking ~= true then return nil end
+    if objective.itemCandidates.Count ~= 0 then return nil end
+    local lower = AI.next_tier(entry.tier, entry.available)
+    if lower == nil then return nil end -- vanilla abandons as usual
+    entry.tier = lower
+    objective.currentSearchIndex = 0
+    objective.isDoneSeeking = false
+    if entry.abandon_delay ~= nil then
+        objective.abandonDelayIfItemNotFound = entry.abandon_delay
     end
+    return lower
+end
 
-    local order, changed = AI.order_candidates(items, bot_name, ownership)
-    if not changed then return false end
-
-    local mirror = {}
-    for index = 1, count do mirror[index] = index end
-    local ok, err = pcall(apply_order, list, entries, mirror, order)
-    if not ok then
-        local identity = {}
-        for index = 1, count do identity[index] = index end
-        pcall(apply_order, list, entries, mirror, identity)
-        error(err, 0)
-    end
-    return true
+function AI.clear_state()
+    AI.state = {}
 end
 
 -- True when the objective is a bot's own diving gear search that this mod should steer.
@@ -146,9 +179,11 @@ end
 
 function AI.install(AS, authoritative)
     AI.Ownership = AS.Ownership
+    AI.clear_state()
     if not authoritative then return end
 
     local patches = AS.patches
+    local class_name = "Barotrauma.AIObjectiveGetItem"
 
     local function register(name, type_name)
         local ok, err = pcall(function() LuaUserData.RegisterType(type_name) end)
@@ -157,36 +192,40 @@ function AI.install(AS, authoritative)
         return ok
     end
 
-    local function unlock_field(type_name, field_name)
+    local function unlock_field(field_name)
         local ok, err = pcall(function()
-            LuaUserData.MakeFieldAccessible(_G.Descriptors[type_name], field_name)
+            LuaUserData.MakeFieldAccessible(_G.Descriptors[class_name], field_name)
         end)
         patches["field_" .. field_name] = ok and "on" or ("FAILED: " .. tostring(err))
-        if not ok then AS.log("could not unlock " .. type_name .. "." .. field_name .. ": " .. tostring(err)) end
+        if not ok then AS.log("could not unlock " .. class_name .. "." .. field_name .. ": " .. tostring(err)) end
         return ok
     end
 
-    local function patch(name, method, fn, hook_type)
+    local function patch(name, method, params, fn, hook_type)
         local ok, err = pcall(function()
-            Hook.Patch("AssignedSuits." .. name, "Barotrauma.AIObjectiveGetItem", method, fn, hook_type)
+            if params ~= nil then
+                Hook.Patch("AssignedSuits." .. name, class_name, method, params, fn, hook_type)
+            else
+                Hook.Patch("AssignedSuits." .. name, class_name, method, fn, hook_type)
+            end
         end)
         patches[name] = ok and "on" or ("FAILED: " .. tostring(err))
-        if not ok then AS.log("could not patch Barotrauma.AIObjectiveGetItem." .. method .. ": " .. tostring(err)) end
+        if not ok then AS.log("could not patch " .. class_name .. "." .. method .. ": " .. tostring(err)) end
         return ok
     end
 
-    register("reg_AIObjectiveGetItem", "Barotrauma.AIObjectiveGetItem")
-    local fields_ok = unlock_field("Barotrauma.AIObjectiveGetItem", "itemCandidates")
-    fields_ok = unlock_field("Barotrauma.AIObjectiveGetItem", "isDoneSeeking") and fields_ok
-    -- The list must be userdata (not a copied table) to reorder it, and its entries must be readable.
-    -- The Lua sandbox (LuaCs default) refuses to register System.ValueTuple, so the entries cannot be read there.
-    local list_ok = register("reg_CandidateList", AI.CANDIDATE_LIST_TYPE)
-    local entry_ok = register("reg_CandidateEntry", AI.CANDIDATE_ENTRY_TYPE)
-
-    if not (fields_ok and list_ok and entry_ok) then
-        local reason = "OFF: bot candidates unreadable (Lua sandbox on?); bots use vanilla suit choice"
+    local ready = register("reg_AIObjectiveGetItem", class_name)
+    ready = register("reg_CandidateList", AI.CANDIDATE_LIST_TYPE) and ready
+    for _, field_name in ipairs({
+        "isDoneSeeking", "currentSearchIndex", "itemCandidates", "targetItem", "abandonDelayIfItemNotFound",
+    }) do
+        ready = unlock_field(field_name) and ready
+    end
+    if not ready then
+        local reason = "OFF: setup failed; bots use vanilla suit choice"
         patches["FindTargetItemBefore"] = reason
-        patches["FindTargetItemAfter"] = reason
+        patches["CheckItem"] = reason
+        patches["HandlePotentialItems"] = reason
         AS.log("bot suit preference is off: " .. reason)
         return
     end
@@ -194,29 +233,43 @@ function AI.install(AS, authoritative)
     local function find_before(instance)
         if not AI.qualifies(instance, AS.Config) then return end
         if instance.EvaluateAllItems ~= true then
+            -- Collect every match into itemCandidates, so vanilla's HandlePotentialItems drops unreachable ones.
             instance.EvaluateAllItems = true
         end
+        local bot = instance.character
+        local entry = AI.state[bot.ID]
+        if entry ~= nil and entry.objective == instance then return end
+        AI.begin_search(instance, bot, bot.Submarine.GetItems(true), AS.Ownership)
     end
 
-    local function find_after(instance)
-        if not AI.qualifies(instance, AS.Config) then return end
-        if instance.isDoneSeeking ~= true then return end
-        local list = instance.itemCandidates
-        if list == nil then return end
-        local bot_name = AS.Ownership.character_name(instance.character)
-        if bot_name == nil then return end
-        AI.reorder_candidate_list(list, bot_name, AS.Ownership)
-    end
-
-    patch("FindTargetItemBefore", "FindTargetItem", function(instance)
+    patch("FindTargetItemBefore", "FindTargetItem", nil, function(instance)
         local ok, err = pcall(find_before, instance)
         if not ok then AS.log_once("FindTargetItemBefore", err) end
     end, Hook.HookMethodType.Before)
 
-    patch("FindTargetItemAfter", "FindTargetItem", function(instance)
-        local ok, err = pcall(find_after, instance)
-        if not ok then AS.log_once("FindTargetItemAfter", err) end
+    patch("CheckItem", "CheckItem", { "Barotrauma.Item" }, function(instance, ptable)
+        if AS.Config.enableBotAI == false then return end
+        local ok, result = pcall(AI.check_item, instance, ptable["item"], ptable.OriginalReturnValue, AS.Ownership)
+        if not ok then
+            AS.log_once("CheckItem", result)
+            return
+        end
+        if result == false then return false end
     end, Hook.HookMethodType.After)
+
+    patch("HandlePotentialItems", "HandlePotentialItems", { "System.Single" }, function(instance)
+        local ok, result = pcall(AI.escalate, instance)
+        if not ok then
+            AS.log_once("HandlePotentialItems", result)
+            return
+        end
+        if result ~= nil and AS.Config.debug == true then
+            AS.log("bot " .. tostring(AS.Ownership.character_name(instance.character))
+                .. " found no reachable suit in its tier; now trying " .. result .. " suits")
+        end
+    end, Hook.HookMethodType.After)
+
+    Hook.Add("roundEnd", "AssignedSuits.AIRoundEnd", AI.clear_state)
 end
 
 return AI

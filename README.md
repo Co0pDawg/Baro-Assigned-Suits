@@ -19,7 +19,7 @@ Not yet tested with SBAI (3822006749).
   2. unassigned suits;
   3. other crew members' suits.
 
-  A bot takes another crew member's suit only when it can't use any own or unassigned suit. Within a tier, the game's usual choice decides (distance, condition, depth rating). Masks and other gear are left to the game.
+  The bot first looks only at the best tier that has a usable suit on the sub. If every suit in that tier turns out to be out of reach, it moves on to the next tier and searches again. So it takes another crew member's suit only when it can't use any own or unassigned suit. Within a tier, the game's usual choice decides (distance, condition, depth rating). Masks and other gear are left to the game. This works with the LuaCs Lua sandbox on (the default).
 - **Picker and tooltips.** Press **F7** while hovering over a suit's inventory slot, looking at a suit or a locker that holds one suit, or wearing a suit. A crew picker opens; choose someone to assign the suit to, or press **Unassign Suit**. Suit tooltips and the world HUD show `Assigned to: <name>`. The hotkey does nothing while you type in chat or the console.
 - **Multiplayer permissions** (decided by the server; singleplayer has no restrictions):
   - Admins (Console Commands or Manage Campaign permission) and a living **captain** may assign any suit to anyone and unassign any suit.
@@ -53,13 +53,10 @@ Older config files may still contain `emergencyOxygenThreshold`, `ownSuitPriorit
 
 ## Known issues
 
-- **Bot tiers need the Lua sandbox off where bots are simulated.** The bot tiers reorder the game's list of candidate suits. That list's entries are .NET value tuples, and the LuaCs Lua sandbox, which is on by default, doesn't let mods read them.
-  - With the sandbox on, the console status shows `FindTargetItemAfter=OFF ...` and bots pick suits as in vanilla. Assignments, the picker, tooltips and commands still work.
-  - To use the bot tiers, turn on **Disable Lua Sandbox** in the LuaCs settings. Only singleplayer, or the server in multiplayer, needs it; clients joining a server don't.
-  - LuaCs marks that setting as dangerous: it lifts the sandbox for every Lua mod you run.
 - **Custom save path.** LuaCs only lets mods write under the default save folder. If you set a custom save path in the game settings, the config can't be written; the mod logs the error and uses the defaults.
 - **Renaming.** Ownership follows the character's name. A renamed character loses its suits, and two crew members with the same name share them.
-- **Shallow own suit.** A bot that needs a suit for depth may take its own suit even when that suit isn't rated for the current depth and an unassigned one is.
+- **Shallow own suit.** When the game isn't forcing a bot to find better pressure protection, a bot may take its own suit even when that suit isn't rated for the current depth and an unassigned one is.
+- **Unreachable suits cost time.** Each tier whose suits all turn out to be out of reach costs the bot one more search, so it may take a moment longer to fall back to an unassigned or someone else's suit.
 
 ## Verification
 

@@ -173,6 +173,7 @@ local function make_char(opts)
     opts = opts or {}
     local worn_suit = opts.worn_suit
     return {
+        ID = opts.id or new_id(),
         Name = opts.name or "Bot",
         IsBot = opts.is_bot ~= false,
         IsHuman = opts.is_human ~= false,
@@ -262,82 +263,37 @@ local function make_hook()
     return hook
 end
 
--- Stand-in for the engine's List<(Item, float)>: 0-based indexer that throws out of range, like C#.
-local function make_list(entries)
-    local store = {}
-    for i, entry in ipairs(entries) do store[i] = entry end
-    local list = { inserts = 0, removes = 0, insert_calls = 0 }
-    list.Insert = function(index, entry)
-        list.insert_calls = list.insert_calls + 1
-        if list.insert_calls == list.fail_insert_at then
-            error("Insert failed (test)")
-        end
-        if index < 0 or index > #store then error("Index must be within the bounds of the List.") end
-        table.insert(store, index + 1, entry)
-        list.inserts = list.inserts + 1
-    end
-    list.RemoveAt = function(index)
-        if index < 0 or index >= #store then error("Index was out of range.") end
-        table.remove(store, index + 1)
-        list.removes = list.removes + 1
-    end
-    list.snapshot = function()
-        local copy = {}
-        for i, entry in ipairs(store) do copy[i] = entry end
-        return copy
-    end
-    return setmetatable(list, {
-        __index = function(_, key)
-            if key == "Count" then return #store end
-            if type(key) == "number" then
-                if key < 0 or key >= #store or key % 1 ~= 0 then error("Index was out of range.") end
-                return store[key + 1]
-            end
-            return nil
-        end,
-    })
-end
-
-local function entry(item, priority)
-    return { Item1 = item, Item2 = priority or 1 }
-end
-
--- An entry whose Item1 can't be read, like an unregistered ValueTuple under the Lua sandbox.
-local function unreadable_entry()
-    return setmetatable({}, {
-        __index = function() error("cannot convert clr type System.ValueTuple`2") end,
-    })
-end
-
-local function names_of(entries)
-    local out = {}
-    for i, e in ipairs(entries) do out[i] = e.Item1 and e.Item1.Name or "?" end
-    return out
-end
-
-local function same_entries(a, b)
-    if #a ~= #b then return false end
-    for i = 1, #a do
-        if a[i] ~= b[i] then return false end
-    end
-    return true
-end
-
 local BOT_NAME = "Artie Doolittle"
 local OTHER_NAME = "O'Connor, Jr."
 
--- Installs ai.lua as the server would, with LuaUserData and Hook stubs. refuse = set of type names to refuse.
-local function install_ai(refuse)
+-- Mirror of LuaCs SafeLuaUserDataService.CanBeRegistered (v1.0.122). The Lua sandbox is on by default, so every
+-- type the mod registers must pass it.
+local function sandbox_allows(type_name)
+    local function starts(prefix) return string.sub(type_name, 1, #prefix) == prefix end
+    if starts("Barotrauma.Lua") or starts("Barotrauma.Cs") then return false end
+    if type_name == "System.Single" or type_name == "System.Console" then return true end
+    for _, prefix in ipairs({ "System.Collections", "Microsoft.Xna", "FarseerPhysics", "HomeAndHarbor." }) do
+        if starts(prefix) then return true end
+    end
+    for _, prefix in ipairs({ "Barotrauma.IO", "Barotrauma.ToolBox", "Barotrauma.SaveUtil", "Barotrauma.Steam." }) do
+        if starts(prefix) then return false end
+    end
+    return starts("Barotrauma.")
+end
+
+-- Installs ai.lua as the server would, under the sandbox rules. fail_field = a field whose unlock fails.
+local function install_ai(fail_field)
     local AS = make_env({}, {})
     local unlocked, registered = {}, {}
     _G.Descriptors = { ["Barotrauma.AIObjectiveGetItem"] = { name = "GetItem" } }
     _G.LuaUserData = {
         RegisterType = function(type_name)
-            if refuse ~= nil and refuse[type_name] then error("Type " .. type_name .. " can't be registered") end
+            if not sandbox_allows(type_name) then error("Type " .. type_name .. " can't be registered") end
             registered[#registered + 1] = type_name
             return {}
         end,
         MakeFieldAccessible = function(descriptor, field)
+            if field == fail_field then error("field " .. field .. " not found") end
             unlocked[#unlocked + 1] = descriptor.name .. "." .. field
         end,
     }
@@ -346,15 +302,65 @@ local function install_ai(refuse)
     return AS, _G.Hook, unlocked, registered
 end
 
-local function make_objective(bot, list)
+-- A bot on a sub whose GetItems(true) returns items (vanilla's own search list).
+local function make_bot(name, items)
+    local bot = make_char({ name = name })
+    bot.get_items_calls = 0
+    bot.Submarine = {
+        GetItems = function(also_connected)
+            if also_connected ~= true then error("GetItems must include connected subs") end
+            bot.get_items_calls = bot.get_items_calls + 1
+            return items
+        end,
+    }
+    return bot
+end
+
+-- An AIObjectiveGetItem for diving gear. itemCandidates stands in for the engine List: only Count is read.
+local function make_objective(bot)
     return {
         IsFindDivingGearSubObjective = true,
         ContainTarget = nil,
         character = bot,
         EvaluateAllItems = false,
-        isDoneSeeking = true,
-        itemCandidates = list,
+        isDoneSeeking = false,
+        currentSearchIndex = 57,
+        targetItem = nil,
+        abandonDelayIfItemNotFound = 5,
+        itemCandidates = { Count = 0 },
     }
+end
+
+local function run_patch(hook, name, ...)
+    return hook.patches["AssignedSuits." .. name].fn(...)
+end
+
+-- CheckItem After for an item vanilla accepted (or rejected, when original is false).
+local function check_item(hook, objective, item, original)
+    if original == nil then original = true end
+    return run_patch(hook, "CheckItem", objective, { item = item, OriginalReturnValue = original })
+end
+
+-- Vanilla finished a search with nothing usable (none found, or HandlePotentialItems dropped every unreachable one).
+local function finish_empty(hook, objective)
+    objective.isDoneSeeking = true
+    objective.currentSearchIndex = 99
+    objective.itemCandidates.Count = 0
+    objective.targetItem = nil
+    objective.abandonDelayIfItemNotFound = 4.9
+    run_patch(hook, "HandlePotentialItems", objective, { deltaTime = 0.1 })
+end
+
+-- Suits for the bot-tier tests: own, unassigned, another crew member's, and a mask that never takes part.
+local function tier_items()
+    local items = {
+        own = make_suit("own", BOT_NAME),
+        free = make_suit("free"),
+        other = make_suit("other", OTHER_NAME),
+        mask = make_item({ name = "mask", tags = MASK_TAGS, allowed_slots = { "Any", "Head" } }),
+    }
+    items.list = { items.other, items.free, items.mask, items.own }
+    return items
 end
 
 -- Tests: config and ownership -----------------------------------------------------------------------
@@ -464,108 +470,91 @@ test("crew resolution supports exact case-insensitive, prefix, substring, and de
     assert_eq(err5, "not_found")
 end)
 
--- Tests: A. bot AI candidate ordering ---------------------------------------------------------------
+-- Tests: A. bot AI suit tiers ---------------------------------------------------------------------
 
-test("order_candidates: own first, unassigned next, other last, vanilla order kept inside each tier", function()
-    local items = {
-        make_suit("other1", OTHER_NAME),
-        make_suit("free1"),
-        make_suit("own1", BOT_NAME),
-        make_suit("free2"),
-        make_suit("other2", "Jocelyn Vance"),
-        make_suit("own2", "artie doolittle"),
-    }
-    local order, changed = AI.order_candidates(items, BOT_NAME, Ownership)
-    assert_list(order, { 3, 6, 2, 4, 1, 5 })
-    assert_true(changed)
+test("tier rules: start_tier, allowed and next_tier", function()
+    local all = { own = true, unassigned = true, other = true }
+    assert_eq(AI.start_tier(all), "own")
+    assert_eq(AI.start_tier({ unassigned = true, other = true }), "unassigned")
+    assert_eq(AI.start_tier({ other = true }), "other")
+    assert_nil(AI.start_tier({ own = false, unassigned = false, other = false }))
+
+    assert_true(AI.allowed("own", "own"))
+    assert_false(AI.allowed("unassigned", "own"))
+    assert_false(AI.allowed("other", "own"))
+    assert_true(AI.allowed("own", "unassigned"), "a better tier is always allowed")
+    assert_true(AI.allowed("unassigned", "unassigned"))
+    assert_false(AI.allowed("other", "unassigned"))
+    assert_true(AI.allowed("own", "other"))
+    assert_true(AI.allowed("unassigned", "other"))
+    assert_true(AI.allowed("other", "other"))
+
+    assert_eq(AI.next_tier("own", all), "unassigned")
+    assert_eq(AI.next_tier("own", { own = true, other = true }), "other", "skips a tier with no suits")
+    assert_eq(AI.next_tier("unassigned", all), "other")
+    assert_nil(AI.next_tier("other", all))
+    assert_nil(AI.next_tier("unassigned", { own = true, unassigned = true }), "never climbs back up")
 end)
 
-test("order_candidates: another crew member's suit stays when no own or unassigned suit is listed", function()
-    local items = { make_suit("other1", OTHER_NAME), make_suit("other2", "Jocelyn Vance") }
-    local order, changed = AI.order_candidates(items, BOT_NAME, Ownership)
-    assert_list(order, { 1, 2 })
-    assert_false(changed)
+test("scan_available: counts usable suits by tier (real tags); skips broken, removed, worn by others, masks", function()
+    local bot = make_bot(BOT_NAME, {})
+    local other_char = make_char({ name = OTHER_NAME })
+    local locker = { Name = "Suit locker" } -- an item owner: has no Info
+    local own_in_hand = make_suit("own", BOT_NAME)
+    own_in_hand.ParentInventory = { Owner = bot }
+    local free_in_locker = make_suit("free")
+    free_in_locker.ParentInventory = { Owner = locker }
+    local other_worn = make_suit("other", OTHER_NAME)
+    other_worn.ParentInventory = { Owner = other_char }
+    local free_broken = make_suit("broken", nil, VANILLA_SUITS[5].tags)
+    free_broken.Condition = 0
+    local other_removed = make_suit("removed", OTHER_NAME)
+    other_removed.Removed = true
+    local own_mask = make_item({ tags = MASK_TAGS, allowed_slots = { "Head" } })
+    Ownership.set_suit_owner(own_mask, BOT_NAME)
 
-    local e1, e2 = entry(items[1], 1000), entry(items[2], 900)
-    local list = make_list({ e1, e2 })
-    assert_false(AI.reorder_candidate_list(list, BOT_NAME, Ownership))
-    assert_eq(list.Count, 2, "the other crew member's suits stay available to the bot")
-    assert_true(same_entries(list.snapshot(), { e1, e2 }))
+    local available = AI.scan_available({ own_in_hand, free_in_locker, other_worn, free_broken, other_removed },
+        bot, Ownership)
+    assert_true(available.own, "the bot's own suit, even in its own hands")
+    assert_true(available.unassigned, "a suit in a locker")
+    assert_false(available.other, "worn by its owner, or removed")
+
+    available = AI.scan_available({ free_broken, other_worn, own_mask }, bot, Ownership)
+    assert_false(available.own, "an owner tag on a mask doesn't count")
+    assert_false(available.unassigned, "a broken suit doesn't count")
+    assert_false(available.other)
 end)
 
-test("order_candidates: non-suit entries are untouched and keep their place among the 'other' tier", function()
-    local mask = make_item({ name = "mask", tags = MASK_TAGS, allowed_slots = { "Any", "Head" } })
-    local mask2 = make_item({ name = "mask2", tags = MASK_TAGS, allowed_slots = { "Any", "Head" } })
-    Ownership.set_suit_owner(mask2, BOT_NAME) -- an owner tag on a mask must not promote it
-    local order, changed = AI.order_candidates({ mask, mask2 }, BOT_NAME, Ownership)
-    assert_list(order, { 1, 2 })
-    assert_false(changed, "a masks-only list must not change")
-
-    local tank = make_item({ name = "tank", tags = TANK_TAGS })
-    local other = make_suit("other", OTHER_NAME)
-    local own = make_suit("own", BOT_NAME)
-    order = AI.order_candidates({ mask, other, own, tank }, BOT_NAME, Ownership)
-    assert_list(order, { 3, 1, 2, 4 })
-end)
-
-test("reorder_candidate_list: 0-based List reorder re-inserts the same entry objects", function()
-    local e_other = entry(make_suit("other", OTHER_NAME), 1000)
-    local e_free = entry(make_suit("free"), 900)
-    local e_mask = entry(make_item({ name = "mask", tags = MASK_TAGS, allowed_slots = { "Head" } }), 800)
-    local e_own = entry(make_suit("own", BOT_NAME), 1)
-    local list = make_list({ e_other, e_free, e_mask, e_own })
-
-    assert_true(AI.reorder_candidate_list(list, BOT_NAME, Ownership))
-    assert_eq(list.Count, 4)
-    assert_true(same_entries(list.snapshot(), { e_own, e_free, e_other, e_mask }),
-        "got " .. table.concat(names_of(list.snapshot()), ","))
-end)
-
-test("reorder_candidate_list: an unreadable entry leaves the list exactly as vanilla built it", function()
-    local e_other = entry(make_suit("other", OTHER_NAME))
-    local e_own = entry(make_suit("own", BOT_NAME))
-    local bad = unreadable_entry()
-    local list = make_list({ e_other, bad, e_own })
-    local ok = pcall(AI.reorder_candidate_list, list, BOT_NAME, Ownership)
-    assert_false(ok, "a failed read must raise so the patch logs it")
-    assert_true(same_entries(list.snapshot(), { e_other, bad, e_own }))
-    assert_eq(list.inserts + list.removes, 0, "nothing may be moved before every entry is read")
-end)
-
-test("reorder_candidate_list: a failing Insert leaves or restores vanilla's order", function()
-    local e_other = entry(make_suit("other", OTHER_NAME))
-    local e_free = entry(make_suit("free"))
-    local e_own = entry(make_suit("own", BOT_NAME))
-    for _, fail_at in ipairs({ 1, 2 }) do -- 1: the first move fails; 2: the first move succeeds, the second fails
-        local list = make_list({ e_other, e_free, e_own })
-        list.fail_insert_at = fail_at
-        local ok = pcall(AI.reorder_candidate_list, list, BOT_NAME, Ownership)
-        assert_false(ok)
-        assert_true(same_entries(list.snapshot(), { e_other, e_free, e_own }),
-            "fail at " .. fail_at .. ", got " .. table.concat(names_of(list.snapshot()), ","))
-    end
-end)
-
-test("AI.install: unlocks only the fields it uses and patches only FindTargetItem Before/After", function()
+test("AI.install: sandbox-allowed types only, the five fields used, three patches, roundEnd hook", function()
     local AS, hook, unlocked, registered = install_ai()
-    assert_list(unlocked, { "GetItem.itemCandidates", "GetItem.isDoneSeeking" })
-    assert_list(registered, { "Barotrauma.AIObjectiveGetItem", AI.CANDIDATE_LIST_TYPE, AI.CANDIDATE_ENTRY_TYPE })
-    assert_eq(#hook.patch_calls, 2)
-    for _, call in ipairs(hook.patch_calls) do
-        assert_eq(call.class_name, "Barotrauma.AIObjectiveGetItem")
-        assert_eq(call.method, "FindTargetItem")
-    end
-    assert_eq(hook.patches["AssignedSuits.FindTargetItemBefore"].hook_type, "Before")
-    assert_eq(hook.patches["AssignedSuits.FindTargetItemAfter"].hook_type, "After")
-    assert_eq(AS.patches["FindTargetItemAfter"], "on")
-    assert_eq(AS.patches["reg_CandidateEntry"], "on")
+    assert_list(registered, { "Barotrauma.AIObjectiveGetItem", AI.CANDIDATE_LIST_TYPE })
+    assert_list(unlocked, {
+        "GetItem.isDoneSeeking", "GetItem.currentSearchIndex", "GetItem.itemCandidates", "GetItem.targetItem",
+        "GetItem.abandonDelayIfItemNotFound",
+    })
+    local before = hook.patches["AssignedSuits.FindTargetItemBefore"]
+    assert_eq(before.method, "FindTargetItem")
+    assert_eq(before.hook_type, "Before")
+    assert_nil(before.params)
+    local check = hook.patches["AssignedSuits.CheckItem"]
+    assert_eq(check.method, "CheckItem")
+    assert_eq(check.hook_type, "After")
+    assert_list(check.params, { "Barotrauma.Item" })
+    local handle = hook.patches["AssignedSuits.HandlePotentialItems"]
+    assert_eq(handle.hook_type, "After")
+    assert_list(handle.params, { "System.Single" })
+    assert_eq(#hook.patch_calls, 3)
+    for _, call in ipairs(hook.patch_calls) do assert_eq(call.class_name, "Barotrauma.AIObjectiveGetItem") end
+    assert_eq(hook.adds[1].event, "roundEnd")
+    assert_eq(AS.patches["CheckItem"], "on")
+    assert_false(sandbox_allows("System.ValueTuple`2[[Barotrauma.Item],[System.Single]]"), "mirror sanity")
 end)
 
-test("AI.install: when the sandbox refuses ValueTuple, no patch is installed and the status says why", function()
-    local AS, hook = install_ai({ [AI.CANDIDATE_ENTRY_TYPE] = true })
-    assert_eq(#hook.patch_calls, 0, "EvaluateAllItems must stay vanilla when the reorder can't run")
-    assert_contains(AS.patches["reg_CandidateEntry"], "FAILED")
-    assert_contains(AS.patches["FindTargetItemAfter"], "OFF")
+test("AI.install: a failed setup step installs no patch and says so in the status", function()
+    local AS, hook = install_ai("currentSearchIndex")
+    assert_eq(#hook.patch_calls, 0)
+    assert_contains(AS.patches["field_currentSearchIndex"], "FAILED")
+    assert_contains(AS.patches["CheckItem"], "OFF")
     assert_contains(AS.logs[#AS.logs], "bot suit preference is off")
 end)
 
@@ -577,66 +566,142 @@ test("AI.install: a client (not authoritative) installs nothing", function()
     assert_eq(#_G.Hook.patch_calls, 0)
 end)
 
-test("FindTargetItem: Before sets EvaluateAllItems, After reorders a finished qualifying search", function()
-    local AS, hook = install_ai()
-    local bot = make_char({ name = BOT_NAME })
-    local e_other = entry(make_suit("other", OTHER_NAME), 1000)
-    local e_free = entry(make_suit("free"), 900)
-    local e_own = entry(make_suit("own", BOT_NAME), 1)
-    local list = make_list({ e_other, e_free, e_own })
-    local obj = make_objective(bot, list)
-
-    hook.patches["AssignedSuits.FindTargetItemBefore"].fn(obj)
+test("own tier: own suit allowed, unassigned and others' rejected, masks and vanilla rejections untouched", function()
+    local _, hook = install_ai()
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", obj)
     assert_true(obj.EvaluateAllItems)
-    hook.patches["AssignedSuits.FindTargetItemAfter"].fn(obj)
-    assert_true(same_entries(list.snapshot(), { e_own, e_free, e_other }))
+    assert_nil(check_item(hook, obj, s.own))
+    assert_false(check_item(hook, obj, s.free))
+    assert_false(check_item(hook, obj, s.other))
+    assert_nil(check_item(hook, obj, s.mask))
+    assert_nil(check_item(hook, obj, s.own, false), "a vanilla rejection stays as it is")
+end)
+
+test("escalation: own unreachable -> unassigned -> other; no lower tier -> no change", function()
+    local AS, hook = install_ai()
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", obj)
+
+    finish_empty(hook, obj) -- the own suit was unreachable
+    assert_eq(obj.currentSearchIndex, 0, "the search restarts")
+    assert_false(obj.isDoneSeeking)
+    assert_eq(obj.abandonDelayIfItemNotFound, 5, "the abandon delay is restored")
+    assert_nil(check_item(hook, obj, s.free))
+    assert_nil(check_item(hook, obj, s.own))
+    assert_false(check_item(hook, obj, s.other))
+
+    run_patch(hook, "FindTargetItemBefore", obj) -- the restarted search keeps its tier
+    assert_nil(check_item(hook, obj, s.free))
+
+    finish_empty(hook, obj) -- the unassigned suit was unreachable too
+    assert_eq(obj.currentSearchIndex, 0)
+    assert_nil(check_item(hook, obj, s.other))
+
+    finish_empty(hook, obj) -- nothing left: vanilla abandons as usual
+    assert_eq(obj.currentSearchIndex, 99)
+    assert_true(obj.isDoneSeeking)
+    assert_eq(obj.abandonDelayIfItemNotFound, 4.9)
     assert_eq(#AS.once, 0)
 end)
 
-test("FindTargetItem After: acts only when isDoneSeeking is true and the objective qualifies", function()
-    local AS, hook = install_ai()
-    local before = hook.patches["AssignedSuits.FindTargetItemBefore"].fn
-    local after = hook.patches["AssignedSuits.FindTargetItemAfter"].fn
-    local function fresh(mutate)
-        local e_other = entry(make_suit("other", OTHER_NAME))
-        local e_own = entry(make_suit("own", BOT_NAME))
-        local list = make_list({ e_other, e_own })
-        local obj = make_objective(make_char({ name = BOT_NAME }), list)
-        mutate(obj)
-        before(obj)
-        after(obj)
-        return list, { e_other, e_own }, obj
-    end
+test("escalation waits while candidates remain, a target is chosen, or the search is unfinished", function()
+    local _, hook = install_ai()
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", obj)
     local cases = {
-        { "search not finished", function(o) o.isDoneSeeking = false end },
-        { "not a diving gear search", function(o) o.IsFindDivingGearSubObjective = false end },
-        { "contain-target search", function(o) o.ContainTarget = {} end },
-        { "player character", function(o) o.character = make_char({ name = BOT_NAME, is_bot = false }) end },
-        { "dead bot", function(o) o.character = make_char({ name = BOT_NAME, is_dead = true }) end },
+        function(o) o.itemCandidates.Count = 1 end,
+        function(o) o.targetItem = s.own end,
+        function(o) o.isDoneSeeking = false end,
     }
-    for _, case in ipairs(cases) do
-        local list, original, obj = fresh(case[2])
-        assert_true(same_entries(list.snapshot(), original), case[1] .. ": list must stay vanilla")
-        if case[1] ~= "search not finished" then
-            assert_false(obj.EvaluateAllItems, case[1] .. ": EvaluateAllItems must stay vanilla")
-        end
+    for index, mutate in ipairs(cases) do
+        obj.isDoneSeeking = true
+        obj.currentSearchIndex = 99
+        obj.itemCandidates.Count = 0
+        obj.targetItem = nil
+        mutate(obj)
+        run_patch(hook, "HandlePotentialItems", obj, {})
+        assert_eq(obj.currentSearchIndex, 99, "case " .. index)
+        assert_false(check_item(hook, obj, s.free), "case " .. index .. ": still the own tier")
     end
-    AS.Config.enableBotAI = false
-    local list, original, obj = fresh(function() end)
-    assert_true(same_entries(list.snapshot(), original), "enableBotAI=false: list must stay vanilla")
-    assert_false(obj.EvaluateAllItems)
 end)
 
-test("FindTargetItem After: a failing engine access is logged once and leaves the list unchanged", function()
+test("start tier: other when only others' suits exist; no suits means no interference and one scan", function()
+    local _, hook = install_ai()
+    local other = make_suit("other", OTHER_NAME)
+    local obj = make_objective(make_bot(BOT_NAME, { other }))
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_nil(check_item(hook, obj, other), "another crew member's suit is taken when it's the only one")
+
+    local mask = make_item({ tags = MASK_TAGS, allowed_slots = { "Head" } })
+    local bot = make_bot(BOT_NAME, { mask })
+    local none = make_objective(bot)
+    run_patch(hook, "FindTargetItemBefore", none)
+    run_patch(hook, "FindTargetItemBefore", none)
+    assert_eq(bot.get_items_calls, 1, "the sub is scanned once per search, not every frame")
+    assert_nil(check_item(hook, none, make_suit("late", OTHER_NAME)))
+    finish_empty(hook, none)
+    assert_eq(none.currentSearchIndex, 99)
+end)
+
+test("state is replaced by the bot's next objective, and cleared on roundEnd", function()
+    local _, hook = install_ai()
+    local s = tier_items()
+    local bot = make_bot(BOT_NAME, s.list)
+    local first = make_objective(bot)
+    run_patch(hook, "FindTargetItemBefore", first)
+    finish_empty(hook, first)
+    assert_nil(check_item(hook, first, s.free), "first search escalated to unassigned")
+
+    local second = make_objective(bot)
+    run_patch(hook, "FindTargetItemBefore", second)
+    assert_eq(bot.get_items_calls, 2, "a new objective scans again")
+    assert_false(check_item(hook, second, s.free), "the new search starts at the own tier")
+    assert_nil(check_item(hook, first, s.other), "the old objective is no longer steered")
+
+    hook.adds[1].fn() -- roundEnd
+    assert_nil(check_item(hook, second, s.free), "roundEnd clears every state")
+end)
+
+test("non-qualifying searches are never steered", function()
     local AS, hook = install_ai()
-    local e_other = entry(make_suit("other", OTHER_NAME))
-    local bad = unreadable_entry()
-    local e_own = entry(make_suit("own", BOT_NAME))
-    local list = make_list({ e_other, bad, e_own })
-    hook.patches["AssignedSuits.FindTargetItemAfter"].fn(make_objective(make_char({ name = BOT_NAME }), list))
-    assert_true(same_entries(list.snapshot(), { e_other, bad, e_own }))
+    local s = tier_items()
+    local cases = {
+        { "player character", function(o) o.character.IsBot = false end },
+        { "not a diving gear search", function(o) o.IsFindDivingGearSubObjective = false end },
+        { "contain-target search", function(o) o.ContainTarget = {} end },
+        { "dead bot", function(o) o.character.IsDead = true end },
+    }
+    for _, case in ipairs(cases) do
+        local bot = make_bot(BOT_NAME, s.list)
+        local obj = make_objective(bot)
+        case[2](obj)
+        run_patch(hook, "FindTargetItemBefore", obj)
+        assert_eq(bot.get_items_calls, 0, case[1])
+        assert_false(obj.EvaluateAllItems, case[1])
+        assert_nil(check_item(hook, obj, s.free), case[1])
+    end
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", obj)
+    AS.Config.enableBotAI = false
+    assert_nil(check_item(hook, obj, s.free), "enableBotAI=false")
+end)
+
+test("a failing engine read is logged once and changes nothing", function()
+    local AS, hook = install_ai()
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", obj)
+    obj.isDoneSeeking = true
+    obj.currentSearchIndex = 99
+    obj.itemCandidates = setmetatable({}, { __index = function() error("cannot access Count") end })
+    run_patch(hook, "HandlePotentialItems", obj, {})
+    assert_eq(obj.currentSearchIndex, 99)
     assert_eq(#AS.once, 1)
-    assert_contains(AS.once[1], "FindTargetItemAfter")
+    assert_contains(AS.once[1], "HandlePotentialItems")
 end)
 
 -- Tests: B. multiplayer permissions -----------------------------------------------------------------
@@ -953,8 +1018,8 @@ test("no Hook.Patch targets a compiler-generated member (AI, UI and the MP clien
         assert_nil(string.find(target, "DisplayClass", 1, true), "compiler-generated target: " .. target)
     end
     local all = table.concat(seen, " ")
-    for _, expected in ipairs({ "FindTargetItem", "GetTooltip", "GetHUDTexts", "AddToGUIUpdateList",
-        "SendChatMessage" }) do
+    for _, expected in ipairs({ "FindTargetItem", "CheckItem", "HandlePotentialItems", "GetTooltip", "GetHUDTexts",
+        "AddToGUIUpdateList", "SendChatMessage" }) do
         assert_contains(all, expected, "patch call not recorded")
     end
 end)
