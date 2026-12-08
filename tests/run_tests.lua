@@ -801,6 +801,33 @@ test("a failing engine read is logged once and changes nothing", function()
     assert_eq(#AS.once, 1)
 end)
 
+test("an error in FindTargetItemBefore or CheckItem also turns the bot AI off", function()
+    local AS, hook = install_ai()
+    local s = tier_items()
+    local bot = make_bot(BOT_NAME, s.list)
+    bot.Submarine = { GetItems = function() error("cannot read the sub's items") end }
+    local obj = make_objective(bot)
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_true(AI.disabled, "FindTargetItemBefore error")
+    assert_contains(AS.once[1], "FindTargetItemBefore")
+    assert_nil(check_item(hook, obj, s.free))
+    assert_contains(AS.patches["CheckItem"], "OFF: disabled after an error in FindTargetItemBefore")
+
+    local AS2, hook2 = install_ai()
+    local s2 = tier_items()
+    local obj2 = make_objective(make_bot(BOT_NAME, s2.list))
+    search_pass(hook2, obj2)
+    local real_check_item = AI.check_item
+    AI.check_item = function() error("cannot read the item") end
+    local ok, result = pcall(check_item, hook2, obj2, s2.free)
+    AI.check_item = real_check_item
+    assert_true(ok, "the CheckItem callback must not throw into the game")
+    assert_nil(result)
+    assert_true(AI.disabled, "CheckItem error")
+    assert_contains(AS2.once[1], "CheckItem")
+    assert_contains(AS2.patches["FindTargetItemBefore"], "OFF: disabled after an error in CheckItem")
+end)
+
 test("AI.disabled: check_item and escalate leave even an active search to vanilla", function()
     local _, hook = install_ai()
     local s = tier_items()
