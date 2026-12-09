@@ -26,6 +26,7 @@ local STUB_GLOBALS = {
     "AssignedSuits", "Character", "Item", "Game", "Hook", "LuaUserData", "Descriptors", "CLIENT", "SERVER", "GUI",
     "Color", "ChatMessage", "ChatMessageType", "Networking", "DeliveryMethod", "ClientPermissions", "Entity",
     "Inventory", "Keys", "PlayerInput", "RichString", "ColoredText", "File", "json", "InvSlotType", "Client",
+    "Submarine",
 }
 
 local function reset_globals()
@@ -39,6 +40,7 @@ local function reset_globals()
     SuitUp.strip_broken = false
     HomeLocker.disabled = false
     HomeLocker.authoritative = false
+    HomeLocker.path_broken = false
     UI.picker_frame = nil
     UI.picker_suit = nil
 end
@@ -1797,6 +1799,7 @@ local function make_locker(name, tags, hull)
     locker.HasAccess = function() return locker.access end
     locker.IsInteractable = function() return locker.interactable end
     locker.GetRootInventoryOwner = function() return locker.root_owner or locker.RootContainer or locker end
+    locker.WorldPosition = { X = 500, Y = 0 }
     return locker
 end
 
@@ -1804,6 +1807,7 @@ end
 local function home_suit(name, owner, tags)
     local suit = make_suit(name, owner, tags)
     suit.Submarine = MAIN_SUB
+    suit.WorldPosition = { X = 0, Y = 0 }
     suit.preferred = true
     suit.preferences_defined = true
     suit.IsContainerPreferred = function() return suit.preferred, suit.preferences_defined, false end
@@ -1813,6 +1817,10 @@ end
 local function home_bot()
     local bot = make_char({ name = BOT_NAME })
     bot.Submarine = MAIN_SUB
+    -- Far from the suit: vanilla measures distance from the suit (positionalReference), not the bot.
+    bot.WorldPosition = { X = 50000, Y = 0 }
+    bot.SimPosition = { X = 500, Y = 0 }
+    bot.CurrentHull = { DisplayName = "Engine" }
     bot.allowed_on_sub = true
     bot.taken = {}
     bot.IsAllowedToInteractWithItemsOnSub = function() return bot.allowed_on_sub end
@@ -2235,6 +2243,7 @@ test("FindSuitableContainer override mirrors vanilla's container filters (FindIt
         function() home.interactable = true end)
     home.RootContainer = nil
     local carrier = home_bot()
+    carrier.WorldPosition = { X = 0, Y = 0 }
     home.root_owner = carrier
     assert_true(picks("carried"), "a character root owner isn't checked for interactability")
     home.root_owner = nil
@@ -2335,6 +2344,128 @@ test("home_label: nil for a removed home or a suit without one", function()
     assert_eq(HomeLocker.home_label(suit), "Diving Suit Locker (Airlock)")
     home.Removed = true
     assert_nil(HomeLocker.home_label(suit), "a removed home isn't listed")
+end)
+
+test("override: vanilla's distance cutoff (GetDistanceFactor from the suit, 0 at v >= 10000, vertical x5 past 100)",
+    function()
+    local home = make_locker("Home")
+    local _, hook = home_world({ home })
+    local bot = home_bot()
+    local suit = home_suit("suit", BOT_NAME)
+    HomeLocker.set_home(suit, home)
+    local function picks_at(x, y)
+        home.WorldPosition = { X = x, Y = y }
+        local writes = run_find(hook, bot, suit, nil)
+        assert_false(HomeLocker.disabled)
+        return #writes == 2
+    end
+    suit.WorldPosition = { X = 1000, Y = 2000 }
+    assert_true(picks_at(1000 + 9999, 2000), "v = 9999")
+    assert_false(picks_at(1000 + 10000, 2000), "v = 10000 is never picked")
+    assert_false(picks_at(1000 - 10000, 2000), "either side")
+    assert_true(picks_at(1000 + 9999, 2000 + 100), "a 100 rise costs nothing")
+    assert_true(picks_at(1000 + 9494, 2000 - 101), "9494 + 5 * 101 = 9999")
+    assert_false(picks_at(1000 + 9495, 2000 - 101), "9495 + 5 * 101 = 10000")
+    -- The target is the root inventory owner when the home sits inside another container.
+    home.WorldPosition = { X = 1000, Y = 2000 }
+    local crate = make_locker("Crate", CABINET_TAGS)
+    crate.WorldPosition = { X = 1000 + 20000, Y = 2000 }
+    home.RootContainer = crate
+    assert_false(#run_find(hook, bot, suit, nil) == 2, "measured to the root owner, not the home")
+    home.RootContainer = nil
+    assert_eq(#run_find(hook, bot, suit, nil), 2, "control")
+end)
+
+-- A HumanAIController whose path finder answers `unreachable` (or raises `fail`); records each FindPath call.
+local function path_ai(opts)
+    local calls = {}
+    local ai = { is_human = opts.is_human ~= false, calls = calls }
+    ai.PathSteering = {
+        PathFinder = {
+            FindPath = function(...)
+                calls[#calls + 1] = table.pack and table.pack(...) or { n = select("#", ...), ... }
+                if opts.fail then error(opts.fail) end
+                return { Unreachable = opts.unreachable == true }
+            end,
+        },
+    }
+    return ai
+end
+
+local function path_world()
+    local home = make_locker("Home")
+    local AS, hook = home_world({ home })
+    _G.LuaUserData = {
+        IsTargetType = function(obj, type_name)
+            if obj == nil then error("userdata is nil") end
+            return type_name == "Barotrauma.HumanAIController" and obj.is_human == true
+        end,
+    }
+    _G.Submarine = {
+        GetRelativeSimPosition = function(from, to) return { relative_from = from, relative_to = to } end,
+    }
+    local bot = home_bot()
+    local suit = home_suit("suit", BOT_NAME)
+    HomeLocker.set_home(suit, home)
+    return AS, hook, bot, suit, home
+end
+
+test("override: vanilla's path check; an unreachable home leaves vanilla's choice and touches nothing else", function()
+    local AS, hook, bot, suit, home = path_world()
+    bot.AIController = path_ai({})
+    local writes, values = run_find(hook, bot, suit, nil)
+    assert_eq(#writes, 2, "reachable home accepted")
+    assert_eq(values.suitableContainer, home)
+    local call = bot.AIController.calls[1]
+    assert_eq(call[1], bot.SimPosition, "start: the bot's SimPosition")
+    assert_eq(call[2].relative_from, bot)
+    assert_eq(call[2].relative_to, home, "end: Submarine.GetRelativeSimPosition(character, home)")
+    assert_eq(call[3], bot.Submarine, "hostSub")
+    assert_eq(type(call[4]), "string")
+    assert_eq(call[5], 0)
+    assert_true(call[6] == nil and call[7] == nil and call[8] == nil, "the node filters are nil")
+    assert_true(call[9], "checkVisibility")
+    assert_eq(call[10], 0)
+    assert_eq(call[13], bot.CurrentHull, "startHull")
+    assert_eq(call.n, 13)
+
+    bot.AIController = path_ai({ unreachable = true })
+    local ignored = { make_locker("x") }
+    writes, values = run_find(hook, bot, suit, ignored)
+    assert_eq(#writes, 0, "unreachable: vanilla's result stands")
+    assert_eq(#ignored, 1, "ignoredItems untouched")
+    assert_eq(values.itemIndex, 0, "itemIndex untouched")
+    assert_false(HomeLocker.disabled)
+    assert_eq(AS.patches["HomeLockerPath"], "on")
+end)
+
+test("override: the path check runs only for a HumanAIController", function()
+    local _, hook, bot, suit = path_world()
+    bot.AIController = path_ai({ is_human = false, unreachable = true })
+    assert_eq(#run_find(hook, bot, suit, nil), 2, "another AI controller: no path check")
+    assert_eq(#bot.AIController.calls, 0)
+    bot.AIController = nil
+    assert_eq(#run_find(hook, bot, suit, nil), 2, "no AI controller: no path check")
+    assert_false(HomeLocker.disabled)
+end)
+
+test("override: a failing path call switches off only the path check; home lockers stay on", function()
+    local AS, hook, bot, suit, home = path_world()
+    SuitUp.install(AS, true)
+    bot.AIController = path_ai({ fail = "FindPath exploded" })
+    local writes, values = run_find(hook, bot, suit, nil)
+    assert_eq(#writes, 2, "the home is still used")
+    assert_eq(values.suitableContainer, home)
+    assert_false(HomeLocker.disabled, "home lockers stay on")
+    assert_eq(AS.patches["HomeLockers"], "on")
+    assert_contains(AS.patches["HomeLockerPath"], "OFF: ")
+    assert_contains(AS.patches["HomeLockerPath"], "FindPath exploded")
+    assert_eq(#AS.once, 1)
+    assert_true(HomeLocker.path_broken)
+    assert_eq(#run_find(hook, bot, suit, nil), 2)
+    assert_eq(#bot.AIController.calls, 1, "the path check is skipped from then on")
+    assert_false(AI.disabled)
+    assert_false(SuitUp.disabled)
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))

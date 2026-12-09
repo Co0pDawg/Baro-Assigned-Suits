@@ -10,6 +10,12 @@ HomeLocker.LOCKER_PREFIX = "suithome:"
 HomeLocker.LOCKER_TAG = "divingsuitcontainer"
 HomeLocker.disabled = false
 HomeLocker.authoritative = false
+HomeLocker.path_broken = false
+
+-- Character.FindItem's distance cutoff: AIObjective.GetDistanceFactor(suit position, target, 0, 5, 10000) is 0 from
+-- here on, so vanilla never picks the container.
+HomeLocker.MAX_ITEM_DISTANCE = 10000
+local VERTICAL_DISTANCE_MULTIPLIER = 5
 
 local STATUS_KEYS = { "HomeLockers", "HomeLockerContainer", "HomeLockerPutItem" }
 local HEX = "0123456789abcdef"
@@ -197,6 +203,12 @@ local function passes_find_item(home, suit, character, ignored_items)
     if same_item(root_owner, home) or same_item(root_owner, home.RootContainer) then
         if root_owner.IsInteractable(character) ~= true then return false end
     end
+    -- GetDistanceFactor's v, from the suit's position to (root owner ?? home); a factor of 0 is never picked.
+    local self_pos = suit.WorldPosition
+    local target_pos = (root_owner or home).WorldPosition
+    local dy = math.abs(self_pos.Y - target_pos.Y)
+    if dy > 100 then dy = dy * VERTICAL_DISTANCE_MULTIPLIER else dy = 0 end
+    if math.abs(self_pos.X - target_pos.X) + dy >= HomeLocker.MAX_ITEM_DISTANCE then return false end
     return true
 end
 
@@ -222,12 +234,35 @@ local function passes_priority(home, suit, character)
     return true
 end
 
+-- Vanilla's reachability check in FindSuitableContainer, for a HumanAIController only. False when the path is
+-- unreachable. The three node filters are nil (vanilla's can't be built in the sandbox), which is slightly more
+-- permissive. A failing call switches only this check off: the home is then accepted as before.
+local function reachable(home, character, AS)
+    if HomeLocker.path_broken then return true end
+    local ok, result = pcall(function()
+        local ai = character.AIController
+        if ai == nil or LuaUserData.IsTargetType(ai, "Barotrauma.HumanAIController") ~= true then return true end
+        local steering = ai.PathSteering
+        if steering == nil then return true end
+        local path = steering.PathFinder.FindPath(character.SimPosition,
+            _G.Submarine.GetRelativeSimPosition(character, home), character.Submarine,
+            "AssignedSuits home locker", 0, nil, nil, nil, true, 0, nil, nil, character.CurrentHull)
+        return path.Unreachable ~= true
+    end)
+    if ok then return result end
+    HomeLocker.path_broken = true
+    AS.patches["HomeLockerPath"] = "OFF: " .. tostring(result)
+    AS.log_once("HomeLockerPath", result)
+    return true
+end
+
 -- The home if vanilla could pick it right now, else nil.
-local function usable_home(suit, character, ignored_items)
+local function usable_home(suit, character, ignored_items, AS)
     local home = HomeLocker.find_home(suit)
     if home == nil or home.Removed == true or character == nil then return nil end
     if not passes_find_item(home, suit, character, ignored_items) then return nil end
     if not passes_priority(home, suit, character) then return nil end
+    if not reachable(home, character, AS) then return nil end
     return home
 end
 
@@ -238,7 +273,7 @@ function HomeLocker.after_find(ptable, AS)
     local suit = ptable["containableItem"]
     if suit == nil or not ownership().is_diving_suit(suit) or ownership().get_suit_owner(suit) == nil then return end
     if HomeLocker.get_token(suit) == nil then return end
-    local home = usable_home(suit, ptable["character"], ptable["ignoredItems"])
+    local home = usable_home(suit, ptable["character"], ptable["ignoredItems"], AS)
     if home == nil then return end
     ptable["suitableContainer"] = home
     ptable.ReturnValue = true
@@ -251,6 +286,7 @@ function HomeLocker.install(AS, authoritative)
     HomeLocker.Ownership = AS.Ownership
     HomeLocker.disabled = false
     HomeLocker.authoritative = authoritative == true
+    HomeLocker.path_broken = false
     if not authoritative then return end
     local patches = AS.patches
 
@@ -285,6 +321,7 @@ function HomeLocker.install(AS, authoritative)
         return
     end
     patches["HomeLockers"] = "on"
+    patches["HomeLockerPath"] = "on"
 end
 
 return HomeLocker
