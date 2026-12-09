@@ -17,7 +17,7 @@ HomeLocker.path_broken = false
 HomeLocker.MAX_ITEM_DISTANCE = 10000
 local VERTICAL_DISTANCE_MULTIPLIER = 5
 
-local STATUS_KEYS = { "HomeLockers", "HomeLockerContainer", "HomeLockerPutItem" }
+local STATUS_KEYS = { "HomeLockers", "HomeLockerContainer", "HomeLockerPutItem", "HomeLockerPath" }
 local HEX = "0123456789abcdef"
 
 local function ownership()
