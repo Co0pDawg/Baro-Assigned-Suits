@@ -350,16 +350,29 @@ local function reserved_homes()
     return homes
 end
 
--- The containers reserved against `item`: homes of a live, assigned suit other than `item`.
+-- Empty slots in a container. When the capacity can't be read it counts as one slot, so the container is held.
+local function free_slots(container)
+    local inventory = container.OwnInventory
+    local capacity = inventory ~= nil and inventory.Capacity or nil
+    if type(capacity) ~= "number" then return 1 end
+    local free = 0
+    for index = 0, capacity - 1 do
+        if inventory.GetItemAt(index) == nil then free = free + 1 end
+    end
+    return free
+end
+
+-- The containers reserved against `item`. A home holds one slot for each of its live, assigned suits that is out
+-- of it right now (`item` itself aside); it is reserved when taking `item` would eat into those slots. So a
+-- five-suit locker that is one suit's home still takes spares in its other slots. Read fresh on every call.
 local function reserved_against(item)
     local out = {}
     for _, home in ipairs(reserved_homes()) do
+        local away = 0
         for _, suit in ipairs(home.suits) do
-            if not same_item(suit, item) then
-                out[#out + 1] = home.container
-                break
-            end
+            if not same_item(suit, item) and not same_item(suit.Container, home.container) then away = away + 1 end
         end
+        if away > 0 and free_slots(home.container) <= away then out[#out + 1] = home.container end
     end
     return out
 end

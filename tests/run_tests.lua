@@ -2587,6 +2587,30 @@ test("reserved home: no reserved locker could take the item, so vanilla runs unt
     assert_false(HomeLocker.disabled)
 end)
 
+test("reserved home: a multi-slot home holds one slot per suit that is away, the rest stay open", function()
+    local function five_slot(w, filled)
+        w.a.OwnInventory.Capacity = 5
+        w.a.OwnInventory.GetItemAt = function(index) return filled[index + 1] end
+    end
+    local w = reserved_world()
+    five_slot(w, { "x", "x" })
+    assert_eq(#run_before(w, w.spare), 0, "3 free, 1 suit away: a spare may go in")
+    w = reserved_world()
+    five_slot(w, { "x", "x", "x", "x" })
+    assert_eq(#run_before(w, w.spare), 3, "1 free, 1 suit away: held")
+    w = reserved_world()
+    five_slot(w, { "x", "x", "x" })
+    local second = home_suit("engineer's suit", OTHER_NAME)
+    Ownership.add_tag(w.a, HomeLocker.LOCKER_PREFIX .. HomeLocker.ensure_token(second))
+    w.items[#w.items + 1] = second
+    assert_eq(#run_before(w, w.spare), 3, "2 free, 2 suits away: held")
+    w = reserved_world()
+    five_slot(w, { "x", "x", "x", "x" })
+    w.mechanic_suit.Container = w.a
+    assert_eq(#run_before(w, w.spare), 0, "the home suit is in its locker: nothing to hold")
+    assert_false(HomeLocker.disabled)
+end)
+
 test("reserved home: a reserved locker could take the item, so the next best is chosen and vanilla skipped",
     function()
     -- C would outscore B, but vanilla's ignored list (a one-shot C# collection, read once) excludes it.
