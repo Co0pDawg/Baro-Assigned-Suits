@@ -32,6 +32,7 @@ AS.AI = dofile(AS.Path .. "/Lua/ai.lua")
 AS.SuitUp = dofile(AS.Path .. "/Lua/suitup.lua")
 AS.Net = dofile(AS.Path .. "/Lua/net.lua")
 AS.Commands = dofile(AS.Path .. "/Lua/commands.lua")
+AS.HomeLocker = dofile(AS.Path .. "/Lua/homelocker.lua")
 if CLIENT then
     AS.UI = dofile(AS.Path .. "/Lua/ui.lua")
 end
@@ -111,6 +112,13 @@ AS.Net.install(AS, authoritative, client)
 AS.Commands.install(AS, authoritative, client)
 if client and AS.UI ~= nil then
     AS.UI.install(AS)
+end
+-- Last, and protected: a home-locker failure must never stop the rest of the mod.
+local home_ok, home_err = pcall(AS.HomeLocker.install, AS, authoritative)
+if not home_ok then
+    AS.HomeLocker.disabled = true
+    AS.patches["HomeLockers"] = "OFF: install failed; bots use vanilla containers"
+    AS.log("home lockers are off: " .. tostring(home_err))
 end
 
 AS.log("loaded (v" .. AS.VERSION .. ", "

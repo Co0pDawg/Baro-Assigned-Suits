@@ -283,6 +283,9 @@ function Net.assign_suit(item, owner_name, AS)
 
     local applied, res = Net.apply_local_assignment(item, cleaned, ownership)
     if not applied then return false, res end
+    if AS ~= nil and AS.HomeLocker ~= nil then
+        pcall(AS.HomeLocker.on_assigned, item, AS)
+    end
     if _G.SERVER then
         local id = try_call(function() return item.ID end)
         if id ~= nil then

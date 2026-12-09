@@ -17,6 +17,7 @@ local SuitUp = load_module("suitup")
 local Net = load_module("net")
 local Commands = load_module("commands")
 local UI = load_module("ui")
+local HomeLocker = load_module("homelocker")
 
 local total, passed, failed = 0, 0, 0
 
@@ -36,6 +37,8 @@ local function reset_globals()
     AI.clear_state()
     SuitUp.disabled = false
     SuitUp.strip_broken = false
+    HomeLocker.disabled = false
+    HomeLocker.authoritative = false
     UI.picker_frame = nil
     UI.picker_suit = nil
 end
@@ -233,6 +236,7 @@ local function make_env(crew_chars, world_items)
         Net = Net,
         Commands = Commands,
         UI = UI,
+        HomeLocker = HomeLocker,
         Config = default_config_fn(),
         VERSION = "0.1.0",
         patches = {},
@@ -248,6 +252,7 @@ local function make_env(crew_chars, world_items)
     SuitUp.Ownership = Ownership
     Net.Ownership = Ownership
     UI.Ownership = Ownership
+    HomeLocker.Ownership = Ownership
     return env
 end
 
@@ -1229,6 +1234,7 @@ test("init.lua loads an old config that still holds the removed keys", function(
                 ownSuitPriorityMultiplier = 100,
                 otherSuitPriorityMultiplier = 0.0005,
                 enableTooltip = false,
+                homeLockers = "yes",
             }
         end,
         serialize = function() return "{}" end,
@@ -1239,6 +1245,7 @@ test("init.lua loads an old config that still holds the removed keys", function(
     assert_eq(config.suitUpHotkey, "F8", "a config saved before suit-up gets the F8 default")
     assert_false(config.enableTooltip)
     assert_true(config.enableBotAI)
+    assert_false(config.homeLockers, "a homeLockers value that isn't a boolean falls back to the default")
     assert_eq(next(written), nil, "loading must not rewrite the config")
 end)
 
@@ -1744,6 +1751,368 @@ test("Commands.send_reply uses the ChatBox in MP; MP client sends a request with
     Net.apply_sync_all({ suit_a, suit_b }, { { id = 801, owner = BOT_NAME } }, Ownership)
     assert_eq(Ownership.get_suit_owner(suit_a), BOT_NAME)
     assert_nil(Ownership.get_suit_owner(suit_b), "SyncAll must clear stale owner tags on omitted suits")
+end)
+
+-- Tests: H. home lockers ------------------------------------------------------------------------------
+
+-- Real locker tags (Content/Items/Containers/containers.xml, 1.15.34.1). Both suit lockers hold "deepdiving" items
+-- except "deepdivinglarge"; no vanilla locker takes an exosuit.
+-- divingsuitlocker:
+local SUIT_LOCKER_TAGS = "container,divingsuitcontainer,divingsuitcontainerwindow,oxygentankrefiller"
+local LEGACY_LOCKER_TAGS = "container,divingsuitcontainer,divingsuitcontainerhorizontal" -- divingsuitlocker2
+local WRECKED_LOCKER_TAGS = "divingsuitcontainerwindow,wreckdivingsuitcontainer" -- divingsuitlockerwrecked
+local CABINET_TAGS = "container"
+
+local function make_locker(name, tags, hull)
+    local locker = make_item({ name = name, tags = tags or SUIT_LOCKER_TAGS, identifier = "divingsuitlocker" })
+    locker.can_put = true
+    locker.access = true
+    locker.CurrentHull = { DisplayName = hull or "Airlock" }
+    locker.OwnInventory = {
+        Owner = locker,
+        CanBePut = function() return locker.can_put end,
+    }
+    locker.HasAccess = function() return locker.access end
+    return locker
+end
+
+local function home_tag_of(suit)
+    return HomeLocker.LOCKER_PREFIX .. tostring(HomeLocker.get_token(suit))
+end
+
+-- A server world with home lockers on: Item.ContainerItems is a one-shot C# collection on every read.
+local function home_world(containers, crew)
+    local AS = make_env(crew or {}, {})
+    AS.Config.homeLockers = true
+    clr_property(_G.Item, "ContainerItems", function() return containers end)
+    _G.Hook = make_hook()
+    HomeLocker.install(AS, true)
+    return AS, _G.Hook
+end
+
+local function put_hook(hook)
+    for _, add in ipairs(hook.adds) do
+        if add.event == "inventoryPutItem" then return add.fn end
+    end
+    return nil
+end
+
+local function make_player(name)
+    local player = make_char({ name = name, is_bot = false })
+    player.IsPlayer = true
+    return player
+end
+
+-- FindSuitableContainer's parameter table; records every key the hook writes.
+local function find_ptable(character, suit, ignored)
+    local values = { character = character, containableItem = suit, ignoredItems = ignored, itemIndex = 0 }
+    local writes = {}
+    local ptable = setmetatable({}, {
+        __index = function(_, key) return values[key] end,
+        __newindex = function(_, key, value)
+            writes[#writes + 1] = key
+            values[key] = value
+        end,
+    })
+    return ptable, writes, values
+end
+
+local function run_find(hook, character, suit, ignored)
+    local ptable, writes, values = find_ptable(character, suit, ignored)
+    local result = hook.patches["AssignedSuits.HomeLockerContainer"].fn(nil, ptable)
+    return writes, values, result
+end
+
+test("home token: 8 lowercase hex chars, created once and kept", function()
+    make_env({}, {})
+    local suit = make_suit("suit", BOT_NAME)
+    assert_nil(HomeLocker.get_token(suit))
+    local token = HomeLocker.ensure_token(suit)
+    assert_true(string.match(token, "^[0-9a-f]+$") ~= nil and #token == 8, "token " .. tostring(token))
+    assert_eq(HomeLocker.ensure_token(suit), token, "kept")
+    assert_eq(HomeLocker.get_token(suit), token)
+    local count = 0
+    for _, t in ipairs(Ownership.get_instance_tags(suit)) do
+        if string.sub(t, 1, #HomeLocker.SUIT_PREFIX) == HomeLocker.SUIT_PREFIX then count = count + 1 end
+    end
+    assert_eq(count, 1, "one suithomeid tag")
+    assert_eq(Ownership.get_suit_owner(suit), BOT_NAME, "the owner tag is untouched")
+end)
+
+test("set_home moves the token tag between lockers (real divingsuitlocker and divingsuitlocker2 tags)", function()
+    local a = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS)
+    local b = make_locker("Diving Suit Locker", LEGACY_LOCKER_TAGS)
+    local cabinet = make_locker("Cabinet", CABINET_TAGS)
+    home_world({ cabinet, a, b })
+    local suit = make_suit("suit", BOT_NAME)
+    local other = make_suit("other", OTHER_NAME)
+    assert_true(HomeLocker.set_home(other, a))
+    assert_true(HomeLocker.set_home(suit, a))
+    local token = HomeLocker.get_token(suit)
+    assert_true(a.HasTag(home_tag_of(suit)))
+    assert_true(HomeLocker.set_home(suit, b))
+    assert_eq(HomeLocker.get_token(suit), token, "the suit keeps its token")
+    assert_true(b.HasTag(home_tag_of(suit)), "new home tagged")
+    assert_false(a.HasTag(home_tag_of(suit)), "old home untagged")
+    assert_true(a.HasTag(home_tag_of(other)), "another suit's home tag stays")
+    assert_eq(HomeLocker.find_home(suit), b)
+    assert_true(HomeLocker.set_home(suit, b))
+    assert_eq(#Ownership.split_tags(b.Tags), 4, "setting the same home twice adds nothing")
+end)
+
+test("assigning a suit in a locker sets its home; worn, loose or wrecked-locker suits get none; unassign keeps it",
+    function()
+    local a = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Airlock")
+    local wrecked = make_locker("Wrecked Diving Suit Locker", WRECKED_LOCKER_TAGS)
+    local actor = make_char({ name = BOT_NAME })
+    local AS = home_world({ a, wrecked }, { actor })
+    AS.Config.homeLockers = false -- assignment records the home whether or not the setting is on
+    local in_locker = make_suit("in locker")
+    in_locker.Container = a
+    assert_true((Net.assign_suit(in_locker, BOT_NAME, AS)))
+    assert_eq(HomeLocker.find_home(in_locker), a, "home set on assign")
+
+    local worn = make_suit("worn")
+    worn.ParentInventory = { Owner = actor }
+    assert_true((Net.assign_suit(worn, BOT_NAME, AS)))
+    assert_nil(HomeLocker.get_token(worn), "a worn suit gets no home")
+    local loose = make_suit("loose")
+    assert_true((Net.assign_suit(loose, BOT_NAME, AS)))
+    assert_nil(HomeLocker.get_token(loose), "a loose suit gets no home")
+    local wreck_suit = make_suit("wreck")
+    wreck_suit.Container = wrecked
+    assert_true((Net.assign_suit(wreck_suit, BOT_NAME, AS)))
+    assert_nil(HomeLocker.get_token(wreck_suit), "wreckdivingsuitcontainer is not divingsuitcontainer")
+
+    -- The chat command goes through the same path.
+    local via_chat = make_suit("chat")
+    via_chat.Container = a
+    actor.FocusedItem = via_chat
+    Commands.execute_chat(Commands.parse_chat_command("!assignsuit me"), actor, nil, nil, AS, function() end)
+    assert_eq(Ownership.get_suit_owner(via_chat), BOT_NAME)
+    assert_eq(HomeLocker.find_home(via_chat), a, "home set by !assignsuit")
+
+    assert_true((Net.clear_suit(in_locker, AS)))
+    assert_nil(Ownership.get_suit_owner(in_locker))
+    assert_eq(HomeLocker.find_home(in_locker), a, "unassigning keeps the home tags")
+    assert_false(HomeLocker.disabled)
+end)
+
+test("inventoryPutItem: only a player putting an assigned suit in a suit locker moves its home", function()
+    local a = make_locker("Locker A")
+    local c = make_locker("Locker C", LEGACY_LOCKER_TAGS)
+    local cabinet = make_locker("Cabinet", CABINET_TAGS)
+    local AS, hook = home_world({ a, c, cabinet })
+    local on_put = put_hook(hook)
+    assert_true(on_put ~= nil, "hook added")
+    local suit = make_suit("suit", BOT_NAME)
+    HomeLocker.set_home(suit, a)
+    local player = make_player("Player")
+    local bot = make_char({ name = "Bot" })
+    bot.IsPlayer = false
+
+    assert_nil(on_put(c.OwnInventory, suit, bot, 0, false), "never cancels the put")
+    assert_eq(HomeLocker.find_home(suit), a, "a bot doesn't move the home")
+    on_put(c.OwnInventory, suit, nil, 0, false)
+    assert_eq(HomeLocker.find_home(suit), a, "a spawn (no user) doesn't move the home")
+    on_put(cabinet.OwnInventory, suit, player, 0, false)
+    assert_eq(HomeLocker.find_home(suit), a, "a non-locker container isn't a home")
+    local char_owner = setmetatable({}, { __index = function(_, key) error("no member " .. tostring(key)) end })
+    on_put({ Owner = char_owner }, suit, player, 0, false)
+    assert_eq(HomeLocker.find_home(suit), a, "a character inventory isn't a home")
+    local mask = make_item({ name = "mask", tags = MASK_TAGS, allowed_slots = { "Any", "Head" } })
+    Ownership.set_suit_owner(mask, BOT_NAME)
+    on_put(c.OwnInventory, mask, player, 0, false)
+    assert_nil(HomeLocker.get_token(mask), "not a suit")
+    local unowned = make_suit("unowned")
+    on_put(c.OwnInventory, unowned, player, 0, false)
+    assert_nil(HomeLocker.get_token(unowned), "an unassigned suit gets no home")
+    AS.Config.homeLockers = false
+    on_put(c.OwnInventory, suit, player, 0, false)
+    assert_eq(HomeLocker.find_home(suit), a, "setting off")
+    AS.Config.homeLockers = true
+
+    assert_nil(on_put(c.OwnInventory, suit, player, 0, false), "never cancels the put")
+    assert_eq(HomeLocker.find_home(suit), c, "a player's move sets the new home")
+    assert_false(a.HasTag(home_tag_of(suit)))
+    assert_false(HomeLocker.disabled, "ordinary non-matches never switch the feature off")
+
+    -- Client side: nothing is registered, and a direct call changes nothing.
+    local client_env = make_env({}, {})
+    client_env.Config.homeLockers = true
+    _G.Hook = make_hook()
+    HomeLocker.install(client_env, false)
+    assert_eq(#_G.Hook.adds, 0, "no inventoryPutItem hook on a client")
+    assert_eq(#_G.Hook.patch_calls, 0, "no FindSuitableContainer patch on a client")
+    HomeLocker.on_put_item(a.OwnInventory, suit, player, client_env)
+    assert_false(a.HasTag(home_tag_of(suit)), "a client-side call doesn't move the home")
+    assert_true(c.HasTag(home_tag_of(suit)))
+end)
+
+test("FindSuitableContainer override: static 5-param overload, writes only suitableContainer and ReturnValue",
+    function()
+    local near = make_locker("Near")
+    local home = make_locker("Home", LEGACY_LOCKER_TAGS)
+    local _, hook = home_world({ near, home })
+    local call = hook.patches["AssignedSuits.HomeLockerContainer"]
+    assert_eq(call.class_name, "Barotrauma.HumanAIController")
+    assert_eq(call.method, "FindSuitableContainer")
+    assert_nil(call.params, "no parameter list: the static 5-parameter overload is picked")
+    assert_eq(call.hook_type, "After")
+    local suit = make_suit("suit", BOT_NAME)
+    HomeLocker.set_home(suit, home)
+    local bot = make_char({ name = BOT_NAME })
+    local writes, values, result = run_find(hook, bot, suit, clr_enumerable({ near }))
+    assert_list(writes, { "suitableContainer", "ReturnValue" }, "only these two keys are written")
+    assert_eq(values.suitableContainer, home)
+    assert_true(values.ReturnValue)
+    assert_eq(values.itemIndex, 0, "itemIndex never written")
+    assert_nil(result)
+end)
+
+test("FindSuitableContainer override leaves vanilla's choice in every other case", function()
+    local home = make_locker("Home")
+    local AS, hook = home_world({ home })
+    local bot = make_char({ name = BOT_NAME })
+    local suit = make_suit("suit", BOT_NAME)
+    HomeLocker.set_home(suit, home)
+    local function assert_vanilla(label, item, ignored)
+        local writes = run_find(hook, bot, item or suit, ignored)
+        assert_eq(#writes, 0, label .. " wrote " .. table.concat(writes, ","))
+    end
+    assert_eq(#run_find(hook, bot, suit, nil), 2, "control: valid home accepted (nil ignored list)")
+
+    AS.Config.homeLockers = false
+    assert_vanilla("setting off")
+    AS.Config.homeLockers = true
+    local unassigned = make_suit("unassigned")
+    HomeLocker.set_home(unassigned, home)
+    assert_vanilla("unassigned suit", unassigned)
+    assert_vanilla("no home", make_suit("no home", BOT_NAME))
+    local mask = make_item({ name = "mask", tags = MASK_TAGS, allowed_slots = { "Any", "Head" } })
+    assert_vanilla("not a suit", mask)
+    home.can_put = false
+    assert_vanilla("home full (CanBePut false)")
+    home.can_put = true
+    home.access = false
+    assert_vanilla("no access")
+    home.access = true
+    assert_vanilla("home ignored", nil, clr_enumerable({ make_locker("x"), home }))
+    assert_eq(#run_find(hook, nil, suit, nil), 0, "no character")
+    home.Removed = true
+    assert_vanilla("home removed")
+    home.Removed = false
+    assert_eq(#run_find(hook, bot, suit, nil), 2, "control: accepted again")
+    assert_false(HomeLocker.disabled)
+end)
+
+test("home-locker failures switch off only home lockers; tier gate and suit-up failures leave them on", function()
+    local AS, hook = install_ai()
+    _G.Item = _G.Item or {}
+    local home = make_locker("Home")
+    clr_property(_G.Item, "ContainerItems", function() return { home } end)
+    AS.Config.homeLockers = true
+    SuitUp.install(AS, true)
+    HomeLocker.install(AS, true)
+    assert_eq(AS.patches["HomeLockers"], "on")
+    local suit = make_suit("suit", BOT_NAME)
+    HomeLocker.set_home(suit, home)
+    local bot = make_char({ name = BOT_NAME })
+
+    -- AI and suit-up failing doesn't touch home lockers.
+    AI.disable(AS, "CheckItem", "boom")
+    SuitUp.disable(AS, "SuitUpNoScooter", "boom")
+    assert_false(HomeLocker.disabled)
+    assert_eq(#run_find(hook, bot, suit, nil), 2, "the override still works")
+    AI.disabled = false
+    SuitUp.disabled = false
+    AS.patches["SuitUp"] = "on"
+    AS.patches["CheckItem"] = "on"
+
+    -- A runtime error switches home lockers off, logged once, and nothing else.
+    home.OwnInventory.CanBePut = function() error("CanBePut failed") end
+    assert_eq(#run_find(hook, bot, suit, nil), 0)
+    assert_true(HomeLocker.disabled)
+    assert_contains(AS.patches["HomeLockers"], "OFF: disabled after an error in HomeLockerContainer")
+    assert_eq(#AS.once, 3)
+    assert_false(AI.disabled, "the tier gate stays on")
+    assert_false(SuitUp.disabled, "suit-up stays on")
+    assert_eq(AS.patches["CheckItem"], "on")
+    assert_eq(AS.patches["SuitUp"], "on")
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_false(check_item(hook, obj, s.free), "the tier gate still runs")
+    -- Now inert: no override, no home moves, no home on assign.
+    home.OwnInventory.CanBePut = function() return true end
+    assert_eq(#run_find(hook, bot, suit, nil), 0, "override inert")
+    local c = make_locker("C")
+    put_hook(hook)(c.OwnInventory, suit, make_player("Player"), 0, false)
+    assert_eq(HomeLocker.find_home(suit), home, "put hook inert")
+    local fresh = make_suit("fresh")
+    fresh.Container = c
+    assert_true((Net.assign_suit(fresh, BOT_NAME, AS)), "assigning still works")
+    assert_nil(HomeLocker.get_token(fresh), "on-assign inert")
+
+    -- A failed patch install leaves home lockers off and adds no put hook.
+    local AS2 = make_env({}, {})
+    _G.Hook = make_hook()
+    _G.Hook.fail_method = "FindSuitableContainer"
+    HomeLocker.install(AS2, true)
+    assert_true(HomeLocker.disabled)
+    assert_contains(AS2.patches["HomeLockerContainer"], "FAILED")
+    assert_contains(AS2.patches["HomeLockers"], "OFF: FindSuitableContainer patch failed")
+    assert_eq(#_G.Hook.adds, 0)
+    assert_false(AI.disabled)
+    assert_false(SuitUp.disabled)
+end)
+
+test("status shows homeLockers and the patch state; list and !suits show each assigned suit's home", function()
+    local home = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Airlock")
+    local actor = make_char({ name = BOT_NAME })
+    local AS = home_world({ home }, { actor })
+    local suit = make_suit("Diving Suit", BOT_NAME)
+    local homeless = make_suit("Combat Suit", BOT_NAME)
+    _G.Item.ItemList = { suit, homeless }
+    HomeLocker.set_home(suit, home)
+    Commands.console({ "status" }, AS)
+    assert_contains(AS.logs[1], " | homeLockers=true")
+    assert_contains(AS.logs[2], "HomeLockerContainer=on")
+    assert_contains(AS.logs[2], "HomeLockerPutItem=on")
+    assert_contains(AS.logs[2], "HomeLockers=on")
+    local all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Diving Suit -> " .. BOT_NAME .. " [on floor] home: Diving Suit Locker (Airlock)")
+    assert_contains(all, "Combat Suit -> " .. BOT_NAME .. " [on floor]\n", "no home, no label")
+
+    local replies = {}
+    Commands.execute_chat(Commands.parse_chat_command("!suits"), actor, nil, nil, AS, function(m)
+        replies[#replies + 1] = m
+    end)
+    assert_contains(table.concat(replies, "\n"), "home: Diving Suit Locker (Airlock)")
+
+    -- Where the data doesn't exist (an MP client), no home is listed.
+    HomeLocker.authoritative = false
+    assert_nil(HomeLocker.home_label(suit))
+    local lines = Commands.format_suits_list(Ownership.collect_suits(), HomeLocker.home_label)
+    assert_true(string.find(table.concat(lines, "\n"), "home:", 1, true) == nil)
+end)
+
+test("console: assignedsuits homelockers on|off saves the config; anything else only reports it", function()
+    local AS = make_env({}, {})
+    local saves = 0
+    AS.save_config = function() saves = saves + 1 end
+    assert_false(AS.Config.homeLockers, "off by default")
+    Commands.console({ "homelockers", "on" }, AS)
+    assert_true(AS.Config.homeLockers)
+    assert_eq(saves, 1)
+    assert_contains(AS.logs[#AS.logs], "server's config decides")
+    Commands.console({ "homelockers", "maybe" }, AS)
+    assert_true(AS.Config.homeLockers)
+    assert_eq(saves, 1)
+    Commands.console({ "homelockers", "off" }, AS)
+    assert_false(AS.Config.homeLockers)
+    assert_eq(saves, 2)
+    assert_contains(Commands.USAGE, "homelockers <on|off>")
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))

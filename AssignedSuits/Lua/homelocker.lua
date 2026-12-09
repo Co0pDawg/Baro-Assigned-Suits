@@ -1,0 +1,247 @@
+-- Home lockers (config homeLockers, default off): bots put an assigned diving suit back in its home locker instead
+-- of the nearest suitable container. Runs on the server or in singleplayer only.
+-- The home is a pair of tags, never item IDs (those are re-offset when a sub loads): the suit keeps
+-- suithomeid:<token> for life, and its home locker carries suithome:<token>.
+
+local HomeLocker = {}
+
+HomeLocker.SUIT_PREFIX = "suithomeid:"
+HomeLocker.LOCKER_PREFIX = "suithome:"
+HomeLocker.LOCKER_TAG = "divingsuitcontainer"
+HomeLocker.disabled = false
+HomeLocker.authoritative = false
+
+local STATUS_KEYS = { "HomeLockers", "HomeLockerContainer", "HomeLockerPutItem" }
+local HEX = "0123456789abcdef"
+
+local function ownership()
+    return HomeLocker.Ownership
+end
+
+local function enabled(AS)
+    return not HomeLocker.disabled and AS.Config ~= nil and AS.Config.homeLockers == true
+end
+
+-- C# collections arrive as iterators; plain tables (tests, stubs) are read by index. Never GetEnumerator.
+local function each(coll)
+    local out = {}
+    if coll == nil then return out end
+    if type(coll) == "table" then
+        for i = 1, #coll do out[#out + 1] = coll[i] end
+        return out
+    end
+    for value in coll do out[#out + 1] = value end
+    return out
+end
+
+-- Every container item in the world. Read fresh on each call: the game hands back a one-shot iterator.
+local function container_items()
+    if _G.Item == nil then return {} end
+    return each(_G.Item.ContainerItems)
+end
+
+-- Same item: userdata equality, else the session ID (fine for comparing; never stored).
+local function same_item(a, b)
+    if a == b then return true end
+    if a == nil or b == nil then return false end
+    local id_a = ownership().try(function() return a.ID end)
+    return id_a ~= nil and id_a == ownership().try(function() return b.ID end)
+end
+
+local function has_tag(item, tag)
+    local target = string.lower(tag)
+    for _, t in ipairs(ownership().get_all_tags(item)) do
+        if string.lower(t) == target then return true end
+    end
+    return false
+end
+
+-- The value after `prefix` on the first instance tag that starts with it (the colon included), lower-cased.
+local function tag_value(item, prefix)
+    for _, t in ipairs(ownership().get_instance_tags(item)) do
+        local low = string.lower(t)
+        if string.sub(low, 1, #prefix) == prefix then
+            local value = string.sub(low, #prefix + 1)
+            if string.match(value, "^%x%x%x%x%x%x%x%x$") then return value end
+        end
+    end
+    return nil
+end
+
+function HomeLocker.new_token()
+    local chars = {}
+    for i = 1, 8 do
+        local n = math.random(1, 16)
+        chars[i] = string.sub(HEX, n, n)
+    end
+    return table.concat(chars)
+end
+
+function HomeLocker.get_token(suit)
+    if suit == nil then return nil end
+    return tag_value(suit, HomeLocker.SUIT_PREFIX)
+end
+
+-- Returns the suit's token, creating it once.
+function HomeLocker.ensure_token(suit)
+    local token = HomeLocker.get_token(suit)
+    if token ~= nil then return token end
+    token = HomeLocker.new_token()
+    if not ownership().add_tag(suit, HomeLocker.SUIT_PREFIX .. token) then return nil end
+    return token
+end
+
+-- An item tagged divingsuitcontainer (exact tag; the wrecked locker's wreckdivingsuitcontainer doesn't count).
+-- Any read failure (a Character owner, say) means "not a locker".
+function HomeLocker.is_locker(item)
+    if item == nil then return false end
+    return ownership().try(function() return has_tag(item, HomeLocker.LOCKER_TAG) end) == true
+end
+
+-- Makes `locker` the suit's home: tags the locker and removes the token from every other container.
+function HomeLocker.set_home(suit, locker)
+    local token = HomeLocker.ensure_token(suit)
+    if token == nil then return false, "could not tag the suit" end
+    local home_tag = HomeLocker.LOCKER_PREFIX .. token
+    for _, container in ipairs(container_items()) do
+        if not same_item(container, locker) and has_tag(container, home_tag) then
+            ownership().remove_tag(container, home_tag)
+        end
+    end
+    if not has_tag(locker, home_tag) and not ownership().add_tag(locker, home_tag) then
+        return false, "could not tag the locker"
+    end
+    return true
+end
+
+-- The container carrying the suit's home tag, or nil.
+function HomeLocker.find_home(suit)
+    local token = HomeLocker.get_token(suit)
+    if token == nil then return nil end
+    local home_tag = HomeLocker.LOCKER_PREFIX .. token
+    for _, container in ipairs(container_items()) do
+        if has_tag(container, home_tag) then return container end
+    end
+    return nil
+end
+
+-- "<locker name> (<hull>)" for the suit's home, or nil. Only where the data exists (server or singleplayer).
+function HomeLocker.home_label(suit)
+    if not HomeLocker.authoritative then return nil end
+    local home = HomeLocker.find_home(suit)
+    if home == nil or home.Removed == true then return nil end
+    local name = ownership().item_display_name(home)
+    local hull = ownership().try(function()
+        local h = home.CurrentHull
+        if h ~= nil and h.DisplayName ~= nil then return tostring(h.DisplayName) end
+        return nil
+    end)
+    if hull ~= nil then return name .. " (" .. hull .. ")" end
+    return name
+end
+
+function HomeLocker.disable(AS, context, err)
+    HomeLocker.disabled = true
+    for _, name in ipairs(STATUS_KEYS) do
+        local current = AS.patches[name]
+        if current == nil or current == "on" then
+            AS.patches[name] = "OFF: disabled after an error in " .. context .. "; bots use vanilla containers"
+        end
+    end
+    AS.log_once(context, err)
+end
+
+-- Assigning a suit that sits directly in a suit locker makes that locker its home. A worn or loose suit gets none.
+function HomeLocker.on_assigned(suit, AS)
+    if HomeLocker.disabled or not HomeLocker.authoritative then return end
+    local ok, err = pcall(function()
+        local container = ownership().try(function() return suit.Container end)
+        if not HomeLocker.is_locker(container) then return end
+        local set, why = HomeLocker.set_home(suit, container)
+        if not set then error(why) end
+    end)
+    if not ok then HomeLocker.disable(AS, "HomeLockerAssign", err) end
+end
+
+-- inventoryPutItem: a player putting an assigned suit in a suit locker moves its home there.
+-- Bots and spawns (no user) never change a home. Returns nothing, so the put always goes ahead.
+function HomeLocker.on_put_item(inventory, item, user, AS)
+    if not HomeLocker.authoritative or not enabled(AS) then return end
+    if user == nil or ownership().try(function() return user.IsPlayer end) ~= true then return end
+    if item == nil or not ownership().is_diving_suit(item) or ownership().get_suit_owner(item) == nil then return end
+    local locker = ownership().try(function() return inventory.Owner end)
+    if not HomeLocker.is_locker(locker) then return end
+    local set, why = HomeLocker.set_home(item, locker)
+    if not set then error(why) end
+end
+
+-- The home if a bot may use it right now, else nil.
+local function usable_home(suit, character, ignored_items)
+    local home = HomeLocker.find_home(suit)
+    if home == nil or home.Removed == true or character == nil then return nil end
+    local inventory = home.OwnInventory
+    if inventory == nil or inventory.CanBePut(suit) ~= true then return nil end
+    if home.HasAccess(character) ~= true then return nil end
+    for _, ignored in ipairs(each(ignored_items)) do
+        if same_item(ignored, home) then return nil end
+    end
+    return home
+end
+
+-- After HumanAIController.FindSuitableContainer (static, 5 parameters): an assigned suit with a usable home goes
+-- there. Writes only suitableContainer and the return value, never itemIndex; otherwise vanilla's result stands.
+function HomeLocker.after_find(ptable, AS)
+    if not enabled(AS) then return end
+    local suit = ptable["containableItem"]
+    if suit == nil or not ownership().is_diving_suit(suit) or ownership().get_suit_owner(suit) == nil then return end
+    if HomeLocker.get_token(suit) == nil then return end
+    local home = usable_home(suit, ptable["character"], ptable["ignoredItems"])
+    if home == nil then return end
+    ptable["suitableContainer"] = home
+    ptable.ReturnValue = true
+end
+
+-- Barotrauma runtime integration ------------------------------------------------------------------
+
+-- A failure here only switches home lockers off; the bot suit preference and suit-up never depend on it.
+function HomeLocker.install(AS, authoritative)
+    HomeLocker.Ownership = AS.Ownership
+    HomeLocker.disabled = false
+    HomeLocker.authoritative = authoritative == true
+    if not authoritative then return end
+    local patches = AS.patches
+
+    local ok, err = pcall(function()
+        Hook.Patch("AssignedSuits.HomeLockerContainer", "Barotrauma.HumanAIController", "FindSuitableContainer",
+            function(_, ptable)
+                if HomeLocker.disabled then return end
+                local done, find_err = pcall(HomeLocker.after_find, ptable, AS)
+                if not done then HomeLocker.disable(AS, "HomeLockerContainer", find_err) end
+            end, Hook.HookMethodType.After)
+    end)
+    patches["HomeLockerContainer"] = ok and "on" or ("FAILED: " .. tostring(err))
+    if not ok then
+        HomeLocker.disabled = true
+        patches["HomeLockers"] = "OFF: FindSuitableContainer patch failed; bots use vanilla containers"
+        AS.log("home lockers are off: could not patch HumanAIController.FindSuitableContainer: " .. tostring(err))
+        return
+    end
+
+    local added, add_err = pcall(function()
+        Hook.Add("inventoryPutItem", "AssignedSuits.HomeLockerPutItem", function(inventory, item, user)
+            if HomeLocker.disabled then return end
+            local done, put_err = pcall(HomeLocker.on_put_item, inventory, item, user, AS)
+            if not done then HomeLocker.disable(AS, "HomeLockerPutItem", put_err) end
+        end)
+    end)
+    patches["HomeLockerPutItem"] = added and "on" or ("FAILED: " .. tostring(add_err))
+    if not added then
+        HomeLocker.disabled = true
+        patches["HomeLockers"] = "OFF: inventoryPutItem hook failed; bots use vanilla containers"
+        AS.log("home lockers are off: could not add the inventoryPutItem hook: " .. tostring(add_err))
+        return
+    end
+    patches["HomeLockers"] = "on"
+end
+
+return HomeLocker

@@ -3,7 +3,7 @@
 local Commands = {}
 
 Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key>"
-    .. " | reload | debug <on|off> | help]"
+    .. " | homelockers <on|off> | reload | debug <on|off> | help]"
 
 local function try_call(fn, ...)
     local ok, a = pcall(fn, ...)
@@ -36,7 +36,8 @@ function Commands.parse_chat_command(text)
     return nil
 end
 
-function Commands.format_suits_list(suits)
+-- home_of(item), optional, returns the suit's home locker label or nil.
+function Commands.format_suits_list(suits, home_of)
     suits = suits or {}
     if #suits == 0 then
         return { "No diving suits found." }
@@ -45,7 +46,10 @@ function Commands.format_suits_list(suits)
     local unassigned = 0
     for _, s in ipairs(suits) do
         if s.owner ~= nil then
-            lines[#lines + 1] = " - " .. s.name .. " -> " .. s.owner .. " [" .. (s.location or "unknown") .. "]"
+            local line = " - " .. s.name .. " -> " .. s.owner .. " [" .. (s.location or "unknown") .. "]"
+            local home = home_of ~= nil and try_call(home_of, s.item) or nil
+            if home ~= nil then line = line .. " home: " .. home end
+            lines[#lines + 1] = line
         else
             unassigned = unassigned + 1
         end
@@ -101,6 +105,11 @@ function Commands.send_reply(client, text)
     print("[AssignedSuits] " .. msg)
 end
 
+local function home_label_fn(AS)
+    if AS.HomeLocker == nil then return nil end
+    return AS.HomeLocker.home_label
+end
+
 local function resolve_suit_for_actor(actor_char, selected_slot, AS)
     if AS.UI ~= nil then
         return AS.UI.resolve_target_suit(actor_char, selected_slot, AS.Ownership)
@@ -127,7 +136,7 @@ function Commands.execute_chat(parsed, actor_char, selected_slot, sender_client,
 
     if parsed.cmd == "suits" then
         local suits = AS.Ownership.collect_suits()
-        for _, line in ipairs(Commands.format_suits_list(suits)) do
+        for _, line in ipairs(Commands.format_suits_list(suits, home_label_fn(AS))) do
             reply(line)
         end
         return true
@@ -214,7 +223,8 @@ function Commands.console(args, AS)
         AS.log("v" .. AS.VERSION .. " | hotkey=" .. tostring(AS.Config.hotkey)
             .. " | suitUpHotkey=" .. tostring(AS.Config.suitUpHotkey)
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
-            .. " | tooltip=" .. tostring(AS.Config.enableTooltip))
+            .. " | tooltip=" .. tostring(AS.Config.enableTooltip)
+            .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true))
         local patch_list = {}
         for k, v in pairs(AS.patches or {}) do
             patch_list[#patch_list + 1] = k .. "=" .. tostring(v)
@@ -223,7 +233,7 @@ function Commands.console(args, AS)
         if #patch_list > 0 then
             AS.log("patches: " .. table.concat(patch_list, ", "))
         end
-        for _, line in ipairs(Commands.format_suits_list(AS.Ownership.collect_suits())) do
+        for _, line in ipairs(Commands.format_suits_list(AS.Ownership.collect_suits(), home_label_fn(AS))) do
             AS.log(line)
         end
         return
@@ -269,6 +279,22 @@ function Commands.console(args, AS)
         AS.Config[field] = spec
         AS.save_config()
         AS.log((sub == "hotkey" and "Hotkey" or "Suit-up hotkey") .. " set to " .. spec .. " and saved.")
+        return
+    elseif sub == "homelockers" then
+        local arg = string.lower(trim(tostring(args[2] or "")))
+        local value
+        if arg == "on" or arg == "true" then
+            value = true
+        elseif arg == "off" or arg == "false" then
+            value = false
+        else
+            AS.log("homeLockers = " .. tostring(AS.Config.homeLockers == true)
+                .. " (usage: assignedsuits homelockers on|off)")
+            return
+        end
+        AS.Config.homeLockers = value
+        AS.save_config()
+        AS.log("homeLockers = " .. tostring(value) .. " (saved). In multiplayer the server's config decides.")
         return
     elseif sub == "reload" then
         AS.load_config()

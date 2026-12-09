@@ -8,6 +8,7 @@ local function default_config()
         enableTooltip = true,
         enableBotAI = true,
         debug = false,
+        homeLockers = false,
     }
 end
 

@@ -337,6 +337,21 @@ local function rewrite_tags_string(item, remove_fn, extra_tag)
     return ok
 end
 
+-- Adds one instance tag (AddTag, else a Tags-string rewrite). Returns true on success.
+function Ownership.add_tag(item, tag)
+    if item == nil then return false end
+    if add_tag_to_item(item, tag) then return true end
+    return rewrite_tags_string(item, function() return false end, tag)
+end
+
+-- Removes one instance tag, matched case-insensitively (RemoveTag, else a Tags-string rewrite).
+function Ownership.remove_tag(item, tag)
+    if item == nil then return false end
+    if remove_tag_from_item(item, tag) then return true end
+    local target = string.lower(tag)
+    return rewrite_tags_string(item, function(t) return string.lower(t) == target end, nil)
+end
+
 function Ownership.clear_suit_owner(item)
     if item == nil then return false, "no item" end
     local prev = Ownership.get_suit_owner(item)
