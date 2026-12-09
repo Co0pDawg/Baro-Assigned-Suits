@@ -1840,7 +1840,12 @@ local function home_suit(name, owner, tags)
     suit.WorldPosition = { X = 0, Y = 0 }
     suit.preferred = true
     suit.preferences_defined = true
-    suit.IsContainerPreferred = function() return suit.preferred, suit.preferences_defined, false end
+    -- A container may carry its own answer in pref = { preferred, preferencesDefined, isSecondary }.
+    suit.IsContainerPreferred = function(container)
+        local pref = container and container.Item and container.Item.pref
+        if pref ~= nil then return pref[1], pref[2], pref[3] end
+        return suit.preferred, suit.preferences_defined, false
+    end
     return suit
 end
 
@@ -1886,8 +1891,12 @@ local function make_player(name)
 end
 
 -- FindSuitableContainer's parameter table; records every key the hook writes.
-local function find_ptable(character, suit, ignored)
-    local values = { character = character, containableItem = suit, ignoredItems = ignored, itemIndex = 0 }
+-- vanilla_pick: FindSuitableContainer's own result (returned true with that container), or nil for "still running".
+local function find_ptable(character, suit, ignored, vanilla_pick)
+    local values = {
+        character = character, containableItem = suit, ignoredItems = ignored, itemIndex = 0,
+        OriginalReturnValue = vanilla_pick ~= nil, suitableContainer = vanilla_pick,
+    }
     local writes = {}
     local ptable = setmetatable({}, {
         __index = function(_, key) return values[key] end,
@@ -1899,8 +1908,8 @@ local function find_ptable(character, suit, ignored)
     return ptable, writes, values
 end
 
-local function run_find(hook, character, suit, ignored)
-    local ptable, writes, values = find_ptable(character, suit, ignored)
+local function run_find(hook, character, suit, ignored, vanilla_pick)
+    local ptable, writes, values = find_ptable(character, suit, ignored, vanilla_pick)
     local result = hook.patches["AssignedSuits.HomeLockerContainer"].fn(nil, ptable)
     return writes, values, result
 end
@@ -2494,6 +2503,174 @@ test("override: a failing path call switches off only the path check; home locke
     assert_true(HomeLocker.path_broken)
     assert_eq(#run_find(hook, bot, suit, nil), 2)
     assert_eq(#bot.AIController.calls, 1, "the path check is skipped from then on")
+    assert_false(AI.disabled)
+    assert_false(SuitUp.disabled)
+end)
+
+-- A mechanic's assigned suit with its home in locker A (real divingsuitlocker tags), a second suit locker B, and a
+-- spare unassigned suit; Item.ItemList holds the suits (and counts how often it is read).
+local function reserved_world(extra_containers)
+    local a = make_locker("Locker A")
+    local b = make_locker("Locker B", LEGACY_LOCKER_TAGS)
+    b.WorldPosition = { X = 3000, Y = 0 }
+    local containers = { a, b }
+    for _, c in ipairs(extra_containers or {}) do containers[#containers + 1] = c end
+    local AS, hook = home_world(containers)
+    local mechanic_suit = home_suit("mechanic's suit", BOT_NAME)
+    HomeLocker.set_home(mechanic_suit, a)
+    local spare = home_suit("spare")
+    local world = { AS = AS, hook = hook, a = a, b = b, mechanic_suit = mechanic_suit, spare = spare,
+        bot = home_bot(), items = { mechanic_suit, spare }, item_list_reads = 0 }
+    _G.Item.ItemList = nil
+    clr_property(_G.Item, "ItemList", function()
+        world.item_list_reads = world.item_list_reads + 1
+        return world.items
+    end)
+    return world
+end
+
+test("reserved home: vanilla's pick of another suit's home is replaced by its next best; nothing else written",
+    function()
+    -- C would outscore B, but vanilla's ignored list (a one-shot C# collection, read once) excludes it.
+    local c = make_locker("Locker C", CABINET_TAGS)
+    c.restricted = true
+    local w = reserved_world({ c })
+    local ignored = { c }
+    local writes, values = run_find(w.hook, w.bot, w.spare, clr_enumerable(ignored), w.a)
+    assert_list(writes, { "suitableContainer" }, "only suitableContainer is written")
+    assert_eq(values.suitableContainer, w.b, "the spare goes to B, not the mechanic's home A")
+    assert_eq(values.itemIndex, 0, "itemIndex untouched")
+    assert_eq(#ignored, 1, "ignoredItems untouched")
+    assert_false(HomeLocker.disabled)
+
+    -- Only a finished search (vanilla returned true) is changed.
+    local ptable, running_writes = find_ptable(w.bot, w.spare, nil, w.a)
+    rawset(getmetatable(ptable), "__index", function(_, key)
+        if key == "OriginalReturnValue" then return false end
+        if key == "suitableContainer" then return w.a end
+        if key == "character" then return w.bot end
+        if key == "containableItem" then return w.spare end
+        return nil
+    end)
+    w.hook.patches["AssignedSuits.HomeLockerContainer"].fn(nil, ptable)
+    assert_eq(#running_writes, 0, "vanilla returned false: nothing written")
+
+    -- Any item, not only suits.
+    local tank = home_suit("tank", nil, TANK_TAGS)
+    writes, values = run_find(w.hook, w.bot, tank, { c }, w.a)
+    assert_eq(values.suitableContainer, w.b, "a tank is kept out of A too")
+    assert_eq(#writes, 1)
+end)
+
+test("reserved home: the home's own suit, stale tags, the setting off and other picks are left alone", function()
+    local w = reserved_world()
+    -- The home's own suit still goes home (here vanilla picked A after the override passed on it: A is ignored).
+    local writes = run_find(w.hook, w.bot, w.mechanic_suit, { w.a }, w.a)
+    assert_eq(#writes, 0, "the suit whose home A is may go to A")
+    w.item_list_reads = 0
+    -- Still running (no result yet): nothing to replace, and no scan.
+    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, nil), 0)
+    -- Vanilla picked a container that is nobody's home: no scan of Item.ItemList at all.
+    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.b), 0)
+    assert_eq(w.item_list_reads, 0, "the suit lookup runs only when vanilla's pick carries a suithome tag")
+
+    w.mechanic_suit.Removed = true
+    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "the home's suit was removed: A is free")
+    w.mechanic_suit.Removed = false
+    Ownership.clear_suit_owner(w.mechanic_suit)
+    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "the home's suit is unassigned: A is free")
+    Ownership.set_suit_owner(w.mechanic_suit, BOT_NAME)
+    w.items = { w.spare }
+    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "no suit carries the token: A is free")
+    w.items = { w.mechanic_suit, w.spare }
+    w.AS.Config.homeLockers = false
+    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "setting off: vanilla")
+    w.AS.Config.homeLockers = true
+    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 1, "control: replaced again")
+    assert_false(HomeLocker.disabled)
+end)
+
+test("reserved home: with no other container vanilla's pick stands (a nil out param can't be written)", function()
+    local w = reserved_world()
+    w.b.can_put = false
+    local writes, values = run_find(w.hook, w.bot, w.spare, nil, w.a)
+    assert_eq(#writes, 0, "nothing written")
+    assert_eq(values.suitableContainer, w.a)
+    assert_false(HomeLocker.disabled)
+    -- Another suit's home is not an alternative either.
+    w.b.can_put = true
+    local other_suit = home_suit("other", OTHER_NAME)
+    HomeLocker.set_home(other_suit, w.b)
+    w.items[#w.items + 1] = other_suit
+    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "B is reserved too")
+end)
+
+test("reserved home: the replacement follows vanilla's score (10 > 5 > 2 > 1 > 0.5) times distance, then the path",
+    function()
+    local restricted = make_locker("restricted", CABINET_TAGS)
+    restricted.restricted = true
+    restricted.pref = { false, true, false }
+    local primary = make_locker("primary", CABINET_TAGS)
+    primary.pref = { true, true, false }
+    local secondary = make_locker("secondary", CABINET_TAGS)
+    secondary.pref = { true, true, true }
+    local no_prefs = make_locker("no prefs", CABINET_TAGS)
+    no_prefs.pref = { false, false, false }
+    local preferred_undefined = make_locker("preferred, none defined", CABINET_TAGS)
+    preferred_undefined.pref = { true, false, false }
+    local fallback = make_locker("fallback", "container,locker")
+    fallback.pref = { false, true, false }
+    local unwanted = make_locker("unwanted", CABINET_TAGS)
+    unwanted.pref = { false, true, false }
+    local w = reserved_world({ unwanted, fallback, no_prefs, preferred_undefined, secondary, primary, restricted })
+    w.b.can_put = false
+    local function pick()
+        local writes, values = run_find(w.hook, w.bot, w.spare, nil, w.a)
+        assert_false(HomeLocker.disabled)
+        if #writes == 0 then return nil end
+        return values.suitableContainer
+    end
+    assert_eq(pick(), restricted, "10: containable restrictions defined")
+    restricted.can_put = false
+    assert_eq(pick(), primary, "5: preferred")
+    primary.can_put = false
+    assert_eq(pick(), secondary, "2: secondary")
+    secondary.can_put = false
+    assert_eq(pick(), no_prefs, "1: no preferences defined (ties go to the earlier container)")
+    no_prefs.can_put = false
+    assert_eq(pick(), preferred_undefined, "1: preferred, with no preferences defined")
+    preferred_undefined.can_put = false
+    assert_eq(pick(), fallback, "0.5: fallback locker")
+    fallback.can_put = false
+    assert_nil(pick(), "a preference-defined container that isn't preferred scores 0")
+
+    -- Distance: 5 at v = 9000 (0.5) loses to 2 nearby (2); equal scores go to the nearer one.
+    primary.can_put = true
+    secondary.can_put = true
+    primary.WorldPosition = { X = 9000, Y = 0 }
+    secondary.WorldPosition = { X = 100, Y = 0 }
+    assert_eq(pick(), secondary, "score times distance factor")
+    secondary.pref = { true, true, false }
+    secondary.WorldPosition = { X = 8000, Y = 0 }
+    assert_eq(pick(), secondary, "same score: the nearer one")
+
+    -- An unreachable best goes to the next best.
+    _G.LuaUserData = { IsTargetType = function(obj) return obj.is_human == true end }
+    _G.Submarine = { GetRelativeSimPosition = function(_, to) return to end }
+    w.bot.AIController = { is_human = true, PathSteering = { PathFinder = {
+        FindPath = function(_, target) return { Unreachable = target == secondary } end,
+    } } }
+    assert_eq(pick(), primary, "the best is unreachable: the next best")
+end)
+
+test("reserved home: an error while picking the replacement switches off home lockers only", function()
+    local w = reserved_world()
+    SuitUp.install(w.AS, true)
+    clr_property(_G.Item, "ItemList", function() error("ItemList failed") end)
+    local writes = run_find(w.hook, w.bot, w.spare, nil, w.a)
+    assert_eq(#writes, 0)
+    assert_true(HomeLocker.disabled)
+    assert_contains(w.AS.patches["HomeLockers"], "OFF: disabled after an error in HomeLockerContainer")
     assert_false(AI.disabled)
     assert_false(SuitUp.disabled)
 end)

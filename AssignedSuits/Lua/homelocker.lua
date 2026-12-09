@@ -183,7 +183,8 @@ function HomeLocker.on_put_item(inventory, item, user)
 end
 
 -- Vanilla's filters on a container candidate, in Character.FindItem with FindSuitableContainer's arguments
--- (ignoreBroken, the ignored list, searchSubmarine = the suit's sub).
+-- (ignoreBroken, the ignored list, searchSubmarine = the suit's sub). Returns false, or vanilla's distance factor
+-- (0 < factor <= 1) when the container passes.
 local function passes_find_item(home, suit, character, ignored_items)
     if home.IsInteractable(character) ~= true then return false end
     for _, ignored in ipairs(each(ignored_items)) do
@@ -208,30 +209,43 @@ local function passes_find_item(home, suit, character, ignored_items)
     local target_pos = (root_owner or home).WorldPosition
     local dy = math.abs(self_pos.Y - target_pos.Y)
     if dy > 100 then dy = dy * VERTICAL_DISTANCE_MULTIPLIER else dy = 0 end
-    if math.abs(self_pos.X - target_pos.X) + dy >= HomeLocker.MAX_ITEM_DISTANCE then return false end
-    return true
+    local v = math.abs(self_pos.X - target_pos.X) + dy
+    if v >= HomeLocker.MAX_ITEM_DISTANCE then return false end
+    return 1 - v / HomeLocker.MAX_ITEM_DISTANCE
 end
 
--- Vanilla's priority function in FindSuitableContainer: a container scoring 0 is never chosen.
-local function passes_priority(home, suit, character)
-    if home.HasAccess(character) ~= true then return false end
+-- Vanilla's priority function in FindSuitableContainer: 0 is never chosen; otherwise 10 (containable restrictions
+-- defined), 5 (preferred), 2 (secondary preferred), 1 (no preferences, or none defined), 0.5 (fallback locker).
+local function priority_score(home, suit, character)
+    if home.HasAccess(character) ~= true then return 0 end
     local inventory = home.OwnInventory
-    if inventory == nil or inventory.Container == nil then return false end
-    if inventory.CanBePut(suit) ~= true then return false end
+    if inventory == nil or inventory.Container == nil then return 0 end
+    if inventory.CanBePut(suit) ~= true then return 0 end
     local root = home.RootContainer
     if root == nil then root = home end
     for _, component in ipairs(each(root.Components)) do
         local name = string.lower(tostring(component.Name))
-        if name == "fabricator" or name == "deconstructor" then return false end
+        if name == "fabricator" or name == "deconstructor" then return 0 end
     end
     local container = inventory.Container
     local should, restrictions_defined = container.ShouldBeContained(suit)
-    if should ~= true then return false end
-    if restrictions_defined == true then return true end
-    local preferred, preferences_defined = suit.IsContainerPreferred(container)
-    if preferred == true then return true end
-    if preferences_defined == true then return has_tag(home, "locker") end -- Tags.FallbackLocker
-    return true
+    if should ~= true then return 0 end
+    if restrictions_defined == true then return 10 end
+    local preferred, preferences_defined, secondary = suit.IsContainerPreferred(container)
+    if preferred == true then
+        if preferences_defined ~= true then return 1 end
+        if secondary == true then return 2 end
+        return 5
+    end
+    if preferences_defined == true then
+        if has_tag(home, "locker") then return 0.5 end -- Tags.FallbackLocker
+        return 0
+    end
+    return 1
+end
+
+local function passes_priority(home, suit, character)
+    return priority_score(home, suit, character) > 0
 end
 
 -- Vanilla's reachability check in FindSuitableContainer, for a HumanAIController only. False when the path is
@@ -266,17 +280,96 @@ local function usable_home(suit, character, ignored_items, AS)
     return home
 end
 
+-- The suithome:<token> values on a container.
+local function home_tokens(container)
+    local out = {}
+    local prefix = HomeLocker.LOCKER_PREFIX
+    for _, t in ipairs(ownership().get_instance_tags(container)) do
+        local low = string.lower(t)
+        if string.sub(low, 1, #prefix) == prefix then
+            local value = string.sub(low, #prefix + 1)
+            if string.match(value, "^%x%x%x%x%x%x%x%x$") then out[#out + 1] = value end
+        end
+    end
+    return out
+end
+
+-- token -> the suit carrying suithomeid:<token>, for suits that still exist and have an owner (one pass over
+-- Item.ItemList, reading each item's Tags string once).
+local function live_home_suits()
+    local suits = {}
+    if _G.Item == nil then return suits end
+    for _, item in ipairs(each(_G.Item.ItemList)) do
+        local tags = ownership().try(function() return item.Tags end)
+        if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.SUIT_PREFIX, 1, true) then
+            local token = HomeLocker.get_token(item)
+            if token ~= nil and item.Removed ~= true and ownership().get_suit_owner(item) ~= nil then
+                suits[token] = item
+            end
+        end
+    end
+    return suits
+end
+
+-- A container is reserved against `item` when it is the home of a live, assigned suit other than `item`.
+local function reserved_against(container, item, suits)
+    for _, token in ipairs(home_tokens(container)) do
+        local suit = suits[token]
+        if suit ~= nil and not same_item(suit, item) then return true end
+    end
+    return false
+end
+
+-- Bots keep other items out of an assigned suit's home: when vanilla picked a reserved container, take vanilla's
+-- next best (its own filters and score, then the path check). With none left, vanilla's pick stands: LuaCs can't
+-- write a nil out parameter, and "done, no container" would make the unequip paths drop the item.
+local function keep_out_of_reserved(ptable, item, character, AS)
+    if ptable.OriginalReturnValue ~= true or character == nil then return end
+    local pick = ptable["suitableContainer"]
+    if pick == nil or #home_tokens(pick) == 0 then return end
+    local suits = live_home_suits()
+    if not reserved_against(pick, item, suits) then return end
+    local ignored = each(ptable["ignoredItems"])
+    local candidates = {}
+    for index, container in ipairs(container_items()) do
+        if not reserved_against(container, item, suits) then
+            local factor = passes_find_item(container, item, character, ignored)
+            local score = factor and priority_score(container, item, character) * factor or 0
+            if score > 0 then
+                candidates[#candidates + 1] = { container = container, score = score, index = index }
+            end
+        end
+    end
+    table.sort(candidates, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.index < b.index
+    end)
+    for _, candidate in ipairs(candidates) do
+        if reachable(candidate.container, character, AS) then
+            ptable["suitableContainer"] = candidate.container
+            return
+        end
+    end
+end
+
 -- After HumanAIController.FindSuitableContainer (static, 5 parameters): an assigned suit with a usable home goes
--- there. Writes only suitableContainer and the return value, never itemIndex; otherwise vanilla's result stands.
+-- there; any other pick that is another assigned suit's home is replaced. Writes only suitableContainer and the
+-- return value, never itemIndex or ignoredItems; otherwise vanilla's result stands.
 function HomeLocker.after_find(ptable, AS)
     if not enabled(AS) then return end
-    local suit = ptable["containableItem"]
-    if suit == nil or not ownership().is_diving_suit(suit) or ownership().get_suit_owner(suit) == nil then return end
-    if HomeLocker.get_token(suit) == nil then return end
-    local home = usable_home(suit, ptable["character"], ptable["ignoredItems"], AS)
-    if home == nil then return end
-    ptable["suitableContainer"] = home
-    ptable.ReturnValue = true
+    local item = ptable["containableItem"]
+    if item == nil then return end
+    local character = ptable["character"]
+    if ownership().is_diving_suit(item) and ownership().get_suit_owner(item) ~= nil
+        and HomeLocker.get_token(item) ~= nil then
+        local home = usable_home(item, character, ptable["ignoredItems"], AS)
+        if home ~= nil then
+            ptable["suitableContainer"] = home
+            ptable.ReturnValue = true
+            return
+        end
+    end
+    keep_out_of_reserved(ptable, item, character, AS)
 end
 
 -- Barotrauma runtime integration ------------------------------------------------------------------
