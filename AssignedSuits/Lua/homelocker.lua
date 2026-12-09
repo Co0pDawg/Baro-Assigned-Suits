@@ -163,10 +163,11 @@ function HomeLocker.on_assigned(suit, AS)
     if not ok then HomeLocker.disable(AS, "HomeLockerAssign", err) end
 end
 
--- inventoryPutItem: a player putting an assigned suit in a suit locker moves its home there.
--- Bots and spawns (no user) never change a home. Returns nothing, so the put always goes ahead.
-function HomeLocker.on_put_item(inventory, item, user, AS)
-    if not HomeLocker.authoritative or not enabled(AS) then return end
+-- inventoryPutItem: a player putting an assigned suit in a suit locker moves its home there, whether or not
+-- homeLockers is on (homes are always recorded, and used only while it's on). Bots and spawns (no user) never change
+-- a home. Returns nothing, so the put always goes ahead.
+function HomeLocker.on_put_item(inventory, item, user)
+    if HomeLocker.disabled or not HomeLocker.authoritative then return end
     if user == nil or ownership().try(function() return user.IsPlayer end) ~= true then return end
     if item == nil or not ownership().is_diving_suit(item) or ownership().get_suit_owner(item) == nil then return end
     local locker = ownership().try(function() return inventory.Owner end)
@@ -175,16 +176,58 @@ function HomeLocker.on_put_item(inventory, item, user, AS)
     if not set then error(why) end
 end
 
--- The home if a bot may use it right now, else nil.
+-- Vanilla's filters on a container candidate, in Character.FindItem with FindSuitableContainer's arguments
+-- (ignoreBroken, the ignored list, searchSubmarine = the suit's sub).
+local function passes_find_item(home, suit, character, ignored_items)
+    if home.IsInteractable(character) ~= true then return false end
+    for _, ignored in ipairs(each(ignored_items)) do
+        if same_item(ignored, home) then return false end
+    end
+    local sub = home.Submarine
+    if sub == nil then return false end
+    if character.IsAllowedToInteractWithItemsOnSub(sub) ~= true then return false end
+    if home.CurrentHull == nil then return false end
+    if home.Condition <= 0 then return false end
+    local search_sub = suit.Submarine
+    if search_sub == nil then search_sub = character.Submarine end
+    if search_sub ~= nil and search_sub.IsEntityFoundOnThisSub(home, true) ~= true then return false end
+    if character.IsItemTakenBySomeoneElse(home) == true then return false end
+    -- GetRootInventoryOwner is a character, or else RootContainer ?? the home: that item must be interactable too.
+    local root_owner = home.GetRootInventoryOwner()
+    if same_item(root_owner, home) or same_item(root_owner, home.RootContainer) then
+        if root_owner.IsInteractable(character) ~= true then return false end
+    end
+    return true
+end
+
+-- Vanilla's priority function in FindSuitableContainer: a container scoring 0 is never chosen.
+local function passes_priority(home, suit, character)
+    if home.HasAccess(character) ~= true then return false end
+    local inventory = home.OwnInventory
+    if inventory == nil or inventory.Container == nil then return false end
+    if inventory.CanBePut(suit) ~= true then return false end
+    local root = home.RootContainer
+    if root == nil then root = home end
+    for _, component in ipairs(each(root.Components)) do
+        local name = string.lower(tostring(component.Name))
+        if name == "fabricator" or name == "deconstructor" then return false end
+    end
+    local container = inventory.Container
+    local should, restrictions_defined = container.ShouldBeContained(suit)
+    if should ~= true then return false end
+    if restrictions_defined == true then return true end
+    local preferred, preferences_defined = suit.IsContainerPreferred(container)
+    if preferred == true then return true end
+    if preferences_defined == true then return has_tag(home, "locker") end -- Tags.FallbackLocker
+    return true
+end
+
+-- The home if vanilla could pick it right now, else nil.
 local function usable_home(suit, character, ignored_items)
     local home = HomeLocker.find_home(suit)
     if home == nil or home.Removed == true or character == nil then return nil end
-    local inventory = home.OwnInventory
-    if inventory == nil or inventory.CanBePut(suit) ~= true then return nil end
-    if home.HasAccess(character) ~= true then return nil end
-    for _, ignored in ipairs(each(ignored_items)) do
-        if same_item(ignored, home) then return nil end
-    end
+    if not passes_find_item(home, suit, character, ignored_items) then return nil end
+    if not passes_priority(home, suit, character) then return nil end
     return home
 end
 
@@ -230,7 +273,7 @@ function HomeLocker.install(AS, authoritative)
     local added, add_err = pcall(function()
         Hook.Add("inventoryPutItem", "AssignedSuits.HomeLockerPutItem", function(inventory, item, user)
             if HomeLocker.disabled then return end
-            local done, put_err = pcall(HomeLocker.on_put_item, inventory, item, user, AS)
+            local done, put_err = pcall(HomeLocker.on_put_item, inventory, item, user)
             if not done then HomeLocker.disable(AS, "HomeLockerPutItem", put_err) end
         end)
     end)
