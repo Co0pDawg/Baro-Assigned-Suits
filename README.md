@@ -26,7 +26,7 @@ Not yet tested with SBAI (3822006749).
 - **Picker and tooltips.** Press **F7** while hovering over a suit's inventory slot, looking at a suit or a locker that holds one suit, or wearing a suit. A crew picker opens; choose someone to assign the suit to, or press **Unassign Suit**. Each row shows the suits that person owns, e.g. `Bob (Mechanic) [Bot] — Exosuit, Diving Suit`, `— Exosuit, Diving Suit +1` for three or more, or `— no suit`. Suit tooltips and the world HUD show `Assigned to: <name>`. The hotkey does nothing while you type in chat or the console.
 - **Multiplayer permissions** (decided by the server; singleplayer has no restrictions):
   - Admins (Console Commands or Manage Campaign permission) and a living **captain** may assign any suit to anyone and unassign any suit.
-  - Everyone else may assign a suit **only to their own character**, and only when the suit is unassigned or already theirs. They may unassign only their own suit. Anything else is refused with a chat reply: "You can only assign suits to yourself; ask the captain or an admin."
+  - Everyone else may assign a suit **only to their own character**, and only when the suit is unassigned or already theirs. They may hold **one suit at a time**: claiming a second is refused with "You already have a suit; unassign it first, or ask the captain or an admin." Only the captain or an admin can give someone several suits. They may unassign only their own suit. Anything else is refused with a chat reply: "You can only assign suits to yourself; ask the captain or an admin."
   - The picker of a player without these rights lists only their own character.
 - **Sync.** The server sends assignment changes to every client, and a full list to anyone joining mid-round.
 

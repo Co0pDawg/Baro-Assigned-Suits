@@ -56,12 +56,15 @@ end
 
 Net.REFUSE_ASSIGN = "You can only assign suits to yourself; ask the captain or an admin."
 Net.REFUSE_UNASSIGN = "You can only unassign your own suit; ask the captain or an admin."
+Net.REFUSE_LIMIT = "You already have a suit; unassign it first, or ask the captain or an admin."
 
 -- Pure multiplayer permission rule ("own suit plus admins").
 -- requested_owner is the new owner's name, or nil to clear the assignment.
 -- A non-privileged sender may assign a suit to themself when it is unassigned or already theirs,
 -- and may clear only their own suit. Clearing a suit that is already unassigned is allowed (it changes nothing).
-function Net.check_permission(is_privileged, sender_name, current_owner, requested_owner, ownership)
+-- other_owned is how many other suits the sender already owns: a non-privileged sender may hold one suit, so
+-- claiming an unassigned suit is refused when it is 1 or more. Only the captain or an admin gives someone several.
+function Net.check_permission(is_privileged, sender_name, current_owner, requested_owner, ownership, other_owned)
     ownership = ownership or get_ownership()
     if is_privileged then return true end
     if sender_name == nil then
@@ -77,19 +80,40 @@ function Net.check_permission(is_privileged, sender_name, current_owner, request
     if current_owner ~= nil and not ownership.same_owner(current_owner, sender_name) then
         return false, Net.REFUSE_ASSIGN
     end
+    if current_owner == nil and (other_owned or 0) >= 1 then
+        return false, Net.REFUSE_LIMIT
+    end
     return true
 end
 
+-- How many suits other than `item` the named character owns. items is optional (tests); default: every item.
+function Net.count_other_suits(owner_name, item, ownership, items)
+    local count = 0
+    for _, entry in ipairs(ownership.collect_suits(items)) do
+        if entry.item ~= item and entry.owner ~= nil and ownership.same_owner(entry.owner, owner_name) then
+            count = count + 1
+        end
+    end
+    return count
+end
+
 -- Applies check_permission to a request from a connected client (nil = server console or singleplayer).
-function Net.authorize(sender, item, requested_owner, ownership)
+function Net.authorize(sender, item, requested_owner, ownership, items)
     ownership = ownership or get_ownership()
     if sender == nil then return true end
+    local privileged = Net.is_privileged(sender)
+    local sender_name = Net.sender_character_name(sender, ownership)
+    local other_owned = 0
+    if not privileged and sender_name ~= nil and requested_owner ~= nil then
+        other_owned = Net.count_other_suits(sender_name, item, ownership, items)
+    end
     return Net.check_permission(
-        Net.is_privileged(sender),
-        Net.sender_character_name(sender, ownership),
+        privileged,
+        sender_name,
         ownership.get_suit_owner(item),
         requested_owner,
-        ownership
+        ownership,
+        other_owned
     )
 end
 
