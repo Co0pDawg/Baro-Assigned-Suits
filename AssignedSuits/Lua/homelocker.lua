@@ -11,13 +11,20 @@ HomeLocker.LOCKER_TAG = "divingsuitcontainer"
 HomeLocker.disabled = false
 HomeLocker.authoritative = false
 HomeLocker.path_broken = false
+HomeLocker.reserve_off = false
+-- Seconds, for the reserved-locker cache. MoonSharp's os.clock is wall time since load.
+HomeLocker.clock = os.clock
+HomeLocker.RESERVE_CACHE_SECONDS = 1
 
 -- Character.FindItem's distance cutoff: AIObjective.GetDistanceFactor(suit position, target, 0, 5, 10000) is 0 from
 -- here on, so vanilla never picks the container.
 HomeLocker.MAX_ITEM_DISTANCE = 10000
 local VERTICAL_DISTANCE_MULTIPLIER = 5
 
-local STATUS_KEYS = { "HomeLockers", "HomeLockerContainer", "HomeLockerPutItem", "HomeLockerPath" }
+local STATUS_KEYS = {
+    "HomeLockers", "HomeLockerContainer", "HomeLockerPutItem", "HomeLockerPath", "HomeLockerReserve",
+}
+local reserve_cache = nil
 local HEX = "0123456789abcdef"
 
 local function ownership()
@@ -311,28 +318,62 @@ local function live_home_suits()
     return suits
 end
 
--- A container is reserved against `item` when it is the home of a live, assigned suit other than `item`.
-local function reserved_against(container, item, suits)
-    for _, token in ipairs(home_tokens(container)) do
-        local suit = suits[token]
-        if suit ~= nil and not same_item(suit, item) then return true end
+-- Every container carrying a suithome tag of a live, assigned suit, with those suits. Rebuilt at most once every
+-- RESERVE_CACHE_SECONDS (vanilla calls FindSuitableContainer every frame while it searches); Item.ItemList is read
+-- only when some container carries a suithome tag.
+local function reserved_homes()
+    local now = HomeLocker.clock()
+    if reserve_cache ~= nil and now - reserve_cache.at < HomeLocker.RESERVE_CACHE_SECONDS then
+        return reserve_cache.homes
+    end
+    local tagged = {}
+    for _, container in ipairs(container_items()) do
+        local tokens = home_tokens(container)
+        if #tokens > 0 then tagged[#tagged + 1] = { container = container, tokens = tokens } end
+    end
+    local homes = {}
+    if #tagged > 0 then
+        local suits = live_home_suits()
+        for _, entry in ipairs(tagged) do
+            local owners = {}
+            for _, token in ipairs(entry.tokens) do
+                if suits[token] ~= nil then owners[#owners + 1] = suits[token] end
+            end
+            if #owners > 0 then homes[#homes + 1] = { container = entry.container, suits = owners } end
+        end
+    end
+    reserve_cache = { at = now, homes = homes }
+    return homes
+end
+
+-- The containers reserved against `item`: homes of a live, assigned suit other than `item`.
+local function reserved_against(item)
+    local out = {}
+    for _, home in ipairs(reserved_homes()) do
+        for _, suit in ipairs(home.suits) do
+            if not same_item(suit, item) then
+                out[#out + 1] = home.container
+                break
+            end
+        end
+    end
+    return out
+end
+
+local function contains_item(list, item)
+    for _, entry in ipairs(list) do
+        if same_item(entry, item) then return true end
     end
     return false
 end
 
--- Bots keep other items out of an assigned suit's home: when vanilla picked a reserved container, take vanilla's
--- next best (its own filters and score, then the path check). With none left, vanilla's pick stands: LuaCs can't
--- write a nil out parameter, and "done, no container" would make the unequip paths drop the item.
-local function keep_out_of_reserved(ptable, item, character, AS)
-    if ptable.OriginalReturnValue ~= true or character == nil then return end
-    local pick = ptable["suitableContainer"]
-    if pick == nil or #home_tokens(pick) == 0 then return end
-    local suits = live_home_suits()
-    if not reserved_against(pick, item, suits) then return end
-    local ignored = each(ptable["ignoredItems"])
+-- Vanilla's choice without the reserved containers: its filters and score times distance (ties go to the earlier
+-- container), then the path check. Nil when none is left.
+local function best_unreserved(item, character, ignored_items, reserved, AS)
+    local ignored = each(ignored_items)
     local candidates = {}
     for index, container in ipairs(container_items()) do
-        if not reserved_against(container, item, suits) then
+        if not contains_item(reserved, container) then
             local factor = passes_find_item(container, item, character, ignored)
             local score = factor and priority_score(container, item, character) * factor or 0
             if score > 0 then
@@ -345,31 +386,53 @@ local function keep_out_of_reserved(ptable, item, character, AS)
         return a.index < b.index
     end)
     for _, candidate in ipairs(candidates) do
-        if reachable(candidate.container, character, AS) then
-            ptable["suitableContainer"] = candidate.container
-            return
-        end
+        if reachable(candidate.container, character, AS) then return candidate.container end
     end
+    return nil
 end
 
--- After HumanAIController.FindSuitableContainer (static, 5 parameters): an assigned suit with a usable home goes
--- there; any other pick that is another assigned suit's home is replaced. Writes only suitableContainer and the
--- return value, never itemIndex or ignoredItems; otherwise vanilla's result stands.
+-- Before HumanAIController.FindSuitableContainer (static, 5 parameters): bots keep other items out of an assigned
+-- suit's home. When no reserved locker could take the item, vanilla runs untouched. Otherwise the choice is made here
+-- and vanilla is skipped: the best other container, or none (true with the out slot left null, so the unequip paths
+-- drop the item and cleanup abandons it). Writes only suitableContainer and the return value, never itemIndex or
+-- ignoredItems. Every write comes last, so a throw writes nothing.
+function HomeLocker.before_find(ptable, AS)
+    if not enabled(AS) then return end
+    local item = ptable["containableItem"]
+    local character = ptable["character"]
+    if item == nil or character == nil then return end
+    local reserved = reserved_against(item)
+    local wanted = false
+    for _, container in ipairs(reserved) do
+        local inventory = container.OwnInventory
+        if container.Removed ~= true and inventory ~= nil and inventory.CanBePut(item) == true then
+            wanted = true
+            break
+        end
+    end
+    if not wanted then return end
+    local best = best_unreserved(item, character, ptable["ignoredItems"], reserved, AS)
+    if best ~= nil then ptable["suitableContainer"] = best end
+    ptable.ReturnValue = true
+    ptable.PreventExecution = true
+end
+
+-- After HumanAIController.FindSuitableContainer (static, 5 parameters; it also runs after the Before patch skipped
+-- vanilla): an assigned suit with a usable home goes there. Writes only suitableContainer and the return value, never
+-- itemIndex or ignoredItems; otherwise the result stands.
 function HomeLocker.after_find(ptable, AS)
     if not enabled(AS) then return end
     local item = ptable["containableItem"]
     if item == nil then return end
-    local character = ptable["character"]
-    if ownership().is_diving_suit(item) and ownership().get_suit_owner(item) ~= nil
-        and HomeLocker.get_token(item) ~= nil then
-        local home = usable_home(item, character, ptable["ignoredItems"], AS)
-        if home ~= nil then
-            ptable["suitableContainer"] = home
-            ptable.ReturnValue = true
-            return
-        end
+    if not ownership().is_diving_suit(item) or ownership().get_suit_owner(item) == nil
+        or HomeLocker.get_token(item) == nil then
+        return
     end
-    keep_out_of_reserved(ptable, item, character, AS)
+    local home = usable_home(item, ptable["character"], ptable["ignoredItems"], AS)
+    if home ~= nil then
+        ptable["suitableContainer"] = home
+        ptable.ReturnValue = true
+    end
 end
 
 -- Barotrauma runtime integration ------------------------------------------------------------------
@@ -380,6 +443,8 @@ function HomeLocker.install(AS, authoritative)
     HomeLocker.disabled = false
     HomeLocker.authoritative = authoritative == true
     HomeLocker.path_broken = false
+    HomeLocker.reserve_off = false
+    reserve_cache = nil
     if not authoritative then return end
     local patches = AS.patches
 
@@ -415,6 +480,25 @@ function HomeLocker.install(AS, authoritative)
     end
     patches["HomeLockers"] = "on"
     patches["HomeLockerPath"] = "on"
+
+    -- Reserved homes: a throw or a failed install switches off only this; home lockers stay on.
+    local reserving, reserve_err = pcall(function()
+        Hook.Patch("AssignedSuits.HomeLockerReserve", "Barotrauma.HumanAIController", "FindSuitableContainer",
+            function(_, ptable)
+                if HomeLocker.reserve_off then return end
+                local done, find_err = pcall(HomeLocker.before_find, ptable, AS)
+                if not done then
+                    HomeLocker.reserve_off = true
+                    AS.patches["HomeLockerReserve"] = "OFF: disabled after an error: " .. tostring(find_err)
+                    AS.log_once("HomeLockerReserve", find_err)
+                end
+            end, Hook.HookMethodType.Before)
+    end)
+    patches["HomeLockerReserve"] = reserving and "on" or ("FAILED: " .. tostring(reserve_err))
+    if not reserving then
+        AS.log("home locker reservation is off: could not patch HumanAIController.FindSuitableContainer: "
+            .. tostring(reserve_err))
+    end
 end
 
 return HomeLocker

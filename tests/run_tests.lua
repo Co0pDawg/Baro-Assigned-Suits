@@ -29,6 +29,8 @@ local STUB_GLOBALS = {
     "Submarine",
 }
 
+local REAL_CLOCK = HomeLocker.clock
+
 local function reset_globals()
     for _, name in ipairs(STUB_GLOBALS) do
         _G[name] = nil
@@ -41,6 +43,8 @@ local function reset_globals()
     HomeLocker.disabled = false
     HomeLocker.authoritative = false
     HomeLocker.path_broken = false
+    HomeLocker.reserve_off = false
+    HomeLocker.clock = REAL_CLOCK
     UI.picker_frame = nil
     UI.picker_suit = nil
 end
@@ -2171,6 +2175,7 @@ test("status shows homeLockers and the patch state; list and !suits show each as
     assert_contains(AS.logs[2], "HomeLockerContainer=on")
     assert_contains(AS.logs[2], "HomeLockerPutItem=on")
     assert_contains(AS.logs[2], "HomeLockers=on")
+    assert_contains(AS.logs[2], "HomeLockerReserve=on")
     local all = table.concat(AS.logs, "\n")
     assert_contains(all, "Diving Suit -> " .. BOT_NAME .. " [on floor] home: Diving Suit Locker (Airlock)")
     assert_contains(all, "Combat Suit -> " .. BOT_NAME .. " [on floor]\n", "no home, no label")
@@ -2321,6 +2326,7 @@ test("an inventoryPutItem error switches off home lockers only", function()
     assert_true(HomeLocker.disabled)
     assert_contains(AS.patches["HomeLockers"], "OFF: disabled after an error in HomeLockerPutItem")
     assert_contains(AS.patches["HomeLockerContainer"], "OFF")
+    assert_contains(AS.patches["HomeLockerReserve"], "OFF")
     assert_eq(#AS.once, 1)
     assert_false(AI.disabled)
     assert_false(SuitUp.disabled)
@@ -2507,12 +2513,22 @@ test("override: a failing path call switches off only the path check; home locke
     assert_false(SuitUp.disabled)
 end)
 
+-- A vanilla suit locker's rule (containers.xml): capacity 1 (can_put = has room), deepdiving, not deepdivinglarge.
+local function suit_locker_rule(locker)
+    locker.OwnInventory.CanBePut = function(item)
+        return locker.can_put and item.HasTag("deepdiving") and not item.HasTag("deepdivinglarge")
+    end
+end
+
 -- A mechanic's assigned suit with its home in locker A (real divingsuitlocker tags), a second suit locker B, and a
--- spare unassigned suit; Item.ItemList holds the suits (and counts how often it is read).
+-- spare unassigned suit; Item.ItemList holds the suits (and counts how often it is read). The reserved-locker cache
+-- runs on a test clock: w.tick() moves it on by one cache period.
 local function reserved_world(extra_containers)
     local a = make_locker("Locker A")
     local b = make_locker("Locker B", LEGACY_LOCKER_TAGS)
     b.WorldPosition = { X = 3000, Y = 0 }
+    suit_locker_rule(a)
+    suit_locker_rule(b)
     local containers = { a, b }
     for _, c in ipairs(extra_containers or {}) do containers[#containers + 1] = c end
     local AS, hook = home_world(containers)
@@ -2520,7 +2536,9 @@ local function reserved_world(extra_containers)
     HomeLocker.set_home(mechanic_suit, a)
     local spare = home_suit("spare")
     local world = { AS = AS, hook = hook, a = a, b = b, mechanic_suit = mechanic_suit, spare = spare,
-        bot = home_bot(), items = { mechanic_suit, spare }, item_list_reads = 0 }
+        containers = containers, bot = home_bot(), items = { mechanic_suit, spare }, item_list_reads = 0, now = 0 }
+    HomeLocker.clock = function() return world.now end
+    world.tick = function() world.now = world.now + HomeLocker.RESERVE_CACHE_SECONDS end
     _G.Item.ItemList = nil
     clr_property(_G.Item, "ItemList", function()
         world.item_list_reads = world.item_list_reads + 1
@@ -2529,83 +2547,158 @@ local function reserved_world(extra_containers)
     return world
 end
 
-test("reserved home: vanilla's pick of another suit's home is replaced by its next best; nothing else written",
+-- The Before patch alone: its writes and the parameter values after it.
+local function run_before(w, item, ignored)
+    local ptable, writes, values = find_ptable(w.bot, item, ignored, nil)
+    w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, ptable)
+    return writes, values
+end
+
+-- One FindSuitableContainer call as Harmony runs it: the Before patch; vanilla (returning vanilla_pick) unless that
+-- prevented it; then the After hook, which sees the caller's slot and the return value as they are by then.
+local function run_chain(w, item, ignored, vanilla_pick)
+    local before_writes, before = run_before(w, item, ignored)
+    local result, slot = vanilla_pick ~= nil, vanilla_pick
+    if before.PreventExecution == true then result, slot = before.ReturnValue, before.suitableContainer end
+    local after, after_writes, values = find_ptable(w.bot, item, ignored, slot)
+    values.OriginalReturnValue = result
+    w.hook.patches["AssignedSuits.HomeLockerContainer"].fn(nil, after)
+    if values.ReturnValue ~= nil then result = values.ReturnValue end
+    return { before = before_writes, prevented = before.PreventExecution == true, after = after_writes,
+        result = result, slot = values.suitableContainer }
+end
+
+test("reserved home: no reserved locker could take the item, so vanilla runs untouched", function()
+    local w = reserved_world()
+    assert_eq(#run_before(w, w.spare), 3, "control: A is free, so it is reserved and could take the spare")
+    w = reserved_world()
+    w.a.can_put = false
+    local writes, values = run_before(w, w.spare)
+    assert_eq(#writes, 0, "A is full: nothing written")
+    assert_nil(values.PreventExecution, "not prevented")
+    assert_nil(values.ReturnValue)
+    -- Items a suit locker never takes: an oxygen tank, an exosuit (deepdivinglarge).
+    w.a.can_put = true
+    assert_eq(#run_before(w, home_suit("tank", nil, TANK_TAGS)), 0, "a tank: vanilla")
+    assert_eq(#run_before(w, home_suit("exosuit", nil, "diving,deepdiving,deepdivinglarge,human")), 0, "an exosuit")
+    -- A removed locker still in the cache could take nothing.
+    w.a.Removed = true
+    assert_eq(#run_before(w, w.spare), 0, "A was removed")
+    assert_false(HomeLocker.disabled)
+end)
+
+test("reserved home: a reserved locker could take the item, so the next best is chosen and vanilla skipped",
     function()
     -- C would outscore B, but vanilla's ignored list (a one-shot C# collection, read once) excludes it.
     local c = make_locker("Locker C", CABINET_TAGS)
     c.restricted = true
     local w = reserved_world({ c })
     local ignored = { c }
-    local writes, values = run_find(w.hook, w.bot, w.spare, clr_enumerable(ignored), w.a)
-    assert_list(writes, { "suitableContainer" }, "only suitableContainer is written")
+    local writes, values = run_before(w, w.spare, clr_enumerable(ignored))
+    assert_list(writes, { "suitableContainer", "ReturnValue", "PreventExecution" }, "no other parameter")
     assert_eq(values.suitableContainer, w.b, "the spare goes to B, not the mechanic's home A")
+    assert_true(values.ReturnValue)
+    assert_true(values.PreventExecution)
     assert_eq(values.itemIndex, 0, "itemIndex untouched")
     assert_eq(#ignored, 1, "ignoredItems untouched")
-    assert_false(HomeLocker.disabled)
-
-    -- Only a finished search (vanilla returned true) is changed.
-    local ptable, running_writes = find_ptable(w.bot, w.spare, nil, w.a)
-    rawset(getmetatable(ptable), "__index", function(_, key)
-        if key == "OriginalReturnValue" then return false end
-        if key == "suitableContainer" then return w.a end
-        if key == "character" then return w.bot end
-        if key == "containableItem" then return w.spare end
-        return nil
-    end)
-    w.hook.patches["AssignedSuits.HomeLockerContainer"].fn(nil, ptable)
-    assert_eq(#running_writes, 0, "vanilla returned false: nothing written")
-
-    -- Any item, not only suits.
-    local tank = home_suit("tank", nil, TANK_TAGS)
-    writes, values = run_find(w.hook, w.bot, tank, { c }, w.a)
-    assert_eq(values.suitableContainer, w.b, "a tank is kept out of A too")
-    assert_eq(#writes, 1)
-end)
-
-test("reserved home: the home's own suit, stale tags, the setting off and other picks are left alone", function()
-    local w = reserved_world()
-    -- The home's own suit still goes home (here vanilla picked A after the override passed on it: A is ignored).
-    local writes = run_find(w.hook, w.bot, w.mechanic_suit, { w.a }, w.a)
-    assert_eq(#writes, 0, "the suit whose home A is may go to A")
-    w.item_list_reads = 0
-    -- Still running (no result yet): nothing to replace, and no scan.
-    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, nil), 0)
-    -- Vanilla picked a container that is nobody's home: no scan of Item.ItemList at all.
-    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.b), 0)
-    assert_eq(w.item_list_reads, 0, "the suit lookup runs only when vanilla's pick carries a suithome tag")
-
-    w.mechanic_suit.Removed = true
-    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "the home's suit was removed: A is free")
-    w.mechanic_suit.Removed = false
-    Ownership.clear_suit_owner(w.mechanic_suit)
-    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "the home's suit is unassigned: A is free")
-    Ownership.set_suit_owner(w.mechanic_suit, BOT_NAME)
-    w.items = { w.spare }
-    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "no suit carries the token: A is free")
-    w.items = { w.mechanic_suit, w.spare }
-    w.AS.Config.homeLockers = false
-    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "setting off: vanilla")
-    w.AS.Config.homeLockers = true
-    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 1, "control: replaced again")
+    -- Through Harmony: the caller gets (true, B); the After hook leaves a spare alone.
+    local chain = run_chain(w, w.spare, { c }, w.a)
+    assert_true(chain.prevented)
+    assert_true(chain.result)
+    assert_eq(chain.slot, w.b)
+    assert_eq(#chain.after, 0)
     assert_false(HomeLocker.disabled)
 end)
 
-test("reserved home: with no other container vanilla's pick stands (a nil out param can't be written)", function()
+test("reserved home: with no other container the call returns true with an empty slot (drop or abandon)", function()
     local w = reserved_world()
     w.b.can_put = false
-    local writes, values = run_find(w.hook, w.bot, w.spare, nil, w.a)
-    assert_eq(#writes, 0, "nothing written")
-    assert_eq(values.suitableContainer, w.a)
-    assert_false(HomeLocker.disabled)
+    local writes, values = run_before(w, w.spare)
+    assert_list(writes, { "ReturnValue", "PreventExecution" }, "no parameter written")
+    assert_true(values.ReturnValue)
+    assert_nil(values.suitableContainer, "the caller's null slot stands")
+    local chain = run_chain(w, w.spare, nil, w.a)
+    assert_true(chain.prevented)
+    assert_true(chain.result)
+    assert_nil(chain.slot, "the unequip paths drop the spare, cleanup abandons it; A stays empty")
+    assert_eq(#chain.after, 0)
     -- Another suit's home is not an alternative either.
     w.b.can_put = true
     local other_suit = home_suit("other", OTHER_NAME)
     HomeLocker.set_home(other_suit, w.b)
     w.items[#w.items + 1] = other_suit
-    assert_eq(#run_find(w.hook, w.bot, w.spare, nil, w.a), 0, "B is reserved too")
+    w.tick()
+    writes = run_before(w, w.spare)
+    assert_list(writes, { "ReturnValue", "PreventExecution" }, "B is reserved too")
+    assert_false(HomeLocker.disabled)
 end)
 
-test("reserved home: the replacement follows vanilla's score (10 > 5 > 2 > 1 > 0.5) times distance, then the path",
+test("reserved home: the home's own suit is exempt and still goes home through the After hook", function()
+    local w = reserved_world()
+    local chain = run_chain(w, w.mechanic_suit, nil, w.b)
+    assert_eq(#chain.before, 0, "A is not reserved against its own suit")
+    assert_eq(chain.slot, w.a, "the After hook sends it home")
+    -- With another suit's home that could take it, the Before patch chooses (A is no reservation for it), and the
+    -- After hook still sends it home.
+    local other_suit = home_suit("other", OTHER_NAME)
+    HomeLocker.set_home(other_suit, w.b)
+    w.items[#w.items + 1] = other_suit
+    w.tick()
+    chain = run_chain(w, w.mechanic_suit, nil, w.b)
+    assert_true(chain.prevented)
+    assert_eq(chain.slot, w.a)
+    assert_true(chain.result)
+end)
+
+test("reserved home: stale tags, the setting off and untagged containers leave vanilla alone", function()
+    local w = reserved_world()
+    w.mechanic_suit.Removed = true
+    w.tick()
+    assert_eq(#run_before(w, w.spare), 0, "the home's suit was removed: A is free")
+    w.mechanic_suit.Removed = false
+    Ownership.clear_suit_owner(w.mechanic_suit)
+    w.tick()
+    assert_eq(#run_before(w, w.spare), 0, "the home's suit is unassigned: A is free")
+    Ownership.set_suit_owner(w.mechanic_suit, BOT_NAME)
+    w.items = { w.spare }
+    w.tick()
+    assert_eq(#run_before(w, w.spare), 0, "no suit carries the token: A is free")
+    w.items = { w.mechanic_suit, w.spare }
+    w.AS.Config.homeLockers = false
+    w.tick()
+    assert_eq(#run_before(w, w.spare), 0, "setting off: vanilla")
+    w.AS.Config.homeLockers = true
+    HomeLocker.disabled = true
+    assert_eq(#run_before(w, w.spare), 0, "home lockers disabled: vanilla")
+    HomeLocker.disabled = false
+    assert_eq(#run_before(w, w.spare), 3, "control: reserved again")
+    -- No container carries a suithome tag: Item.ItemList is never read.
+    table.remove(w.containers, 1)
+    w.item_list_reads = 0
+    w.tick()
+    assert_eq(#run_before(w, w.spare), 0)
+    assert_eq(w.item_list_reads, 0, "the suit lookup runs only when a container carries a suithome tag")
+end)
+
+test("reserved home: reserved lockers are cached for a second, then a newly assigned home counts", function()
+    local w = reserved_world()
+    w.a.can_put = false
+    assert_eq(#run_before(w, w.spare), 0)
+    assert_eq(w.item_list_reads, 1)
+    assert_eq(#run_before(w, w.spare), 0)
+    assert_eq(w.item_list_reads, 1, "cached: Item.ItemList is not read again within the second")
+    local other_suit = home_suit("other", OTHER_NAME)
+    HomeLocker.set_home(other_suit, w.b)
+    w.items[#w.items + 1] = other_suit
+    w.now = HomeLocker.RESERVE_CACHE_SECONDS / 2
+    assert_eq(#run_before(w, w.spare), 0, "B's new reservation is not seen yet")
+    w.now = HomeLocker.RESERVE_CACHE_SECONDS
+    local writes = run_before(w, w.spare)
+    assert_list(writes, { "ReturnValue", "PreventExecution" }, "after a second B is reserved (and A is full)")
+    assert_eq(w.item_list_reads, 2)
+end)
+
+test("reserved home: the choice follows vanilla's score (10 > 5 > 2 > 1 > 0.5) times distance, then the path",
     function()
     local restricted = make_locker("restricted", CABINET_TAGS)
     restricted.restricted = true
@@ -2625,9 +2718,10 @@ test("reserved home: the replacement follows vanilla's score (10 > 5 > 2 > 1 > 0
     local w = reserved_world({ unwanted, fallback, no_prefs, preferred_undefined, secondary, primary, restricted })
     w.b.can_put = false
     local function pick()
-        local writes, values = run_find(w.hook, w.bot, w.spare, nil, w.a)
+        local writes, values = run_before(w, w.spare)
         assert_false(HomeLocker.disabled)
-        if #writes == 0 then return nil end
+        assert_true(values.PreventExecution, "always prevented while A could take the spare")
+        if #writes == 2 then return nil end
         return values.suitableContainer
     end
     assert_eq(pick(), restricted, "10: containable restrictions defined")
@@ -2663,16 +2757,51 @@ test("reserved home: the replacement follows vanilla's score (10 > 5 > 2 > 1 > 0
     assert_eq(pick(), primary, "the best is unreachable: the next best")
 end)
 
-test("reserved home: an error while picking the replacement switches off home lockers only", function()
+test("reserved home: an error in the Before patch switches off only the reservation", function()
     local w = reserved_world()
     SuitUp.install(w.AS, true)
     clr_property(_G.Item, "ItemList", function() error("ItemList failed") end)
-    local writes = run_find(w.hook, w.bot, w.spare, nil, w.a)
-    assert_eq(#writes, 0)
-    assert_true(HomeLocker.disabled)
-    assert_contains(w.AS.patches["HomeLockers"], "OFF: disabled after an error in HomeLockerContainer")
+    local writes, values = run_before(w, w.spare)
+    assert_eq(#writes, 0, "nothing written")
+    assert_nil(values.PreventExecution)
+    assert_contains(w.AS.patches["HomeLockerReserve"], "OFF: disabled after an error")
+    assert_eq(#w.AS.once, 1)
+    assert_false(HomeLocker.disabled)
+    assert_eq(w.AS.patches["HomeLockers"], "on")
+    assert_eq(w.AS.patches["HomeLockerContainer"], "on")
+    -- It stays off, even once the error is gone; the After hook's home override keeps working.
+    clr_property(_G.Item, "ItemList", function() return w.items end)
+    w.tick()
+    assert_eq(#run_before(w, w.spare), 0, "reservation stays off")
+    local chain = run_chain(w, w.mechanic_suit, nil, w.b)
+    assert_eq(chain.slot, w.a, "the home override still works")
     assert_false(AI.disabled)
     assert_false(SuitUp.disabled)
+    -- The next install (a new round) switches it back on.
+    HomeLocker.install(w.AS, true)
+    assert_eq(w.AS.patches["HomeLockerReserve"], "on")
+    assert_eq(#run_before(w, w.spare), 3, "reserving again")
+end)
+
+test("reserved home: a failed Before patch install switches off only the reservation", function()
+    local AS = make_env({}, {})
+    AS.Config.homeLockers = true
+    local a = make_locker("Locker A")
+    clr_property(_G.Item, "ContainerItems", function() return { a } end)
+    _G.Hook = make_hook()
+    local patch = _G.Hook.Patch
+    _G.Hook.Patch = function(id, class_name, method, fn, hook_type)
+        if hook_type == "Before" then error("no prefix") end
+        return patch(id, class_name, method, fn, hook_type)
+    end
+    HomeLocker.install(AS, true)
+    assert_contains(AS.patches["HomeLockerReserve"], "FAILED: ")
+    assert_eq(AS.patches["HomeLockers"], "on")
+    assert_eq(AS.patches["HomeLockerContainer"], "on")
+    assert_eq(AS.patches["HomeLockerPutItem"], "on")
+    assert_false(HomeLocker.disabled)
+    assert_true(_G.Hook.patches["AssignedSuits.HomeLockerContainer"] ~= nil, "the After hook is installed")
+    assert_contains(AS.logs[#AS.logs], "home locker reservation is off")
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))
