@@ -328,8 +328,12 @@ local function reserved_homes()
     end
     local tagged = {}
     for _, container in ipairs(container_items()) do
-        local tokens = home_tokens(container)
-        if #tokens > 0 then tagged[#tagged + 1] = { container = container, tokens = tokens } end
+        -- Cheap prefilter on the raw Tags string; the tag list is only split for containers that carry a home tag.
+        local tags = ownership().try(function() return container.Tags end)
+        if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true) then
+            local tokens = home_tokens(container)
+            if #tokens > 0 then tagged[#tagged + 1] = { container = container, tokens = tokens } end
+        end
     end
     local homes = {}
     if #tagged > 0 then
