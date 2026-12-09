@@ -1399,21 +1399,23 @@ local function make_get_items(bot, source_id, tag_lists)
     return get_items, subs
 end
 
-test("no scooter: the mod order's scooter fetch is abandoned; tanks, suit and vanilla orders untouched", function()
-    local tags = { { "oxygensource" }, { "scooter" } }
+test("suit only: the mod order's tank and scooter fetches are abandoned; suit and vanilla orders untouched", function()
+    local tags = { { "oxygensource" }, { "scooter" }, { "deepdiving" } }
     local found = SuitUp.scooter_objectives(make_get_items(nil, "x", tags).SubObjectives, Ownership)
-    assert_eq(#found, 1, "pure list rule: only the scooter fetch")
+    assert_eq(#found, 2, "pure list rule: the tank and scooter fetches, not the suit")
 
     local bot = make_order_bot(BOT_NAME, { orders = { make_order("prepareforexpedition", nil, 1) } })
     local get_items, subs = make_get_items(bot, "prepareforexpedition", tags)
-    assert_eq(SuitUp.strip_scooter(get_items, Ownership), 1)
-    assert_false(subs[1].Abandon, "oxygen tanks stay")
+    assert_eq(SuitUp.strip_scooter(get_items, Ownership), 2)
+    assert_true(subs[1].Abandon, "the spare tank fetch is abandoned, so the bot goes straight for its suit")
+    assert_false(subs[3].Abandon, "the suit fetch stays")
     assert_true(subs[2].Abandon, "the scooter fetch is abandoned before the bot moves for it")
 
     local player = make_char({ name = "Cooper", is_bot = false })
     local vanilla_bot = make_order_bot(BOT_NAME, { orders = { make_order("prepareforexpedition", player) } })
     local vanilla_items, vanilla_subs = make_get_items(vanilla_bot, "prepareforexpedition", tags)
     assert_eq(SuitUp.strip_scooter(vanilla_items, Ownership), 0)
+    assert_false(vanilla_subs[1].Abandon, "a vanilla Prepare order keeps its tanks")
     assert_false(vanilla_subs[2].Abandon, "a vanilla Prepare order keeps its scooter")
 
     local other_items, other_subs = make_get_items(bot, "findweapon", tags)

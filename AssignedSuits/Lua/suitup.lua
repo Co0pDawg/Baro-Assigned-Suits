@@ -2,8 +2,9 @@
 -- (prepareforexpedition), which makes a bot put on a diving suit and keep it on until the order is dismissed.
 -- The mod's orders have no order giver; vanilla always sets one (the player who gave the order), so a press of the
 -- hotkey can tell its own orders apart from vanilla's, also after a campaign round change (orders are saved).
--- Vanilla's order also fetches a scooter; for the mod's orders that sub-objective is abandoned as soon as it is
--- created, before the bot moves for it. Oxygen tanks stay.
+-- Vanilla's order first fetches two oxygen tanks and a scooter, and only then the suit; for the mod's orders those
+-- fetches are abandoned as soon as they are created, before the bot moves for them, so the bot goes straight for
+-- its suit (and uses the tank already in it).
 
 local SuitUp = {}
 
@@ -80,14 +81,24 @@ function SuitUp.has_tag(collection, tag, ownership)
     return false
 end
 
--- The sub-objectives that would fetch a scooter (an AIObjectiveGetItem whose IdentifiersOrTags holds "scooter").
+-- The extras vanilla's order fetches before the suit (Orders.xml targetitems): spare oxygen tanks and a scooter.
+SuitUp.STRIP_TAGS = { "scooter", "oxygensource" }
+
+-- The sub-objectives that would fetch one of those extras (an AIObjectiveGetItem whose IdentifiersOrTags holds a
+-- STRIP_TAGS entry). The name is from when only the scooter was stripped.
 function SuitUp.scooter_objectives(sub_objectives, ownership)
     ownership = ownership or get_ownership()
     local out = {}
     for _, objective in ipairs(ownership.to_array(sub_objectives)) do
         local tags = try_call(function() return objective.IdentifiersOrTags end)
-        if tags ~= nil and SuitUp.has_tag(tags, "scooter", ownership) then
-            out[#out + 1] = objective
+        if tags ~= nil then
+            local list = ownership.to_array(tags) -- read once: a C# collection may be a one-shot iterator
+            for _, strip_tag in ipairs(SuitUp.STRIP_TAGS) do
+                if SuitUp.has_tag(list, strip_tag, ownership) then
+                    out[#out + 1] = objective
+                    break
+                end
+            end
         end
     end
     return out
@@ -202,7 +213,7 @@ function SuitUp.request(AS)
     return nil
 end
 
--- AIObjectiveGetItems.Act After: abandon the scooter fetch of a mod suit-up order before the bot moves for it.
+-- AIObjectiveGetItems.Act After: abandon the tank and scooter fetches of a mod suit-up order before the bot moves.
 -- An optional fetch that abandons is just dropped (RequireAllItems is false for these), so the order stays.
 function SuitUp.strip_scooter(get_items, ownership)
     local source = try_call(function() return get_items.SourceObjective end)
