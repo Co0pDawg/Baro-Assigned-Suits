@@ -3551,5 +3551,273 @@ test("reserved home: a failed Before patch install switches off only the reserva
     assert_contains(AS.logs[#AS.logs], "home locker reservation is off")
 end)
 
+-- Tests: H. reset and help ---------------------------------------------------------------------------------------
+
+local RESET_HINT = "Suits get a home again when you assign them in a locker or put them in one by hand."
+
+-- A campaign sub for reset: ten assigned suits with homes (one worn, one carried, one whose home is a plain cabinet),
+-- two assigned suits with no home, two unassigned spares, two suits unassigned since that kept their homes, and a
+-- cabinet carrying a stale suithome tag that no suit has.
+local function reset_world()
+    local lockers = {}
+    for i = 1, 6 do lockers[i] = make_locker("Locker " .. i) end
+    local cabinet = make_locker("Cabinet", CABINET_TAGS)
+    local stale = make_locker("Toolbox Cabinet", CABINET_TAGS)
+    Ownership.add_tag(stale, HomeLocker.LOCKER_PREFIX .. "0badf00d")
+    local containers = { cabinet, stale }
+    for i = 1, 6 do containers[#containers + 1] = lockers[i] end
+    local AS, hook = home_world(containers, { home_bot() })
+    local w = { AS = AS, hook = hook, lockers = lockers, cabinet = cabinet, stale = stale, containers = containers,
+        homed = {}, homeless = {}, spares = {}, kept = {}, all = {}, broadcasts = 0 }
+    for i = 1, 10 do
+        w.homed[i] = home_suit("Homed " .. i, "Crew " .. i)
+        HomeLocker.set_home(w.homed[i], i == 10 and cabinet or lockers[(i - 1) % 6 + 1])
+        place(w.homed[i], i > 2 and lockers[(i - 1) % 6 + 1] or nil)
+    end
+    w.homed[1].ParentInventory = { Owner = "a character" } -- worn
+    w.homed[2].ParentInventory = { Owner = "another character" } -- carried
+    for i = 1, 2 do
+        w.homeless[i] = home_suit("Homeless " .. i, "Crew " .. (10 + i))
+        w.spares[i] = home_suit("Spare " .. i)
+        w.kept[i] = home_suit("Kept " .. i, "Old " .. i)
+        HomeLocker.set_home(w.kept[i], lockers[i])
+        Ownership.clear_suit_owner(w.kept[i])
+    end
+    for _, list in ipairs({ w.homed, w.homeless, w.spares, w.kept }) do
+        for _, suit in ipairs(list) do w.all[#w.all + 1] = suit end
+    end
+    _G.Item.ItemList = w.all
+    AS.Net = { broadcast_all = function(env)
+        assert_eq(env, AS, "broadcast with the mod's table")
+        w.broadcasts = w.broadcasts + 1
+    end }
+    return w
+end
+
+local function home_tags_left(w)
+    local n = 0
+    for _, item in ipairs(w.containers) do
+        if string.find(string.lower(item.Tags), "suithome", 1, true) then n = n + 1 end
+    end
+    for _, item in ipairs(w.all) do
+        if string.find(string.lower(item.Tags), "suithome", 1, true) then n = n + 1 end
+    end
+    return n
+end
+
+local function owners_left(w)
+    local n = 0
+    for _, suit in ipairs(w.all) do
+        if Ownership.get_suit_owner(suit) ~= nil then n = n + 1 end
+    end
+    return n
+end
+
+test("reset: unassigns every suit (worn and carried too) and clears every home, the cabinet's and stale ones too",
+    function()
+    local w = reset_world()
+    assert_eq(owners_left(w), 12, "control: twelve assigned suits")
+    assert_eq(home_tags_left(w), 20, "control: twelve suits, six lockers and two cabinets carry home tags")
+    assert_eq(HomeLocker.find_home(w.homed[10]), w.cabinet, "control: a plain cabinet is a home")
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits, cleared 12 homes.", RESET_HINT })
+    assert_eq(owners_left(w), 0, "no owner left, worn and carried suits included")
+    assert_eq(home_tags_left(w), 0, "no suithome or suithomeid tag left on any container or item")
+    assert_nil(HomeLocker.get_token(w.kept[1]), "an unassigned suit that kept a home loses it")
+    assert_eq(w.broadcasts, 1, "clients get the new list once")
+    assert_eq(w.AS.Config.homeLockers, true, "the setting is untouched")
+    assert_eq(w.AS.patches["HomeLockers"], "on", "the status is untouched")
+
+    w.AS.logs = {}
+    Commands.console({}, w.AS)
+    local all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "No assigned diving suits.")
+    assert_contains(all, "Unassigned diving suits: 16")
+    assert_true(string.find(all, "home:", 1, true) == nil, "no home listed")
+    w.AS.logs = {}
+    Commands.console({ "homes" }, w.AS)
+    assert_list(w.AS.logs, { "No mix-ups found." }, "homes lists no home")
+
+    -- Assigning a suit while it is in a locker gives it a home again.
+    place(w.spares[1], w.lockers[4])
+    assert_true(Net.assign_suit(w.spares[1], "Crew 1", w.AS))
+    assert_eq(HomeLocker.find_home(w.spares[1]), w.lockers[4])
+end)
+
+test("reset homes keeps the owners; reset assignments keeps the homes; singular counts; a bad argument does nothing",
+    function()
+    local w = reset_world()
+    Commands.console({ "reset", "assignments" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits." })
+    assert_eq(owners_left(w), 0)
+    assert_eq(home_tags_left(w), 20, "every home kept")
+    assert_eq(w.broadcasts, 1)
+
+    w = reset_world()
+    Commands.console({ "reset", "HOMES" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: cleared 12 homes.", RESET_HINT })
+    assert_eq(home_tags_left(w), 0)
+    assert_eq(owners_left(w), 12, "every owner kept")
+    assert_eq(Ownership.get_suit_owner(w.homed[1]), "Crew 1")
+    assert_eq(w.broadcasts, 0, "no owner changed: nothing to send")
+
+    w = reset_world()
+    for _, arg in ipairs({ "everything", "home", "assignment" }) do
+        w.AS.logs = {}
+        Commands.console({ "reset", arg }, w.AS)
+        assert_list(w.AS.logs, { Commands.RESET_USAGE }, arg)
+    end
+    assert_eq(owners_left(w), 12)
+    assert_eq(home_tags_left(w), 20)
+    assert_eq(w.broadcasts, 0)
+    assert_contains(Commands.USAGE, "| tidy | reset [homes|assignments] | reload |")
+
+    -- One suit with a home: singular forms.
+    local locker = make_locker("Only Locker")
+    local AS = home_world({ locker }, {})
+    local suit = home_suit("Only Suit", BOT_NAME)
+    HomeLocker.set_home(suit, locker)
+    _G.Item.ItemList = { suit }
+    Commands.console({ "reset" }, AS)
+    assert_eq(AS.logs[1], "Reset: unassigned 1 suit, cleared 1 home.")
+    -- Nothing to clear: zero counts still read as plural.
+    AS.logs = {}
+    Commands.console({ "reset" }, AS)
+    assert_eq(AS.logs[1], "Reset: unassigned 0 suits, cleared 0 homes.")
+end)
+
+test("reset: refused off the server and singleplayer; without home lockers only the assignments go", function()
+    local w = reset_world()
+    HomeLocker.authoritative = false
+    for _, arg in ipairs({ "", "homes", "assignments" }) do
+        w.AS.logs = {}
+        Commands.console({ "reset", arg }, w.AS)
+        assert_list(w.AS.logs, { "Reset only works on the server or in singleplayer." }, arg)
+    end
+    assert_eq(owners_left(w), 12, "nothing changed")
+    assert_eq(home_tags_left(w), 20, "nothing changed")
+    assert_eq(w.broadcasts, 0)
+
+    -- No home lockers module: init.lua's test (singleplayer or server) decides.
+    w = reset_world()
+    w.AS.HomeLocker = nil
+    _G.Game.IsSingleplayer = false
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs, { "Reset only works on the server or in singleplayer." }, "an MP client")
+    assert_eq(owners_left(w), 12)
+    _G.Game.IsSingleplayer = true
+    w.AS.logs = {}
+    Commands.console({ "reset", "homes" }, w.AS)
+    assert_list(w.AS.logs, { "Home lockers are not loaded." })
+    assert_eq(owners_left(w), 12)
+    w.AS.logs = {}
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits.", "Home lockers are not loaded, so homes were not cleared." })
+    assert_eq(owners_left(w), 0)
+    assert_eq(home_tags_left(w), 20, "homes stay")
+    assert_eq(w.broadcasts, 1)
+    w = reset_world()
+    w.AS.HomeLocker = nil
+    _G.SERVER = true
+    Commands.console({ "reset", "assignments" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits." }, "a server")
+end)
+
+test("reset: a failing part is reported on its own line and the other part still runs", function()
+    local w = reset_world()
+    local real_clear = HomeLocker.clear_homes
+    HomeLocker.clear_homes = function() error("clear exploded") end
+    local ok, err = pcall(Commands.console, { "reset" }, w.AS)
+    HomeLocker.clear_homes = real_clear
+    assert_true(ok, tostring(err))
+    assert_eq(#w.AS.logs, 2)
+    assert_eq(w.AS.logs[1], "Reset: unassigned 12 suits.")
+    assert_contains(w.AS.logs[2], "Could not clear the homes: ")
+    assert_contains(w.AS.logs[2], "clear exploded")
+    assert_eq(owners_left(w), 0)
+    assert_eq(home_tags_left(w), 20)
+
+    w = reset_world()
+    w.AS.Ownership = setmetatable({ collect_suits = function() error("list exploded") end }, { __index = Ownership })
+    Commands.console({ "reset" }, w.AS)
+    assert_eq(#w.AS.logs, 3)
+    assert_eq(w.AS.logs[1], "Reset: cleared 12 homes.")
+    assert_contains(w.AS.logs[2], "Could not unassign the suits: ")
+    assert_contains(w.AS.logs[2], "list exploded")
+    assert_eq(w.AS.logs[3], RESET_HINT)
+    assert_eq(owners_left(w), 12)
+    assert_eq(home_tags_left(w), 0)
+
+    -- A broadcast that throws changes nothing else.
+    w = reset_world()
+    w.AS.Net = { broadcast_all = function() error("no network") end }
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits, cleared 12 homes.", RESET_HINT })
+end)
+
+test("reset homes: the reserved-home cache and a pending auto-tidy are dropped at once", function()
+    local w = reserved_world()
+    assert_eq(#run_before(w, w.spare), 3, "control: A is reserved for the mechanic's suit")
+    HomeLocker.schedule_tidy(w.AS)
+    assert_true(HomeLocker.tidy_pending(), "control: an auto-tidy is pending")
+    Commands.console({ "reset", "homes" }, w.AS)
+    assert_eq(w.AS.logs[1], "Reset: cleared 1 home.")
+    assert_false(HomeLocker.tidy_pending(), "the pending auto-tidy is cancelled")
+    assert_eq(#run_before(w, w.spare), 0, "no tick: A is not reserved any more")
+    assert_eq(Ownership.get_suit_owner(w.mechanic_suit), BOT_NAME)
+    assert_false(HomeLocker.disabled)
+end)
+
+-- The subcommand names in USAGE, read from the text itself ("[homes|assignments]" has a bare | inside).
+local function usage_names()
+    local body = string.match(Commands.USAGE, "^assignedsuits %[(.*)%]$")
+    local names = {}
+    for part in string.gmatch(body .. " | ", "(.-) | ") do names[#names + 1] = string.match(part, "^%S+") end
+    return names
+end
+
+test("help: every subcommand in USAGE has a description line; the game's help and tab completion match", function()
+    local names = usage_names()
+    assert_eq(#names, 13)
+    assert_eq(#Commands.DESCRIPTIONS, #names, "one description per subcommand")
+    local AS = make_env({}, {})
+    Commands.console({ "help" }, AS)
+    assert_eq(AS.logs[1], Commands.USAGE)
+    for i, name in ipairs(names) do
+        local line = AS.logs[i + 1]
+        assert_eq(string.match(line or "", "^  (%S+)"), name, "help line " .. i)
+        assert_true(string.match(line, "^  .- %- %S") ~= nil, "a description after ' - ' for " .. name)
+    end
+    assert_contains(table.concat(AS.logs, "\n"), "  reset [homes|assignments] - ")
+    assert_eq(AS.logs[#names + 2], "Chat commands: !assignsuit <name|me>, !unassignsuit, !suits")
+    assert_eq(#AS.logs, #names + 2)
+
+    -- The game's own `help assignedsuits` text, and the tab-completion lists.
+    local calls = {}
+    _G.Game.AddCommand = function(...) calls[#calls + 1] = { n = select("#", ...), ... } end
+    Commands.install(AS, false, false)
+    assert_eq(#calls, 1)
+    assert_eq(calls[1][1], "assignedsuits")
+    assert_eq(calls[1][2], table.concat(AS.logs, "\n"), "the same text as assignedsuits help")
+    local valid = calls[1][4]()
+    assert_list(valid[1], names, "first word: every subcommand")
+    assert_list(valid[2], { "on", "off", "homes", "assignments" })
+    assert_eq(#valid, 2)
+    AS.logs = {}
+    calls[1][3]({ "reset", "bogus" })
+    assert_list(AS.logs, { Commands.RESET_USAGE }, "the registered callback runs the console command")
+
+    -- A LuaCs without the getValidArgs parameter: registered without tab completion, logged once.
+    calls, AS.logs = {}, {}
+    _G.Game.AddCommand = function(...)
+        if select("#", ...) > 3 then error("no overload takes 4 arguments") end
+        calls[#calls + 1] = { ... }
+    end
+    Commands.install(AS, false, false)
+    assert_eq(#calls, 1, "registered once, with three arguments")
+    assert_eq(#AS.logs, 1)
+    assert_contains(AS.logs[1], "tab completion is off")
+end)
+
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))
 if failed > 0 then os.exit(1) end

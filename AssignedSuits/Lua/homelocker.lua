@@ -789,6 +789,43 @@ function HomeLocker.tidy_pending()
     return auto_tidy ~= nil
 end
 
+-- The instance tags on `item` that start with `prefix` (the colon included), whatever follows it.
+local function tags_with_prefix(item, prefix)
+    local out = {}
+    local tags = ownership().try(function() return item.Tags end)
+    if type(tags) ~= "string" or not string.find(string.lower(tags), prefix, 1, true) then return out end
+    for _, t in ipairs(ownership().get_instance_tags(item)) do
+        if string.sub(string.lower(t), 1, #prefix) == prefix then out[#out + 1] = t end
+    end
+    return out
+end
+
+-- `assignedsuits reset`: forgets every home, on or off. Removes every suithome:<token> tag from every container and
+-- every suithomeid:<token> tag from every item (unassigned suits that kept a home too), then drops the reserved-home
+-- cache and a pending auto-tidy. The homeLockers setting and the status keys stay as they are. Returns the number of
+-- suits whose home was cleared.
+function HomeLocker.clear_homes()
+    local own = ownership()
+    local containers = container_items()
+    local items = _G.Item ~= nil and each(_G.Item.ItemList) or {}
+    for _, container in ipairs(containers) do
+        for _, tag in ipairs(tags_with_prefix(container, HomeLocker.LOCKER_PREFIX)) do
+            own.remove_tag(container, tag)
+        end
+    end
+    local cleared = 0
+    for _, item in ipairs(items) do
+        local removed = false
+        for _, tag in ipairs(tags_with_prefix(item, HomeLocker.SUIT_PREFIX)) do
+            if own.remove_tag(item, tag) then removed = true end
+        end
+        if removed then cleared = cleared + 1 end
+    end
+    reserve_cache = nil
+    HomeLocker.cancel_tidy()
+    return cleared
+end
+
 -- Called every frame; does nothing but one comparison unless a tidy is due. Prints only when a suit moved.
 function HomeLocker.auto_tidy_tick(AS)
     if auto_tidy == nil then return end
