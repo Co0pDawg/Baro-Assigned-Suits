@@ -626,9 +626,10 @@ end
 --    other's homes swap). One that can't is left where it is, and its line says its home is full.
 --  * A no-claim suit that is in the way in a home (in_the_way) moves to a locker on the same sub that is nobody's
 --    home, or is dropped where it is when there is none.
--- Worn and carried suits, suits in other containers and suits on another sub than their home are left alone. One
--- suit's failed move never stops the others: that suit goes back where it came from, or stays on the floor and its
--- line says so. Returns the lines to print and the number of suits that changed place.
+-- Worn and carried suits, suits in other containers and suits on another sub than their home are left alone (one in
+-- a listed locker there gets a line and counts as could not go home). One suit's failed move never stops the others:
+-- that suit goes back where it came from, or stays on the floor and its line says so. Returns the lines to print and
+-- the number of suits that changed place.
 function HomeLocker.tidy()
     if not HomeLocker.authoritative then
         return { "Tidying only works on the server or in singleplayer." }, 0
@@ -648,12 +649,14 @@ function HomeLocker.tidy()
     end
     local function by_id(x, y) return (tonumber(x.id) or 0) < (tonumber(y.id) or 0) end
     local in_way = in_the_way(lockers, suits)
-    local movers, evicted = {}, {}
+    local movers, evicted, other_sub = {}, {}, {}
     for _, suit in ipairs(suits) do
-        if suit.claim and not same_item(suit.locker, suit.home) and (suit.locker ~= nil or suit.loose)
-            and same_sub(suit.sub, suit.home.Submarine) then
+        local misplaced = suit.claim and not same_item(suit.locker, suit.home) and (suit.locker ~= nil or suit.loose)
+        if misplaced and same_sub(suit.sub, suit.home.Submarine) then
             suit.going = true
             movers[#movers + 1] = suit
+        elseif misplaced and suit.locker ~= nil then
+            other_sub[#other_sub + 1] = suit -- in a listed locker on another sub: stays, with a line
         elseif in_way[suit] then
             evicted[#evicted + 1] = suit
         end
@@ -724,6 +727,11 @@ function HomeLocker.tidy()
                 .. (suit.locker ~= nil and ("in " .. where(suit.locker)) or "on the floor")
                 .. " (its home, " .. where(suit.home) .. ", is full)"
         end
+    end
+    for _, suit in ipairs(other_sub) do
+        stuck = stuck + 1
+        lines[#lines + 1] = describe(suit) .. ": stays in " .. where(suit.locker) .. " (its home, "
+            .. where(suit.home) .. ", is on another sub)"
     end
     -- A suit whose put failed goes back where it came from (before any eviction can take that slot).
     for _, suit in ipairs(returning) do
