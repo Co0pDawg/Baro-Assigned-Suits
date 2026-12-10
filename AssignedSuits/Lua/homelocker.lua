@@ -540,6 +540,98 @@ function HomeLocker.report()
     return lines
 end
 
+-- `assignedsuits tidy`: puts suits back where they belong, at once and without a bot (server or singleplayer).
+--  * An assigned suit with a home that sits in another locker, or lies loose on the same sub, goes home.
+--  * A suit with no claim (unassigned, or assigned but homeless) that sits in an assigned suit's home is moved to a
+--    locker that is nobody's home, or left on the floor when there is none.
+-- Worn and carried suits, and suits in other containers, are left alone. Every misplaced suit is taken out first,
+-- so two suits sitting in each other's homes swap. Returns the lines to print.
+function HomeLocker.tidy()
+    if not HomeLocker.authoritative then
+        return { "Tidying only works on the server or in singleplayer." }
+    end
+    local own = ownership()
+    local lockers = {}
+    for _, container in ipairs(container_items()) do
+        if container.Removed ~= true and (HomeLocker.is_locker(container) or #home_tokens(container) > 0) then
+            lockers[#lockers + 1] = container
+        end
+    end
+    table.sort(lockers, function(x, y) return (tonumber(x.ID) or 0) < (tonumber(y.ID) or 0) end)
+    local number_of, by_token, claims = {}, {}, {}
+    for index, locker in ipairs(lockers) do
+        number_of[locker] = index
+        claims[locker] = 0
+        for _, token in ipairs(home_tokens(locker)) do by_token[token] = locker end
+    end
+    local suits = own.collect_suits()
+    for _, suit in ipairs(suits) do
+        local token = HomeLocker.get_token(suit.item)
+        suit.home = token ~= nil and by_token[token] or nil
+        suit.claim = suit.home ~= nil and suit.owner ~= nil
+        if suit.claim then claims[suit.home] = claims[suit.home] + 1 end
+        local container = own.try(function() return suit.item.Container end)
+        for _, locker in ipairs(lockers) do
+            if same_item(locker, container) then
+                suit.locker = locker
+                break
+            end
+        end
+        suit.loose = own.try(function() return suit.item.ParentInventory == nil end) == true
+    end
+    local function where(locker)
+        if locker == nil then return "the floor" end
+        return "Locker " .. number_of[locker]
+    end
+    local going_home, evicted = {}, {}
+    for _, suit in ipairs(suits) do
+        if suit.claim then
+            local same_sub = same_item(own.try(function() return suit.item.Submarine end), suit.home.Submarine)
+            if not same_item(suit.locker, suit.home) and (suit.locker ~= nil or (suit.loose and same_sub)) then
+                going_home[#going_home + 1] = suit
+            end
+        elseif suit.locker ~= nil and claims[suit.locker] > 0 then
+            evicted[#evicted + 1] = suit
+        end
+    end
+    for _, list in ipairs({ going_home, evicted }) do
+        for _, suit in ipairs(list) do
+            suit.from = suit.locker
+            if suit.locker ~= nil then suit.item.Drop(nil) end
+        end
+    end
+    local lines, moved, stuck = {}, 0, 0
+    local function describe(suit)
+        return suit.name .. " -> " .. (suit.owner or "unassigned")
+    end
+    for _, suit in ipairs(going_home) do
+        if suit.home.OwnInventory.TryPutItem(suit.item, nil) == true then
+            moved = moved + 1
+            lines[#lines + 1] = describe(suit) .. ": " .. where(suit.from) .. " to its home, " .. where(suit.home)
+        else
+            stuck = stuck + 1
+            evicted[#evicted + 1] = suit
+            suit.home_full = true
+        end
+    end
+    for _, suit in ipairs(evicted) do
+        local target = nil
+        for _, locker in ipairs(lockers) do
+            if claims[locker] == 0 and locker.OwnInventory.TryPutItem(suit.item, nil) == true then
+                target = locker
+                break
+            end
+        end
+        if not suit.home_full then moved = moved + 1 end
+        local why = suit.home_full and " (its home, " .. where(suit.home) .. ", is full)" or ""
+        lines[#lines + 1] = describe(suit) .. ": " .. where(suit.from) .. " to " .. where(target) .. why
+    end
+    if #lines == 0 then return { "Nothing to tidy: every suit in a locker is where it belongs." } end
+    lines[#lines + 1] = "Tidied " .. moved .. (moved == 1 and " suit" or " suits")
+        .. (stuck > 0 and ("; " .. stuck .. " could not go home (run assignedsuits homes)") or "") .. "."
+    return lines
+end
+
 -- Barotrauma runtime integration ------------------------------------------------------------------
 
 -- A failure here only switches home lockers off; the bot suit preference and suit-up never depend on it.
