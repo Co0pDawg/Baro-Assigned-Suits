@@ -452,6 +452,94 @@ function HomeLocker.after_find(ptable, AS)
     end
 end
 
+-- A report of every suit locker for `assignedsuits homes`: which suits call it home, what it holds now, and the
+-- mix-ups that keep suits from going home. Lockers are numbered in item-ID order so two in one room can be told
+-- apart. Server or singleplayer only (the home tags aren't synced to clients).
+function HomeLocker.report()
+    if not HomeLocker.authoritative then
+        return { "Homes are only known on the server or in singleplayer." }
+    end
+    local own = ownership()
+    local lockers = {}
+    for _, container in ipairs(container_items()) do
+        if container.Removed ~= true and (HomeLocker.is_locker(container) or #home_tokens(container) > 0) then
+            lockers[#lockers + 1] = container
+        end
+    end
+    table.sort(lockers, function(a, b) return (tonumber(a.ID) or 0) < (tonumber(b.ID) or 0) end)
+    local number_of, by_token = {}, {}
+    for index, locker in ipairs(lockers) do
+        number_of[locker] = index
+        for _, token in ipairs(home_tokens(locker)) do by_token[token] = locker end
+    end
+    local function describe(suit)
+        return suit.name .. " -> " .. (suit.owner or "unassigned")
+    end
+    local homes_of, held_by, homeless = {}, {}, {}
+    for _, suit in ipairs(own.collect_suits()) do
+        local token = HomeLocker.get_token(suit.item)
+        local home = token ~= nil and by_token[token] or nil
+        suit.home = home
+        if home ~= nil then
+            homes_of[home] = homes_of[home] or {}
+            table.insert(homes_of[home], suit)
+        elseif suit.owner ~= nil then
+            homeless[#homeless + 1] = suit
+        end
+        local container = own.try(function() return suit.item.Container end)
+        for _, locker in ipairs(lockers) do
+            if same_item(locker, container) then
+                held_by[locker] = held_by[locker] or {}
+                table.insert(held_by[locker], suit)
+                break
+            end
+        end
+    end
+    local lines, problems = {}, 0
+    for index, locker in ipairs(lockers) do
+        local capacity = own.try(function() return locker.OwnInventory.Capacity end)
+        if type(capacity) ~= "number" then capacity = 1 end
+        local label = own.item_display_name(locker)
+        local hull = own.try(function() return tostring(locker.CurrentHull.DisplayName) end)
+        if hull ~= nil then label = label .. " (" .. hull .. ")" end
+        lines[#lines + 1] = "Locker " .. index .. ": " .. label .. ", " .. capacity
+            .. (capacity == 1 and " slot" or " slots")
+        local homes = homes_of[locker] or {}
+        local assigned = {}
+        for _, suit in ipairs(homes) do
+            if suit.owner ~= nil then assigned[#assigned + 1] = suit end
+        end
+        if #homes > 0 then
+            local names = {}
+            for _, suit in ipairs(homes) do names[#names + 1] = describe(suit) end
+            local text = "   home of: " .. table.concat(names, "; ")
+            if #assigned > capacity then
+                text = text .. "  <-- PROBLEM: " .. #assigned .. " assigned suits share " .. capacity
+                    .. (capacity == 1 and " slot" or " slots")
+                problems = problems + 1
+            end
+            lines[#lines + 1] = text
+        end
+        for _, suit in ipairs(held_by[locker] or {}) do
+            local text = "   holds now: " .. describe(suit)
+            if suit.home ~= nil and not same_item(suit.home, locker) then
+                text = text .. "  <-- its home is Locker " .. number_of[suit.home]
+                problems = problems + 1
+            elseif suit.home == nil and #assigned > 0 then
+                text = text .. "  <-- no home of its own, sitting in an assigned suit's home"
+                problems = problems + 1
+            end
+            lines[#lines + 1] = text
+        end
+    end
+    for _, suit in ipairs(homeless) do
+        lines[#lines + 1] = "No home yet: " .. describe(suit) .. " (put it in its locker by hand once)"
+        problems = problems + 1
+    end
+    lines[#lines + 1] = problems == 0 and "No mix-ups found." or (problems .. " things to sort out (marked above).")
+    return lines
+end
+
 -- Barotrauma runtime integration ------------------------------------------------------------------
 
 -- A failure here only switches home lockers off; the bot suit preference and suit-up never depend on it.

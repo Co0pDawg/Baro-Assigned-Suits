@@ -2195,6 +2195,48 @@ test("status shows homeLockers and the patch state; list and !suits show each as
     assert_true(string.find(table.concat(lines, "\n"), "home:", 1, true) == nil)
 end)
 
+test("console: assignedsuits homes numbers the lockers and marks shared homes, misplaced and homeless suits", function()
+    local a = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side")
+    local b = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side")
+    a.ID, b.ID = 10, 20
+    local AS = home_world({ b, a }, { home_bot() })
+    local first = home_suit("Combat Diving Suit", BOT_NAME)
+    local second = home_suit("Diving Suit", OTHER_NAME)
+    local third = home_suit("PUCS", "Avril")
+    local spare = home_suit("Spare Suit")
+    _G.Item.ItemList = { first, second, third, spare }
+    HomeLocker.set_home(first, a)
+    Ownership.add_tag(a, HomeLocker.LOCKER_PREFIX .. HomeLocker.ensure_token(second))
+    first.Container = b
+    spare.Container = a
+    Commands.console({ "homes" }, AS)
+    local all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Locker 1: Diving Suit Locker (Mid aft side), 1 slot\n")
+    assert_contains(all, "Locker 2: Diving Suit Locker (Mid aft side), 1 slot\n")
+    assert_contains(all, "PROBLEM: 2 assigned suits share 1 slot")
+    assert_contains(all, "holds now: Combat Diving Suit -> " .. BOT_NAME .. "  <-- its home is Locker 1")
+    assert_contains(all, "holds now: Spare Suit -> unassigned  <-- no home of its own")
+    assert_contains(all, "No home yet: PUCS -> Avril")
+    assert_contains(all, "4 things to sort out")
+
+    -- Everything at home: nothing is marked.
+    AS.logs = {}
+    Ownership.remove_tag(a, HomeLocker.LOCKER_PREFIX .. HomeLocker.get_token(second))
+    HomeLocker.set_home(second, b)
+    HomeLocker.set_home(third, b)
+    Ownership.remove_tag(b, HomeLocker.LOCKER_PREFIX .. HomeLocker.get_token(third))
+    first.Container, spare.Container, third.Container = a, nil, nil
+    _G.Item.ItemList = { first, second, spare }
+    Commands.console({ "homes" }, AS)
+    all = table.concat(AS.logs, "\n")
+    assert_contains(all, "No mix-ups found.")
+    assert_true(string.find(all, "<--", 1, true) == nil)
+
+    HomeLocker.authoritative = false
+    assert_contains(HomeLocker.report()[1], "only known on the server")
+    assert_contains(Commands.USAGE, "| homes |")
+end)
+
 test("console: assignedsuits homelockers on|off saves the config; anything else only reports it", function()
     local AS = make_env({}, {})
     local saves = 0

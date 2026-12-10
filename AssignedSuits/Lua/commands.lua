@@ -3,7 +3,7 @@
 local Commands = {}
 
 Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key>"
-    .. " | homelockers <on|off> | reload | debug <on|off> | help]"
+    .. " | homelockers <on|off> | homes | reload | debug <on|off> | help]"
 
 local function try_call(fn, ...)
     local ok, a = pcall(fn, ...)
@@ -279,6 +279,18 @@ function Commands.console(args, AS)
         AS.Config[field] = spec
         AS.save_config()
         AS.log((sub == "hotkey" and "Hotkey" or "Suit-up hotkey") .. " set to " .. spec .. " and saved.")
+        return
+    elseif sub == "homes" then
+        if AS.HomeLocker == nil then
+            AS.log("Home lockers are not loaded.")
+            return
+        end
+        local ok, lines = pcall(AS.HomeLocker.report)
+        if not ok then
+            AS.log("Could not build the homes report: " .. tostring(lines))
+            return
+        end
+        for _, line in ipairs(lines) do AS.log(line) end
         return
     elseif sub == "homelockers" then
         local arg = string.lower(trim(tostring(args[2] or "")))
