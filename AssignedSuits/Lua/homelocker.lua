@@ -1,0 +1,751 @@
+-- Home lockers (config homeLockers, default off): bots put an assigned diving suit back in its home locker instead
+-- of the nearest suitable container. Runs on the server or in singleplayer only.
+-- The home is a pair of tags, never item IDs (those are re-offset when a sub loads): the suit keeps
+-- suithomeid:<token> for life, and its home locker carries suithome:<token>.
+
+local HomeLocker = {}
+
+HomeLocker.SUIT_PREFIX = "suithomeid:"
+HomeLocker.LOCKER_PREFIX = "suithome:"
+HomeLocker.LOCKER_TAG = "divingsuitcontainer"
+HomeLocker.disabled = false
+HomeLocker.authoritative = false
+HomeLocker.path_broken = false
+HomeLocker.reserve_off = false
+-- Seconds, for the reserved-locker cache. MoonSharp's os.clock is wall time since load.
+HomeLocker.clock = os.clock
+HomeLocker.RESERVE_CACHE_SECONDS = 1
+
+-- Character.FindItem's distance cutoff: AIObjective.GetDistanceFactor(suit position, target, 0, 5, 10000) is 0 from
+-- here on, so vanilla never picks the container.
+HomeLocker.MAX_ITEM_DISTANCE = 10000
+local VERTICAL_DISTANCE_MULTIPLIER = 5
+
+local STATUS_KEYS = {
+    "HomeLockers", "HomeLockerContainer", "HomeLockerPutItem", "HomeLockerPath", "HomeLockerReserve",
+}
+local reserve_cache = nil
+local HEX = "0123456789abcdef"
+
+local function ownership()
+    return HomeLocker.Ownership
+end
+
+local function enabled(AS)
+    return not HomeLocker.disabled and AS.Config ~= nil and AS.Config.homeLockers == true
+end
+
+-- C# collections arrive as iterators; plain tables (tests, stubs) are read by index. Never GetEnumerator.
+local function each(coll)
+    local out = {}
+    if coll == nil then return out end
+    if type(coll) == "table" then
+        for i = 1, #coll do out[#out + 1] = coll[i] end
+        return out
+    end
+    for value in coll do out[#out + 1] = value end
+    return out
+end
+
+-- Every container item in the world. Read fresh on each call: the game hands back a one-shot iterator.
+local function container_items()
+    if _G.Item == nil then return {} end
+    return each(_G.Item.ContainerItems)
+end
+
+-- Same item: userdata equality, else the session ID (fine for comparing; never stored).
+local function same_item(a, b)
+    if a == b then return true end
+    if a == nil or b == nil then return false end
+    local id_a = ownership().try(function() return a.ID end)
+    return id_a ~= nil and id_a == ownership().try(function() return b.ID end)
+end
+
+local function has_tag(item, tag)
+    local target = string.lower(tag)
+    for _, t in ipairs(ownership().get_all_tags(item)) do
+        if string.lower(t) == target then return true end
+    end
+    return false
+end
+
+-- The value after `prefix` on the first instance tag that starts with it (the colon included), lower-cased.
+local function tag_value(item, prefix)
+    for _, t in ipairs(ownership().get_instance_tags(item)) do
+        local low = string.lower(t)
+        if string.sub(low, 1, #prefix) == prefix then
+            local value = string.sub(low, #prefix + 1)
+            if string.match(value, "^%x%x%x%x%x%x%x%x$") then return value end
+        end
+    end
+    return nil
+end
+
+function HomeLocker.new_token()
+    local chars = {}
+    for i = 1, 8 do
+        local n = math.random(1, 16)
+        chars[i] = string.sub(HEX, n, n)
+    end
+    return table.concat(chars)
+end
+
+function HomeLocker.get_token(suit)
+    if suit == nil then return nil end
+    return tag_value(suit, HomeLocker.SUIT_PREFIX)
+end
+
+-- Returns the suit's token, creating it once.
+function HomeLocker.ensure_token(suit)
+    local token = HomeLocker.get_token(suit)
+    if token ~= nil then return token end
+    token = HomeLocker.new_token()
+    if not ownership().add_tag(suit, HomeLocker.SUIT_PREFIX .. token) then return nil end
+    return token
+end
+
+-- An item tagged divingsuitcontainer (exact tag; the wrecked locker's wreckdivingsuitcontainer doesn't count).
+-- Any read failure (a Character owner, say) means "not a locker".
+function HomeLocker.is_locker(item)
+    if item == nil then return false end
+    return ownership().try(function() return has_tag(item, HomeLocker.LOCKER_TAG) end) == true
+end
+
+-- Makes `locker` the suit's home: tags the locker and removes the token from every other container.
+function HomeLocker.set_home(suit, locker)
+    local token = HomeLocker.ensure_token(suit)
+    if token == nil then return false, "could not tag the suit" end
+    local home_tag = HomeLocker.LOCKER_PREFIX .. token
+    for _, container in ipairs(container_items()) do
+        if not same_item(container, locker) and has_tag(container, home_tag) then
+            ownership().remove_tag(container, home_tag)
+        end
+    end
+    if not has_tag(locker, home_tag) and not ownership().add_tag(locker, home_tag) then
+        return false, "could not tag the locker"
+    end
+    return true
+end
+
+-- The container carrying the suit's home tag, or nil.
+function HomeLocker.find_home(suit)
+    local token = HomeLocker.get_token(suit)
+    if token == nil then return nil end
+    local home_tag = HomeLocker.LOCKER_PREFIX .. token
+    for _, container in ipairs(container_items()) do
+        if has_tag(container, home_tag) then return container end
+    end
+    return nil
+end
+
+-- "<locker name> (<hull>)" for the suit's home, or nil. Only where the data exists (server or singleplayer).
+function HomeLocker.home_label(suit)
+    if not HomeLocker.authoritative then return nil end
+    local home = HomeLocker.find_home(suit)
+    if home == nil or home.Removed == true then return nil end
+    local name = ownership().item_display_name(home)
+    local hull = ownership().try(function()
+        local h = home.CurrentHull
+        if h ~= nil and h.DisplayName ~= nil then return tostring(h.DisplayName) end
+        return nil
+    end)
+    if hull ~= nil then return name .. " (" .. hull .. ")" end
+    return name
+end
+
+function HomeLocker.disable(AS, context, err)
+    HomeLocker.disabled = true
+    for _, name in ipairs(STATUS_KEYS) do
+        local current = AS.patches[name]
+        if current == nil or current == "on" then
+            AS.patches[name] = "OFF: disabled after an error in " .. context .. "; bots use vanilla containers"
+        end
+    end
+    AS.log_once(context, err)
+end
+
+-- Assigning a suit that sits directly in a suit locker makes that locker its home. A worn or loose suit gets none.
+function HomeLocker.on_assigned(suit, AS)
+    if HomeLocker.disabled or not HomeLocker.authoritative then return end
+    local ok, err = pcall(function()
+        local container = ownership().try(function() return suit.Container end)
+        if not HomeLocker.is_locker(container) then return end
+        local set, why = HomeLocker.set_home(suit, container)
+        if not set then error(why) end
+    end)
+    if not ok then HomeLocker.disable(AS, "HomeLockerAssign", err) end
+end
+
+-- inventoryPutItem: a player putting an assigned suit in a suit locker moves its home there, whether or not
+-- homeLockers is on (homes are always recorded, and used only while it's on). Bots and spawns (no user) never change
+-- a home. Returns nothing, so the put always goes ahead.
+function HomeLocker.on_put_item(inventory, item, user)
+    if HomeLocker.disabled or not HomeLocker.authoritative then return end
+    if user == nil or ownership().try(function() return user.IsPlayer end) ~= true then return end
+    if item == nil or not ownership().is_diving_suit(item) or ownership().get_suit_owner(item) == nil then return end
+    local locker = ownership().try(function() return inventory.Owner end)
+    if not HomeLocker.is_locker(locker) then return end
+    local set, why = HomeLocker.set_home(item, locker)
+    if not set then error(why) end
+end
+
+-- Vanilla's filters on a container candidate, in Character.FindItem with FindSuitableContainer's arguments
+-- (ignoreBroken, the ignored list, searchSubmarine = the suit's sub). Returns false, or vanilla's distance factor
+-- (0 < factor <= 1) when the container passes.
+local function passes_find_item(home, suit, character, ignored_items)
+    if home.IsInteractable(character) ~= true then return false end
+    for _, ignored in ipairs(each(ignored_items)) do
+        if same_item(ignored, home) then return false end
+    end
+    local sub = home.Submarine
+    if sub == nil then return false end
+    if character.IsAllowedToInteractWithItemsOnSub(sub) ~= true then return false end
+    if home.CurrentHull == nil then return false end
+    if home.Condition <= 0 then return false end
+    local search_sub = suit.Submarine
+    if search_sub == nil then search_sub = character.Submarine end
+    if search_sub ~= nil and search_sub.IsEntityFoundOnThisSub(home, true) ~= true then return false end
+    if character.IsItemTakenBySomeoneElse(home) == true then return false end
+    -- GetRootInventoryOwner is a character, or else RootContainer ?? the home: that item must be interactable too.
+    local root_owner = home.GetRootInventoryOwner()
+    if same_item(root_owner, home) or same_item(root_owner, home.RootContainer) then
+        if root_owner.IsInteractable(character) ~= true then return false end
+    end
+    -- GetDistanceFactor's v, from the suit's position to (root owner ?? home); a factor of 0 is never picked.
+    local self_pos = suit.WorldPosition
+    local target_pos = (root_owner or home).WorldPosition
+    local dy = math.abs(self_pos.Y - target_pos.Y)
+    if dy > 100 then dy = dy * VERTICAL_DISTANCE_MULTIPLIER else dy = 0 end
+    local v = math.abs(self_pos.X - target_pos.X) + dy
+    if v >= HomeLocker.MAX_ITEM_DISTANCE then return false end
+    return 1 - v / HomeLocker.MAX_ITEM_DISTANCE
+end
+
+-- Vanilla's priority function in FindSuitableContainer: 0 is never chosen; otherwise 10 (containable restrictions
+-- defined), 5 (preferred), 2 (secondary preferred), 1 (no preferences, or none defined), 0.5 (fallback locker).
+local function priority_score(home, suit, character)
+    if home.HasAccess(character) ~= true then return 0 end
+    local inventory = home.OwnInventory
+    if inventory == nil or inventory.Container == nil then return 0 end
+    if inventory.CanBePut(suit) ~= true then return 0 end
+    local root = home.RootContainer
+    if root == nil then root = home end
+    for _, component in ipairs(each(root.Components)) do
+        local name = string.lower(tostring(component.Name))
+        if name == "fabricator" or name == "deconstructor" then return 0 end
+    end
+    local container = inventory.Container
+    local should, restrictions_defined = container.ShouldBeContained(suit)
+    if should ~= true then return 0 end
+    if restrictions_defined == true then return 10 end
+    local preferred, preferences_defined, secondary = suit.IsContainerPreferred(container)
+    if preferred == true then
+        if preferences_defined ~= true then return 1 end
+        if secondary == true then return 2 end
+        return 5
+    end
+    if preferences_defined == true then
+        if has_tag(home, "locker") then return 0.5 end -- Tags.FallbackLocker
+        return 0
+    end
+    return 1
+end
+
+local function passes_priority(home, suit, character)
+    return priority_score(home, suit, character) > 0
+end
+
+-- Vanilla's reachability check in FindSuitableContainer, for a HumanAIController only. False when the path is
+-- unreachable. The three node filters are nil (vanilla's can't be built in the sandbox), which is slightly more
+-- permissive. A failing call switches only this check off: the home is then accepted as before.
+local function reachable(home, character, AS)
+    if HomeLocker.path_broken then return true end
+    local ok, result = pcall(function()
+        local ai = character.AIController
+        if ai == nil or LuaUserData.IsTargetType(ai, "Barotrauma.HumanAIController") ~= true then return true end
+        local steering = ai.PathSteering
+        if steering == nil then return true end
+        local path = steering.PathFinder.FindPath(character.SimPosition,
+            _G.Submarine.GetRelativeSimPosition(character, home), character.Submarine,
+            "AssignedSuits home locker", 0, nil, nil, nil, true, 0, nil, nil, character.CurrentHull)
+        return path.Unreachable ~= true
+    end)
+    if ok then return result end
+    HomeLocker.path_broken = true
+    AS.patches["HomeLockerPath"] = "OFF: " .. tostring(result)
+    AS.log_once("HomeLockerPath", result)
+    return true
+end
+
+-- The home if vanilla could pick it right now, else nil.
+local function usable_home(suit, character, ignored_items, AS)
+    local home = HomeLocker.find_home(suit)
+    if home == nil or home.Removed == true or character == nil then return nil end
+    if not passes_find_item(home, suit, character, ignored_items) then return nil end
+    if not passes_priority(home, suit, character) then return nil end
+    if not reachable(home, character, AS) then return nil end
+    return home
+end
+
+-- The suithome:<token> values on a container.
+local function home_tokens(container)
+    local out = {}
+    local prefix = HomeLocker.LOCKER_PREFIX
+    for _, t in ipairs(ownership().get_instance_tags(container)) do
+        local low = string.lower(t)
+        if string.sub(low, 1, #prefix) == prefix then
+            local value = string.sub(low, #prefix + 1)
+            if string.match(value, "^%x%x%x%x%x%x%x%x$") then out[#out + 1] = value end
+        end
+    end
+    return out
+end
+
+-- token -> the suit carrying suithomeid:<token>, for suits that still exist and have an owner (one pass over
+-- Item.ItemList, reading each item's Tags string once).
+local function live_home_suits()
+    local suits = {}
+    if _G.Item == nil then return suits end
+    for _, item in ipairs(each(_G.Item.ItemList)) do
+        local tags = ownership().try(function() return item.Tags end)
+        if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.SUIT_PREFIX, 1, true) then
+            local token = HomeLocker.get_token(item)
+            if token ~= nil and item.Removed ~= true and ownership().get_suit_owner(item) ~= nil then
+                suits[token] = item
+            end
+        end
+    end
+    return suits
+end
+
+-- Every container carrying a suithome tag of a live, assigned suit, with those suits. Rebuilt at most once every
+-- RESERVE_CACHE_SECONDS (vanilla calls FindSuitableContainer every frame while it searches); Item.ItemList is read
+-- only when some container carries a suithome tag.
+local function reserved_homes()
+    local now = HomeLocker.clock()
+    if reserve_cache ~= nil and now - reserve_cache.at < HomeLocker.RESERVE_CACHE_SECONDS then
+        return reserve_cache.homes
+    end
+    local tagged = {}
+    for _, container in ipairs(container_items()) do
+        -- Cheap prefilter on the raw Tags string; the tag list is only split for containers that carry a home tag.
+        local tags = ownership().try(function() return container.Tags end)
+        if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true) then
+            local tokens = home_tokens(container)
+            if #tokens > 0 then tagged[#tagged + 1] = { container = container, tokens = tokens } end
+        end
+    end
+    local homes = {}
+    if #tagged > 0 then
+        local suits = live_home_suits()
+        for _, entry in ipairs(tagged) do
+            local owners = {}
+            for _, token in ipairs(entry.tokens) do
+                if suits[token] ~= nil then owners[#owners + 1] = suits[token] end
+            end
+            if #owners > 0 then homes[#homes + 1] = { container = entry.container, suits = owners } end
+        end
+    end
+    reserve_cache = { at = now, homes = homes }
+    return homes
+end
+
+-- Empty slots in a container. When the capacity can't be read it counts as one slot, so the container is held.
+local function free_slots(container)
+    local inventory = container.OwnInventory
+    local capacity = inventory ~= nil and inventory.Capacity or nil
+    if type(capacity) ~= "number" then return 1 end
+    local free = 0
+    for index = 0, capacity - 1 do
+        if inventory.GetItemAt(index) == nil then free = free + 1 end
+    end
+    return free
+end
+
+-- The containers reserved against `item`. A home holds one slot for each of its live, assigned suits that is out
+-- of it right now (`item` itself aside); it is reserved when taking `item` would eat into those slots. So a
+-- five-suit locker that is one suit's home still takes spares in its other slots. Read fresh on every call.
+local function reserved_against(item)
+    local out = {}
+    for _, home in ipairs(reserved_homes()) do
+        local away = 0
+        for _, suit in ipairs(home.suits) do
+            if not same_item(suit, item) and not same_item(suit.Container, home.container) then away = away + 1 end
+        end
+        if away > 0 and free_slots(home.container) <= away then out[#out + 1] = home.container end
+    end
+    return out
+end
+
+local function contains_item(list, item)
+    for _, entry in ipairs(list) do
+        if same_item(entry, item) then return true end
+    end
+    return false
+end
+
+-- Vanilla's choice without the reserved containers: its filters and score times distance (ties go to the earlier
+-- container), then the path check. Nil when none is left.
+local function best_unreserved(item, character, ignored_items, reserved, AS)
+    local ignored = each(ignored_items)
+    local candidates = {}
+    for index, container in ipairs(container_items()) do
+        if not contains_item(reserved, container) then
+            local factor = passes_find_item(container, item, character, ignored)
+            local score = factor and priority_score(container, item, character) * factor or 0
+            if score > 0 then
+                candidates[#candidates + 1] = { container = container, score = score, index = index }
+            end
+        end
+    end
+    table.sort(candidates, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
+        return a.index < b.index
+    end)
+    for _, candidate in ipairs(candidates) do
+        if reachable(candidate.container, character, AS) then return candidate.container end
+    end
+    return nil
+end
+
+-- Before HumanAIController.FindSuitableContainer (static, 5 parameters): bots keep other items out of an assigned
+-- suit's home. When no reserved locker could take the item, vanilla runs untouched. Otherwise the choice is made here
+-- and vanilla is skipped: the best other container, or none (true with the out slot left null, so the unequip paths
+-- drop the item and cleanup abandons it). Writes only suitableContainer and the return value, never itemIndex or
+-- ignoredItems. Every write comes last, so a throw writes nothing.
+function HomeLocker.before_find(ptable, AS)
+    if not enabled(AS) then return end
+    local item = ptable["containableItem"]
+    local character = ptable["character"]
+    if item == nil or character == nil then return end
+    local reserved = reserved_against(item)
+    local wanted = false
+    for _, container in ipairs(reserved) do
+        local inventory = container.OwnInventory
+        if container.Removed ~= true and inventory ~= nil and inventory.CanBePut(item) == true then
+            wanted = true
+            break
+        end
+    end
+    if not wanted then return end
+    local best = best_unreserved(item, character, ptable["ignoredItems"], reserved, AS)
+    if best ~= nil then ptable["suitableContainer"] = best end
+    ptable.ReturnValue = true
+    ptable.PreventExecution = true
+end
+
+-- After HumanAIController.FindSuitableContainer (static, 5 parameters; it also runs after the Before patch skipped
+-- vanilla): an assigned suit with a usable home goes there. Writes only suitableContainer and the return value, never
+-- itemIndex or ignoredItems; otherwise the result stands.
+function HomeLocker.after_find(ptable, AS)
+    if not enabled(AS) then return end
+    local item = ptable["containableItem"]
+    if item == nil then return end
+    if not ownership().is_diving_suit(item) or ownership().get_suit_owner(item) == nil
+        or HomeLocker.get_token(item) == nil then
+        return
+    end
+    local home = usable_home(item, ptable["character"], ptable["ignoredItems"], AS)
+    if home ~= nil then
+        ptable["suitableContainer"] = home
+        ptable.ReturnValue = true
+    end
+end
+
+-- A report of every suit locker for `assignedsuits homes`: which suits call it home, what it holds now, and the
+-- mix-ups that keep suits from going home. Lockers are numbered in item-ID order so two in one room can be told
+-- apart. Server or singleplayer only (the home tags aren't synced to clients).
+function HomeLocker.report()
+    if not HomeLocker.authoritative then
+        return { "Homes are only known on the server or in singleplayer." }
+    end
+    local own = ownership()
+    local lockers = {}
+    for _, container in ipairs(container_items()) do
+        if container.Removed ~= true and (HomeLocker.is_locker(container) or #home_tokens(container) > 0) then
+            lockers[#lockers + 1] = container
+        end
+    end
+    table.sort(lockers, function(a, b) return (tonumber(a.ID) or 0) < (tonumber(b.ID) or 0) end)
+    local number_of, by_token = {}, {}
+    for index, locker in ipairs(lockers) do
+        number_of[locker] = index
+        for _, token in ipairs(home_tokens(locker)) do by_token[token] = locker end
+    end
+    local function describe(suit)
+        return suit.name .. " -> " .. (suit.owner or "unassigned")
+    end
+    local homes_of, held_by, homeless = {}, {}, {}
+    for _, suit in ipairs(own.collect_suits()) do
+        local token = HomeLocker.get_token(suit.item)
+        local home = token ~= nil and by_token[token] or nil
+        suit.home = home
+        if home ~= nil then
+            homes_of[home] = homes_of[home] or {}
+            table.insert(homes_of[home], suit)
+        elseif suit.owner ~= nil then
+            homeless[#homeless + 1] = suit
+        end
+        local container = own.try(function() return suit.item.Container end)
+        for _, locker in ipairs(lockers) do
+            if same_item(locker, container) then
+                held_by[locker] = held_by[locker] or {}
+                table.insert(held_by[locker], suit)
+                break
+            end
+        end
+    end
+    local lines, problems = {}, 0
+    for index, locker in ipairs(lockers) do
+        local capacity = own.try(function() return locker.OwnInventory.Capacity end)
+        if type(capacity) ~= "number" then capacity = 1 end
+        local label = own.item_display_name(locker)
+        local hull = own.try(function() return tostring(locker.CurrentHull.DisplayName) end)
+        if hull ~= nil then label = label .. " (" .. hull .. ")" end
+        lines[#lines + 1] = "Locker " .. index .. ": " .. label .. ", " .. capacity
+            .. (capacity == 1 and " slot" or " slots")
+        local homes = homes_of[locker] or {}
+        local assigned = {}
+        for _, suit in ipairs(homes) do
+            if suit.owner ~= nil then assigned[#assigned + 1] = suit end
+        end
+        if #homes > 0 then
+            local names = {}
+            for _, suit in ipairs(homes) do names[#names + 1] = describe(suit) end
+            local text = "   home of: " .. table.concat(names, "; ")
+            if #assigned > capacity then
+                text = text .. "  <-- PROBLEM: " .. #assigned .. " assigned suits share " .. capacity
+                    .. (capacity == 1 and " slot" or " slots")
+                problems = problems + 1
+            end
+            lines[#lines + 1] = text
+        end
+        for _, suit in ipairs(held_by[locker] or {}) do
+            local text = "   holds now: " .. describe(suit)
+            if suit.home ~= nil and not same_item(suit.home, locker) then
+                text = text .. "  <-- its home is Locker " .. number_of[suit.home]
+                problems = problems + 1
+            elseif suit.home == nil and #assigned > 0 then
+                text = text .. "  <-- no home of its own, sitting in an assigned suit's home"
+                problems = problems + 1
+            end
+            lines[#lines + 1] = text
+        end
+    end
+    for _, suit in ipairs(homeless) do
+        lines[#lines + 1] = "No home yet: " .. describe(suit) .. " (put it in its locker by hand once)"
+        problems = problems + 1
+    end
+    lines[#lines + 1] = problems == 0 and "No mix-ups found." or (problems .. " things to sort out (marked above).")
+    return lines
+end
+
+-- `assignedsuits tidy`: puts suits back where they belong, at once and without a bot (server or singleplayer).
+--  * An assigned suit with a home that sits in another locker, or lies loose on the same sub, goes home.
+--  * A suit with no claim (unassigned, or assigned but homeless) that sits in an assigned suit's home is moved to a
+--    locker that is nobody's home, or left on the floor when there is none.
+-- Worn and carried suits, and suits in other containers, are left alone. Every misplaced suit is taken out first,
+-- so two suits sitting in each other's homes swap. Returns the lines to print.
+function HomeLocker.tidy()
+    if not HomeLocker.authoritative then
+        return { "Tidying only works on the server or in singleplayer." }
+    end
+    local own = ownership()
+    local lockers = {}
+    for _, container in ipairs(container_items()) do
+        if container.Removed ~= true and (HomeLocker.is_locker(container) or #home_tokens(container) > 0) then
+            lockers[#lockers + 1] = container
+        end
+    end
+    table.sort(lockers, function(x, y) return (tonumber(x.ID) or 0) < (tonumber(y.ID) or 0) end)
+    local number_of, by_token, claims = {}, {}, {}
+    for index, locker in ipairs(lockers) do
+        number_of[locker] = index
+        claims[locker] = 0
+        for _, token in ipairs(home_tokens(locker)) do by_token[token] = locker end
+    end
+    local suits = own.collect_suits()
+    for _, suit in ipairs(suits) do
+        local token = HomeLocker.get_token(suit.item)
+        suit.home = token ~= nil and by_token[token] or nil
+        suit.claim = suit.home ~= nil and suit.owner ~= nil
+        if suit.claim then claims[suit.home] = claims[suit.home] + 1 end
+        local container = own.try(function() return suit.item.Container end)
+        for _, locker in ipairs(lockers) do
+            if same_item(locker, container) then
+                suit.locker = locker
+                break
+            end
+        end
+        suit.loose = own.try(function() return suit.item.ParentInventory == nil end) == true
+    end
+    local function where(locker)
+        if locker == nil then return "the floor" end
+        return "Locker " .. number_of[locker]
+    end
+    local going_home, evicted = {}, {}
+    for _, suit in ipairs(suits) do
+        if suit.claim then
+            local same_sub = same_item(own.try(function() return suit.item.Submarine end), suit.home.Submarine)
+            if not same_item(suit.locker, suit.home) and (suit.locker ~= nil or (suit.loose and same_sub)) then
+                going_home[#going_home + 1] = suit
+            end
+        elseif suit.locker ~= nil and claims[suit.locker] > 0 then
+            evicted[#evicted + 1] = suit
+        end
+    end
+    for _, list in ipairs({ going_home, evicted }) do
+        for _, suit in ipairs(list) do
+            suit.from = suit.locker
+            if suit.locker ~= nil then suit.item.Drop(nil) end
+        end
+    end
+    local lines, moved, stuck = {}, 0, 0
+    local function describe(suit)
+        return suit.name .. " -> " .. (suit.owner or "unassigned")
+    end
+    for _, suit in ipairs(going_home) do
+        if suit.home.OwnInventory.TryPutItem(suit.item, nil) == true then
+            moved = moved + 1
+            lines[#lines + 1] = describe(suit) .. ": " .. where(suit.from) .. " to its home, " .. where(suit.home)
+        else
+            stuck = stuck + 1
+            evicted[#evicted + 1] = suit
+            suit.home_full = true
+        end
+    end
+    for _, suit in ipairs(evicted) do
+        local target = nil
+        for _, locker in ipairs(lockers) do
+            if claims[locker] == 0 and locker.OwnInventory.TryPutItem(suit.item, nil) == true then
+                target = locker
+                break
+            end
+        end
+        if not suit.home_full then moved = moved + 1 end
+        local why = suit.home_full and " (its home, " .. where(suit.home) .. ", is full)" or ""
+        lines[#lines + 1] = describe(suit) .. ": " .. where(suit.from) .. " to " .. where(target) .. why
+    end
+    if #lines == 0 then return { "Nothing to tidy: every suit in a locker is where it belongs." } end
+    lines[#lines + 1] = "Tidied " .. moved .. (moved == 1 and " suit" or " suits")
+        .. (stuck > 0 and ("; " .. stuck .. " could not go home (run assignedsuits homes)") or "") .. "."
+    return lines
+end
+
+-- Automatic tidy after an F8 dismiss (home lockers on): for AUTO_TIDY_WINDOW seconds, every AUTO_TIDY_INTERVAL
+-- seconds, suits that bots took off and left in the wrong place are put back. A new suit-up cancels it.
+HomeLocker.AUTO_TIDY_INTERVAL = 15
+HomeLocker.AUTO_TIDY_WINDOW = 120
+local auto_tidy = nil
+
+function HomeLocker.schedule_tidy(AS)
+    if HomeLocker.disabled or not HomeLocker.authoritative or not enabled(AS) then return end
+    local now = HomeLocker.clock()
+    auto_tidy = { next = now + HomeLocker.AUTO_TIDY_INTERVAL, stop = now + HomeLocker.AUTO_TIDY_WINDOW }
+end
+
+function HomeLocker.cancel_tidy()
+    auto_tidy = nil
+end
+
+function HomeLocker.tidy_pending()
+    return auto_tidy ~= nil
+end
+
+-- Called every frame; does nothing but one comparison unless a tidy is due. Prints only when a suit moved.
+function HomeLocker.auto_tidy_tick(AS)
+    if auto_tidy == nil then return end
+    local now = HomeLocker.clock()
+    if now < auto_tidy.next then return end
+    if now >= auto_tidy.stop or not enabled(AS) then
+        auto_tidy = nil
+    else
+        auto_tidy.next = now + HomeLocker.AUTO_TIDY_INTERVAL
+    end
+    if not enabled(AS) then return end
+    local lines = HomeLocker.tidy()
+    if #lines > 1 then
+        for _, line in ipairs(lines) do AS.log("auto-tidy: " .. line) end
+    end
+end
+
+-- Barotrauma runtime integration ------------------------------------------------------------------
+
+-- A failure here only switches home lockers off; the bot suit preference and suit-up never depend on it.
+function HomeLocker.install(AS, authoritative)
+    HomeLocker.Ownership = AS.Ownership
+    HomeLocker.disabled = false
+    HomeLocker.authoritative = authoritative == true
+    HomeLocker.path_broken = false
+    HomeLocker.reserve_off = false
+    reserve_cache = nil
+    if not authoritative then return end
+    local patches = AS.patches
+
+    local ok, err = pcall(function()
+        Hook.Patch("AssignedSuits.HomeLockerContainer", "Barotrauma.HumanAIController", "FindSuitableContainer",
+            function(_, ptable)
+                if HomeLocker.disabled then return end
+                local done, find_err = pcall(HomeLocker.after_find, ptable, AS)
+                if not done then HomeLocker.disable(AS, "HomeLockerContainer", find_err) end
+            end, Hook.HookMethodType.After)
+    end)
+    patches["HomeLockerContainer"] = ok and "on" or ("FAILED: " .. tostring(err))
+    if not ok then
+        HomeLocker.disabled = true
+        patches["HomeLockers"] = "OFF: FindSuitableContainer patch failed; bots use vanilla containers"
+        AS.log("home lockers are off: could not patch HumanAIController.FindSuitableContainer: " .. tostring(err))
+        return
+    end
+
+    local added, add_err = pcall(function()
+        Hook.Add("inventoryPutItem", "AssignedSuits.HomeLockerPutItem", function(inventory, item, user)
+            if HomeLocker.disabled then return end
+            local done, put_err = pcall(HomeLocker.on_put_item, inventory, item, user)
+            if not done then HomeLocker.disable(AS, "HomeLockerPutItem", put_err) end
+        end)
+    end)
+    patches["HomeLockerPutItem"] = added and "on" or ("FAILED: " .. tostring(add_err))
+    if not added then
+        HomeLocker.disabled = true
+        patches["HomeLockers"] = "OFF: inventoryPutItem hook failed; bots use vanilla containers"
+        AS.log("home lockers are off: could not add the inventoryPutItem hook: " .. tostring(add_err))
+        return
+    end
+    patches["HomeLockers"] = "on"
+    patches["HomeLockerPath"] = "on"
+
+    -- Auto-tidy after an F8 dismiss. An error stops only the automatic tidy; the command keeps working.
+    auto_tidy = nil
+    pcall(function()
+        Hook.Add("think", "AssignedSuits.AutoTidy", function()
+            if auto_tidy == nil or HomeLocker.disabled then return end
+            local done, tidy_err = pcall(HomeLocker.auto_tidy_tick, AS)
+            if not done then
+                auto_tidy = nil
+                AS.log_once("AutoTidy", tidy_err)
+            end
+        end)
+    end)
+
+    -- Reserved homes: a throw or a failed install switches off only this; home lockers stay on.
+    local reserving, reserve_err = pcall(function()
+        Hook.Patch("AssignedSuits.HomeLockerReserve", "Barotrauma.HumanAIController", "FindSuitableContainer",
+            function(_, ptable)
+                if HomeLocker.reserve_off then return end
+                local done, find_err = pcall(HomeLocker.before_find, ptable, AS)
+                if not done then
+                    HomeLocker.reserve_off = true
+                    AS.patches["HomeLockerReserve"] = "OFF: disabled after an error: " .. tostring(find_err)
+                    AS.log_once("HomeLockerReserve", find_err)
+                end
+            end, Hook.HookMethodType.Before)
+    end)
+    patches["HomeLockerReserve"] = reserving and "on" or ("FAILED: " .. tostring(reserve_err))
+    if not reserving then
+        AS.log("home locker reservation is off: could not patch HumanAIController.FindSuitableContainer: "
+            .. tostring(reserve_err))
+    end
+end
+
+return HomeLocker

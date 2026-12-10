@@ -1,0 +1,568 @@
+-- Pure-Lua suit ownership, tag encoding, diving suit classification, and crew matching.
+-- Ownership is keyed by persistent Character.Name / CharacterInfo.Name (case-insensitive)
+-- and stored in Item.Tags with prefix "suitowner:" using percent-encoding so Barotrauma's
+-- comma-separated tag serialization and campaign saves round-trip cleanly.
+
+local Ownership = {}
+
+Ownership.TAG_PREFIX = "suitowner:"
+
+local SUIT_TAGS = {
+    deepdiving = true,
+    deepdivinglarge = true,
+    divingsuit = true,
+}
+
+local EXCLUDED_TAGS = {
+    oxygensource = true,
+    oxygentank = true,
+    oxygenitetank = true,
+    divingsuitfuel = true,
+    divingsuitcontainer = true,
+    divingsuitcontainervertical = true,
+    divingsuitcontainerhorizontal = true,
+    divingsuitcontainerwindow = true,
+    divingsuitlocker = true,
+    divingmask = true,
+    lightdiving = true,
+}
+
+local function try_call(fn, ...)
+    local ok, a, b, c = pcall(fn, ...)
+    if ok then return a, b, c end
+    return nil
+end
+Ownership.try = try_call
+
+function Ownership.trim(s)
+    if type(s) ~= "string" then return "" end
+    return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+function Ownership.to_array(list)
+    local out = {}
+    if list == nil then return out end
+    if type(list) == "table" then
+        for i = 1, #list do
+            out[#out + 1] = list[i]
+        end
+        return out
+    end
+    -- C# collections: MoonSharp enumerates any IEnumerable used directly in a generic for (LuaCs's own
+    -- CompatibilityLib does `for item in character.Inventory.AllItems do`). Calling GetEnumerator() from Lua fails
+    -- in game (the enumerator type isn't registered), so it is only a fallback.
+    local ok = pcall(function()
+        for value in list do
+            out[#out + 1] = value
+        end
+    end)
+    if ok then return out end
+    out = {}
+    pcall(function()
+        local enum = list.GetEnumerator()
+        while enum.MoveNext() do
+            out[#out + 1] = enum.Current
+        end
+    end)
+    return out
+end
+
+-- Unreserved ASCII bytes kept literal: A-Z a-z 0-9 - . _ ~ '
+local function is_unreserved_byte(b)
+    return (b >= 48 and b <= 57)
+        or (b >= 65 and b <= 90)
+        or (b >= 97 and b <= 122)
+        or b == 39 -- '
+        or b == 45 -- -
+        or b == 46 -- .
+        or b == 95 -- _
+        or b == 126 -- ~
+end
+
+function Ownership.encode_name(name)
+    local cleaned = Ownership.trim(tostring(name or ""))
+    if cleaned == "" then return "" end
+    return (string.gsub(cleaned, ".", function(ch)
+        local b = string.byte(ch)
+        if is_unreserved_byte(b) then
+            return ch
+        end
+        return string.format("%%%02X", b)
+    end))
+end
+
+function Ownership.decode_name(encoded)
+    if type(encoded) ~= "string" then return "" end
+    local decoded = string.gsub(encoded, "%%(%x%x)", function(hex)
+        return string.char(tonumber(hex, 16))
+    end)
+    return Ownership.trim(decoded)
+end
+
+function Ownership.make_tag(owner_name)
+    local encoded = Ownership.encode_name(owner_name)
+    if encoded == "" then return nil end
+    return Ownership.TAG_PREFIX .. encoded
+end
+
+function Ownership.parse_tag(tag)
+    if type(tag) ~= "string" then return nil end
+    local trimmed = Ownership.trim(tag)
+    local prefix_len = #Ownership.TAG_PREFIX
+    if string.lower(string.sub(trimmed, 1, prefix_len)) ~= Ownership.TAG_PREFIX then
+        return nil
+    end
+    local rest = string.sub(trimmed, prefix_len + 1)
+    local decoded = Ownership.decode_name(rest)
+    if decoded == "" then return nil end
+    return decoded
+end
+
+function Ownership.normalize_name(name)
+    if type(name) ~= "string" then return "" end
+    return string.lower(Ownership.trim(name))
+end
+
+function Ownership.same_owner(a, b)
+    local na = Ownership.normalize_name(a)
+    local nb = Ownership.normalize_name(b)
+    return na ~= "" and na == nb
+end
+
+function Ownership.character_name(target)
+    if target == nil then return nil end
+    if type(target) == "string" then
+        local trimmed = Ownership.trim(target)
+        if trimmed ~= "" then return trimmed end
+        return nil
+    end
+    local info_name = try_call(function()
+        if target.Info ~= nil and target.Info.Name ~= nil then
+            return tostring(target.Info.Name)
+        end
+        return nil
+    end)
+    if info_name ~= nil then
+        local trimmed = Ownership.trim(info_name)
+        if trimmed ~= "" then return trimmed end
+    end
+    local direct = try_call(function()
+        if target.Name ~= nil then return tostring(target.Name) end
+        return nil
+    end)
+    if direct ~= nil then
+        local trimmed = Ownership.trim(direct)
+        if trimmed ~= "" then return trimmed end
+    end
+    return nil
+end
+
+function Ownership.split_tags(tag_string)
+    local out = {}
+    if type(tag_string) ~= "string" or tag_string == "" then return out end
+    for token in string.gmatch(tag_string, "[^,]+") do
+        local trimmed = Ownership.trim(token)
+        if trimmed ~= "" then
+            out[#out + 1] = trimmed
+        end
+    end
+    return out
+end
+
+local function collect_tags_from(source, out, seen)
+    for _, raw in ipairs(Ownership.to_array(source)) do
+        local s = Ownership.trim(tostring(raw))
+        if s ~= "" and not seen[s] then
+            seen[s] = true
+            out[#out + 1] = s
+        end
+    end
+end
+
+-- Returns an array of current instance tags on `item` (preserves original casing).
+function Ownership.get_instance_tags(item)
+    if item == nil then return {} end
+    local out, seen = {}, {}
+    local raw_tags = try_call(function() return item.GetTags and item.GetTags() or nil end)
+    if raw_tags ~= nil then
+        collect_tags_from(raw_tags, out, seen)
+    end
+    local tag_str = try_call(function() return item.Tags end)
+    if type(tag_str) == "string" and tag_str ~= "" then
+        for _, t in ipairs(Ownership.split_tags(tag_str)) do
+            if not seen[t] then
+                seen[t] = true
+                out[#out + 1] = t
+            end
+        end
+    end
+    return out
+end
+
+-- Returns an array of tags including Prefab.Tags when present (used for suit classification).
+function Ownership.get_all_tags(item)
+    local out = Ownership.get_instance_tags(item)
+    local seen = {}
+    for _, t in ipairs(out) do
+        seen[string.lower(t)] = true
+    end
+    local prefab_tags = try_call(function() return item.Prefab and item.Prefab.Tags or nil end)
+    if prefab_tags ~= nil then
+        for _, raw in ipairs(Ownership.to_array(prefab_tags)) do
+            local s = Ownership.trim(tostring(raw))
+            local low = string.lower(s)
+            if s ~= "" and not seen[low] then
+                seen[low] = true
+                out[#out + 1] = s
+            end
+        end
+    end
+    return out
+end
+
+local function slot_is_outer_clothes(slot_val)
+    if slot_val == nil then return false end
+    if type(slot_val) == "string" then
+        return string.lower(slot_val) == "outerclothes"
+    end
+    if _G.InvSlotType ~= nil and _G.InvSlotType.OuterClothes ~= nil and slot_val == _G.InvSlotType.OuterClothes then
+        return true
+    end
+    return string.find(string.lower(tostring(slot_val)), "outerclothes", 1, true) ~= nil
+end
+
+local function allows_outer_clothes(item)
+    local allowed = try_call(function() return item.AllowedSlots end)
+    if allowed == nil then
+        return nil -- slot info unavailable (e.g. lightweight mock)
+    end
+    local slots = Ownership.to_array(allowed)
+    if #slots == 0 then
+        return nil -- couldn't read the slots; let the tags decide rather than reject every suit
+    end
+    for _, slot in ipairs(slots) do
+        if slot_is_outer_clothes(slot) then
+            return true
+        end
+    end
+    return false
+end
+
+-- True only for diving suits (never oxygen tanks, diving masks, lockers, or tools).
+function Ownership.is_diving_suit(item)
+    if item == nil then return false end
+    local tag_set = {}
+    for _, tag in ipairs(Ownership.get_all_tags(item)) do
+        local low = string.lower(tag)
+        tag_set[low] = true
+    end
+
+    for excluded in pairs(EXCLUDED_TAGS) do
+        if tag_set[excluded] then
+            return false
+        end
+    end
+
+    local has_suit_tag = false
+    for suit_tag in pairs(SUIT_TAGS) do
+        if tag_set[suit_tag] then
+            has_suit_tag = true
+            break
+        end
+    end
+
+    local outer = allows_outer_clothes(item)
+    if has_suit_tag then
+        if outer ~= nil then return outer end
+        return true
+    end
+
+    if tag_set["diving"] and not tag_set["smallitem"] then
+        return outer == true
+    end
+
+    return false
+end
+
+function Ownership.get_suit_owner(item)
+    if item == nil then return nil end
+    for _, tag in ipairs(Ownership.get_instance_tags(item)) do
+        local owner = Ownership.parse_tag(tag)
+        if owner ~= nil then
+            return owner
+        end
+    end
+    return nil
+end
+
+local function remove_tag_from_item(item, tag)
+    if type(item.RemoveTag) == "function" or try_call(function() return item.RemoveTag ~= nil end) then
+        local ok = pcall(function()
+            if _G.Identifier ~= nil then
+                item.RemoveTag(_G.Identifier(tag))
+            else
+                item.RemoveTag(tag)
+            end
+        end)
+        if ok then return true end
+        local ok2 = pcall(function() item.RemoveTag(tag) end)
+        if ok2 then return true end
+    end
+    return false
+end
+
+local function add_tag_to_item(item, tag)
+    if type(item.AddTag) == "function" or try_call(function() return item.AddTag ~= nil end) then
+        local ok = pcall(function() item.AddTag(tag) end)
+        if ok then return true end
+    end
+    return false
+end
+
+local function rewrite_tags_string(item, remove_fn, extra_tag)
+    local kept = {}
+    local seen = {}
+    for _, t in ipairs(Ownership.get_instance_tags(item)) do
+        if not remove_fn(t) and not seen[t] then
+            seen[t] = true
+            kept[#kept + 1] = t
+        end
+    end
+    if extra_tag ~= nil and not seen[extra_tag] then
+        kept[#kept + 1] = extra_tag
+    end
+    local ok = pcall(function()
+        item.Tags = table.concat(kept, ",")
+    end)
+    return ok
+end
+
+-- Adds one instance tag (AddTag, else a Tags-string rewrite). Returns true on success.
+function Ownership.add_tag(item, tag)
+    if item == nil then return false end
+    if add_tag_to_item(item, tag) then return true end
+    return rewrite_tags_string(item, function() return false end, tag)
+end
+
+-- Removes one instance tag, matched case-insensitively (RemoveTag, else a Tags-string rewrite).
+function Ownership.remove_tag(item, tag)
+    if item == nil then return false end
+    if remove_tag_from_item(item, tag) then return true end
+    local target = string.lower(tag)
+    return rewrite_tags_string(item, function(t) return string.lower(t) == target end, nil)
+end
+
+function Ownership.clear_suit_owner(item)
+    if item == nil then return false, "no item" end
+    local prev = Ownership.get_suit_owner(item)
+    local owner_tags = {}
+    for _, tag in ipairs(Ownership.get_instance_tags(item)) do
+        if Ownership.parse_tag(tag) ~= nil then
+            owner_tags[#owner_tags + 1] = tag
+        end
+    end
+    if #owner_tags == 0 then
+        return true, nil
+    end
+
+    local removed_all = true
+    for _, tag in ipairs(owner_tags) do
+        if not remove_tag_from_item(item, tag) then
+            removed_all = false
+        end
+    end
+    if not removed_all then
+        local ok = rewrite_tags_string(item, function(t) return Ownership.parse_tag(t) ~= nil end, nil)
+        if not ok then
+            return false, "could not remove ownership tag"
+        end
+    end
+    return true, prev
+end
+
+function Ownership.set_suit_owner(item, owner_or_char)
+    if item == nil then return false, "no item" end
+    local name = Ownership.character_name(owner_or_char)
+    if name == nil then return false, "invalid owner name" end
+    local new_tag = Ownership.make_tag(name)
+    if new_tag == nil then return false, "could not encode owner name" end
+
+    local existing_count = 0
+    local existing_first = nil
+    for _, tag in ipairs(Ownership.get_instance_tags(item)) do
+        local parsed = Ownership.parse_tag(tag)
+        if parsed ~= nil then
+            existing_count = existing_count + 1
+            if existing_first == nil then existing_first = parsed end
+        end
+    end
+    if existing_count == 1 and existing_first == name then
+        return true, name
+    end
+
+    local ok_clear, clear_err = Ownership.clear_suit_owner(item)
+    if not ok_clear then return false, clear_err end
+
+    if not add_tag_to_item(item, new_tag) then
+        local ok_str = rewrite_tags_string(item, function(t) return Ownership.parse_tag(t) ~= nil end, new_tag)
+        if not ok_str then
+            return false, "could not write ownership tag"
+        end
+    end
+    return true, name
+end
+
+function Ownership.item_display_name(item)
+    if item == nil then return "Diving Suit" end
+    local name = try_call(function()
+        if item.Name ~= nil and tostring(item.Name) ~= "" then return tostring(item.Name) end
+        if item.Prefab ~= nil and item.Prefab.Name ~= nil then return tostring(item.Prefab.Name) end
+        if item.Prefab ~= nil and item.Prefab.Identifier ~= nil then return tostring(item.Prefab.Identifier) end
+        return nil
+    end)
+    return name or "Diving Suit"
+end
+
+function Ownership.resolve_crew_member(query, crew_list)
+    local q = Ownership.normalize_name(query)
+    if q == "" then return nil, "empty" end
+    crew_list = crew_list or {}
+
+    local exact = nil
+    local prefixes = {}
+    local substrings = {}
+
+    for _, entry in ipairs(crew_list) do
+        local name = type(entry) == "string" and entry or entry.name
+        local norm = Ownership.normalize_name(name)
+        if norm == q then
+            exact = entry
+            break
+        elseif string.sub(norm, 1, #q) == q then
+            prefixes[#prefixes + 1] = entry
+        elseif string.find(norm, q, 1, true) ~= nil then
+            substrings[#substrings + 1] = entry
+        end
+    end
+
+    if exact ~= nil then return exact, "exact" end
+    if #prefixes == 1 then return prefixes[1], "prefix" end
+    if #prefixes > 1 then return nil, "ambiguous", prefixes end
+    if #substrings == 1 then return substrings[1], "substring" end
+    if #substrings > 1 then return nil, "ambiguous", substrings end
+    return nil, "not_found"
+end
+
+-- Gathers living crew members (players + bots) in the current game session.
+function Ownership.get_crew_list()
+    local entries = {}
+    local seen = {}
+
+    local function add_char(ch)
+        if ch == nil then return end
+        if try_call(function() return ch.IsDead end) == true then return end
+        if try_call(function() return ch.IsHuman end) == false then return end
+        local name = Ownership.character_name(ch)
+        if name == nil then return end
+        local norm = Ownership.normalize_name(name)
+        if seen[norm] then return end
+        seen[norm] = true
+        local job = try_call(function()
+            return ch.Info and ch.Info.Job and ch.Info.Job.Name and tostring(ch.Info.Job.Name) or nil
+        end)
+        local is_bot = try_call(function() return ch.IsBot end) == true
+        entries[#entries + 1] = {
+            name = name,
+            job = job,
+            is_bot = is_bot,
+            character = ch,
+        }
+    end
+
+    local crew_mgr = try_call(function()
+        return _G.Game and _G.Game.GameSession and _G.Game.GameSession.CrewManager or nil
+    end)
+    if crew_mgr ~= nil then
+        for _, ch in ipairs(Ownership.to_array(try_call(function() return crew_mgr.GetCharacters() end))) do
+            add_char(ch)
+        end
+    end
+
+    local char_list = try_call(function() return _G.Character and _G.Character.CharacterList or nil end)
+    if char_list ~= nil then
+        for _, ch in ipairs(Ownership.to_array(char_list)) do
+            local on_player_team = try_call(function() return ch.IsOnPlayerTeam end)
+            if on_player_team == true then
+                add_char(ch)
+            end
+        end
+    end
+
+    table.sort(entries, function(a, b)
+        if a.is_bot ~= b.is_bot then return not a.is_bot end
+        return Ownership.normalize_name(a.name) < Ownership.normalize_name(b.name)
+    end)
+
+    return entries
+end
+
+function Ownership.suit_location_hint(item)
+    if item == nil then return "unknown" end
+    local container_name = try_call(function()
+        local c = item.Container
+        if c ~= nil then return tostring(c.Name) end
+        return nil
+    end)
+    local hull_name = try_call(function()
+        local h = item.CurrentHull
+        if h ~= nil and h.DisplayName ~= nil then return tostring(h.DisplayName) end
+        return nil
+    end)
+    local wearer = try_call(function()
+        local inv = item.ParentInventory
+        if inv == nil or inv.Owner == nil then return nil end
+        local owner = inv.Owner
+        if owner.Info ~= nil or owner.IsHuman ~= nil then
+            return Ownership.character_name(owner)
+        end
+        return nil
+    end)
+    if wearer ~= nil then return "carried by " .. wearer end
+    if container_name and hull_name then
+        return container_name .. " (" .. hull_name .. ")"
+    elseif container_name then
+        return container_name
+    elseif hull_name then
+        return hull_name
+    end
+    return "on floor"
+end
+
+function Ownership.collect_suits(items)
+    local suits = {}
+    local list = items
+    if list == nil and _G.Item ~= nil then
+        list = try_call(function() return _G.Item.ItemList end)
+    end
+    for _, item in ipairs(Ownership.to_array(list)) do
+        local removed = try_call(function() return item.Removed end) == true
+        if not removed and Ownership.is_diving_suit(item) then
+            suits[#suits + 1] = {
+                item = item,
+                id = try_call(function() return item.ID end),
+                name = Ownership.item_display_name(item),
+                owner = Ownership.get_suit_owner(item),
+                location = Ownership.suit_location_hint(item),
+            }
+        end
+    end
+    table.sort(suits, function(a, b)
+        local oa = Ownership.normalize_name(a.owner or "~")
+        local ob = Ownership.normalize_name(b.owner or "~")
+        if oa ~= ob then return oa < ob end
+        return (tonumber(a.id) or 0) < (tonumber(b.id) or 0)
+    end)
+    return suits
+end
+
+return Ownership

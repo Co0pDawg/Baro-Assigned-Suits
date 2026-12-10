@@ -1,0 +1,391 @@
+-- Chat commands (!assignsuit, !unassignsuit, !suits) and console command (assignedsuits) for AssignedSuits.
+
+local Commands = {}
+
+Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key>"
+    .. " | homelockers <on|off> | homes | tidy | reload | debug <on|off> | help]"
+
+local function try_call(fn, ...)
+    local ok, a = pcall(fn, ...)
+    if ok then return a end
+    return nil
+end
+
+local function trim(s)
+    if type(s) ~= "string" then return "" end
+    return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+function Commands.parse_chat_command(text)
+    if type(text) ~= "string" then return nil end
+    local s = trim(text)
+    if s == "" or string.sub(s, 1, 1) ~= "!" then return nil end
+
+    local verb, rest = string.match(s, "^!(%S+)%s*(.-)$")
+    if verb == nil then return nil end
+    verb = string.lower(verb)
+
+    if verb == "assignsuit" then
+        local arg = trim(rest)
+        return { cmd = "assignsuit", arg = (arg ~= "" and arg or nil) }
+    elseif verb == "unassignsuit" then
+        return { cmd = "unassignsuit" }
+    elseif verb == "suits" then
+        return { cmd = "suits" }
+    end
+    return nil
+end
+
+-- home_of(item), optional, returns the suit's home locker label or nil.
+function Commands.format_suits_list(suits, home_of)
+    suits = suits or {}
+    if #suits == 0 then
+        return { "No diving suits found." }
+    end
+    local lines = {}
+    local unassigned = 0
+    for _, s in ipairs(suits) do
+        if s.owner ~= nil then
+            local line = " - " .. s.name .. " -> " .. s.owner .. " [" .. (s.location or "unknown") .. "]"
+            local home = home_of ~= nil and try_call(home_of, s.item) or nil
+            if home ~= nil then line = line .. " home: " .. home end
+            lines[#lines + 1] = line
+        else
+            unassigned = unassigned + 1
+        end
+    end
+    if #lines == 0 then
+        lines[#lines + 1] = "No assigned diving suits."
+    end
+    lines[#lines + 1] = "Unassigned diving suits: " .. unassigned
+    return lines
+end
+
+function Commands.send_reply(client, text)
+    local msg = tostring(text or "")
+    if _G.SERVER and client ~= nil then
+        local ok = pcall(function()
+            _G.Game.Server.SendDirectChatMessage(msg, client, _G.ChatMessageType.Default)
+        end)
+        if ok then return end
+    end
+    if _G.CLIENT then
+        local is_sp = try_call(function() return _G.Game and _G.Game.IsSingleplayer end) == true
+        if is_sp then
+            local ok_sp = pcall(function()
+                local crew_mgr = _G.Game and _G.Game.GameSession and _G.Game.GameSession.CrewManager
+                if crew_mgr ~= nil and crew_mgr.AddSinglePlayerChatMessage ~= nil then
+                    crew_mgr.AddSinglePlayerChatMessage("AssignedSuits", msg, _G.ChatMessageType.Default, nil)
+                    return
+                end
+                error("no crew manager")
+            end)
+            if ok_sp then return end
+        else
+            local ok_mp = pcall(function()
+                local chat_box = _G.Game and _G.Game.ChatBox
+                if chat_box ~= nil and _G.ChatMessage ~= nil and _G.ChatMessage.Create ~= nil then
+                    local chat_msg = _G.ChatMessage.Create("AssignedSuits", msg, _G.ChatMessageType.Default, nil)
+                    chat_box.AddMessage(chat_msg)
+                    return
+                end
+                error("no mp chatbox")
+            end)
+            if ok_mp then return end
+        end
+        local ok_gui = pcall(function()
+            if _G.GUI ~= nil and _G.GUI.AddMessage ~= nil and _G.Color ~= nil then
+                _G.GUI.AddMessage(msg, _G.Color(255, 200, 100))
+                return
+            end
+            error("no gui")
+        end)
+        if ok_gui then return end
+    end
+    print("[AssignedSuits] " .. msg)
+end
+
+local function home_label_fn(AS)
+    if AS.HomeLocker == nil then return nil end
+    return AS.HomeLocker.home_label
+end
+
+local function resolve_suit_for_actor(actor_char, selected_slot, AS)
+    if AS.UI ~= nil then
+        return AS.UI.resolve_target_suit(actor_char, selected_slot, AS.Ownership)
+    end
+    if actor_char == nil then return nil, nil end
+    local focused = try_call(function() return actor_char.FocusedItem end)
+    if focused ~= nil and AS.Ownership.is_diving_suit(focused) then
+        return focused, "focused item"
+    end
+    local worn = try_call(function()
+        if actor_char.Inventory == nil or actor_char.Inventory.GetItemInLimbSlot == nil then return nil end
+        local slot_type = _G.InvSlotType and _G.InvSlotType.OuterClothes or "OuterClothes"
+        return actor_char.Inventory.GetItemInLimbSlot(slot_type)
+    end)
+    if worn ~= nil and AS.Ownership.is_diving_suit(worn) then
+        return worn, "worn suit"
+    end
+    return nil, nil
+end
+
+function Commands.execute_chat(parsed, actor_char, selected_slot, sender_client, AS, reply_fn)
+    local reply = reply_fn or function(txt) Commands.send_reply(sender_client, txt) end
+    if parsed == nil then return false end
+
+    if parsed.cmd == "suits" then
+        local suits = AS.Ownership.collect_suits()
+        for _, line in ipairs(Commands.format_suits_list(suits, home_label_fn(AS))) do
+            reply(line)
+        end
+        return true
+    end
+
+    local suit = resolve_suit_for_actor(actor_char, selected_slot, AS)
+    if suit == nil then
+        reply("No diving suit targeted. Hover a suit slot, look at a suit, or wear one.")
+        return true
+    end
+
+    local suit_name = AS.Ownership.item_display_name(suit)
+
+    if parsed.cmd == "unassignsuit" then
+        local allowed, reason = AS.Net.authorize(sender_client, suit, nil, AS.Ownership)
+        if not allowed then
+            reply(reason)
+            return true
+        end
+        local ok, prev, pending = AS.Net.clear_suit(suit, AS)
+        if not ok then
+            reply("Could not unassign " .. suit_name .. ": " .. tostring(prev))
+        elseif not pending then
+            if prev ~= nil then
+                reply("Unassigned " .. suit_name .. " (was " .. prev .. ").")
+            else
+                reply(suit_name .. " was already unassigned.")
+            end
+        end
+        return true
+    end
+
+    if parsed.cmd == "assignsuit" then
+        local owner_name
+        local arg = parsed.arg
+        if arg == nil or string.lower(arg) == "me" then
+            owner_name = AS.Ownership.character_name(actor_char)
+            if owner_name == nil then
+                reply("No active character found; specify a crew member name (!assignsuit <name>).")
+                return true
+            end
+        else
+            local crew = AS.Ownership.get_crew_list()
+            local match, status, extra = AS.Ownership.resolve_crew_member(arg, crew)
+            if match ~= nil then
+                owner_name = match.name
+            elseif status == "ambiguous" then
+                local names = {}
+                for _, m in ipairs(extra or {}) do names[#names + 1] = m.name end
+                reply("Ambiguous name '" .. arg .. "': " .. table.concat(names, ", "))
+                return true
+            else
+                reply("No living crew member matching '" .. arg .. "'.")
+                return true
+            end
+        end
+
+        local allowed, reason = AS.Net.authorize(sender_client, suit, owner_name, AS.Ownership)
+        if not allowed then
+            reply(reason)
+            return true
+        end
+        local ok, res, pending = AS.Net.assign_suit(suit, owner_name, AS)
+        if not ok then
+            reply("Could not assign " .. suit_name .. ": " .. tostring(res))
+        elseif not pending then
+            reply("Assigned " .. suit_name .. " to " .. tostring(res) .. ".")
+        end
+        return true
+    end
+
+    return false
+end
+
+function Commands.console(args, AS)
+    args = AS.Ownership.to_array(args)
+    local sub = string.lower(trim(tostring(args[1] or "list")))
+
+    if sub == "help" then
+        AS.log(Commands.USAGE)
+        AS.log("Chat commands: !assignsuit <name|me>, !unassignsuit, !suits")
+        return
+    elseif sub == "list" or sub == "status" then
+        AS.log("v" .. AS.VERSION .. " | hotkey=" .. tostring(AS.Config.hotkey)
+            .. " | suitUpHotkey=" .. tostring(AS.Config.suitUpHotkey)
+            .. " | botAI=" .. tostring(AS.Config.enableBotAI)
+            .. " | tooltip=" .. tostring(AS.Config.enableTooltip)
+            .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true))
+        local patch_list = {}
+        for k, v in pairs(AS.patches or {}) do
+            patch_list[#patch_list + 1] = k .. "=" .. tostring(v)
+        end
+        table.sort(patch_list)
+        if #patch_list > 0 then
+            AS.log("patches: " .. table.concat(patch_list, ", "))
+        end
+        for _, line in ipairs(Commands.format_suits_list(AS.Ownership.collect_suits(), home_label_fn(AS))) do
+            AS.log(line)
+        end
+        return
+    elseif sub == "assign" then
+        local rest = {}
+        for i = 2, #args do rest[#rest + 1] = tostring(args[i]) end
+        local target_name = trim(table.concat(rest, " "))
+        local controlled = try_call(function() return _G.Character and _G.Character.Controlled or nil end)
+        local slot = try_call(function() return _G.Inventory and _G.Inventory.SelectedSlot or nil end)
+        Commands.execute_chat(
+            { cmd = "assignsuit", arg = (target_name ~= "" and target_name or nil) },
+            controlled, slot, nil, AS,
+            function(line) AS.log(line) end
+        )
+        return
+    elseif sub == "unassign" then
+        local controlled = try_call(function() return _G.Character and _G.Character.Controlled or nil end)
+        local slot = try_call(function() return _G.Inventory and _G.Inventory.SelectedSlot or nil end)
+        Commands.execute_chat(
+            { cmd = "unassignsuit" },
+            controlled, slot, nil, AS,
+            function(line) AS.log(line) end
+        )
+        return
+    elseif sub == "suitup" then
+        if AS.SuitUp == nil then return end
+        local text = AS.SuitUp.request(AS)
+        AS.log(text or "Suit-up request sent; the server replies in chat.")
+        return
+    elseif sub == "hotkey" or sub == "suithotkey" then
+        local field = sub == "hotkey" and "hotkey" or "suitUpHotkey"
+        local example = sub == "hotkey" and "F7" or "F8"
+        local spec = trim(tostring(args[2] or ""))
+        if spec == "" then
+            AS.log("Current " .. field .. ": " .. tostring(AS.Config[field])
+                .. " (usage: assignedsuits " .. sub .. " " .. example .. ")")
+            return
+        end
+        if AS.UI ~= nil and AS.UI.parse_hotkey(spec) == nil then
+            AS.log("Invalid hotkey '" .. spec .. "'. Example: " .. example .. ", Ctrl+Shift+U, Alt+K.")
+            return
+        end
+        AS.Config[field] = spec
+        AS.save_config()
+        AS.log((sub == "hotkey" and "Hotkey" or "Suit-up hotkey") .. " set to " .. spec .. " and saved.")
+        return
+    elseif sub == "homes" or sub == "tidy" then
+        if AS.HomeLocker == nil then
+            AS.log("Home lockers are not loaded.")
+            return
+        end
+        local ok, lines = pcall(sub == "tidy" and AS.HomeLocker.tidy or AS.HomeLocker.report)
+        if not ok then
+            AS.log("Could not run assignedsuits " .. sub .. ": " .. tostring(lines))
+            return
+        end
+        for _, line in ipairs(lines) do AS.log(line) end
+        return
+    elseif sub == "homelockers" then
+        local arg = string.lower(trim(tostring(args[2] or "")))
+        local value
+        if arg == "on" or arg == "true" then
+            value = true
+        elseif arg == "off" or arg == "false" then
+            value = false
+        else
+            AS.log("homeLockers = " .. tostring(AS.Config.homeLockers == true)
+                .. " (usage: assignedsuits homelockers on|off)")
+            return
+        end
+        AS.Config.homeLockers = value
+        AS.save_config()
+        AS.log("homeLockers = " .. tostring(value) .. " (saved). In multiplayer the server's config decides.")
+        return
+    elseif sub == "reload" then
+        AS.load_config()
+        AS.log("Reloaded config from " .. tostring(AS.config_path()))
+        return
+    elseif sub == "debug" then
+        local arg = string.lower(trim(tostring(args[2] or "")))
+        if arg == "on" or arg == "true" then
+            AS.Config.debug = true
+        elseif arg == "off" or arg == "false" then
+            AS.Config.debug = false
+        else
+            AS.Config.debug = AS.Config.debug ~= true
+        end
+        AS.save_config()
+        AS.log("debug = " .. tostring(AS.Config.debug))
+        return
+    end
+
+    AS.log("Unknown subcommand '" .. sub .. "'. " .. Commands.USAGE)
+end
+
+function Commands.install(AS, authoritative, client)
+    if authoritative then
+        Hook.Add("chatMessage", "AssignedSuits.chatMessage", function(message_text, sender)
+            local parsed = Commands.parse_chat_command(message_text)
+            if parsed == nil then return end
+
+            local actor = nil
+            local slot = nil
+            if _G.SERVER and sender ~= nil then
+                actor = try_call(function() return sender.Character end)
+            elseif _G.CLIENT then
+                actor = try_call(function() return _G.Character.Controlled end)
+                slot = try_call(function() return _G.Inventory.SelectedSlot end)
+            end
+
+            local ok, err = pcall(Commands.execute_chat, parsed, actor, slot, sender, AS)
+            if not ok then
+                AS.log("chat command error: " .. tostring(err))
+            end
+            return true
+        end)
+    elseif client and _G.Game.IsMultiplayer then
+        -- Intercept locally on MP clients so hovered inventory slots (Inventory.SelectedSlot) work
+        -- cleanly via NET_ASSIGN_REQ without spamming multiplayer chat.
+        local ok, err = pcall(function()
+            Hook.Patch(
+                "AssignedSuits.SendChatMessage",
+                "Barotrauma.Networking.GameClient",
+                "SendChatMessage",
+                { "System.String", "Barotrauma.Networking.ChatMessageType" },
+                function(_, ptable)
+                    local text = ptable["message"]
+                    local parsed = Commands.parse_chat_command(text)
+                    if parsed == nil then return end
+
+                    local actor = try_call(function() return _G.Character.Controlled end)
+                    local slot = try_call(function() return _G.Inventory.SelectedSlot end)
+                    local exec_ok, exec_err = pcall(Commands.execute_chat, parsed, actor, slot, nil, AS)
+                    if not exec_ok then
+                        AS.log("client chat command error: " .. tostring(exec_err))
+                    end
+                    ptable.PreventExecution = true
+                end,
+                Hook.HookMethodType.Before
+            )
+        end)
+        AS.patches["ClientSendChat"] = ok and "on" or ("FAILED: " .. tostring(err))
+    end
+
+    local ok, err = pcall(function()
+        _G.Game.AddCommand("assignedsuits", Commands.USAGE, function(args)
+            Commands.console(args, AS)
+        end)
+    end)
+    if not ok then
+        AS.log("could not register assignedsuits console command: " .. tostring(err))
+    end
+end
+
+return Commands
