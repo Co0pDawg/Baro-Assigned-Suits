@@ -39,7 +39,7 @@ Chat commands act on the hovered, looked-at or worn suit:
 - `!suits`: lists the assigned suits and counts the unassigned ones. With a home locker, a suit's line ends in `home: <locker> (<room>)`.
 
 Console (**F3**): `assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key> | homelockers <on|off> | homes | tidy | reset [homes|assignments] | reload | debug <on|off> | help]`. `assignedsuits suitup` does the same as F8. `assignedsuits help` lists every subcommand with a one-line description, and **Tab** completes the subcommand (and `on`, `off`, `homes` or `assignments` as the second word).
-`assignedsuits reset` unassigns every suit, worn and carried ones too, and clears every home locker, with no confirmation; `reset assignments` only unassigns and `reset homes` only clears the homes. It works on the server or in singleplayer. Suits get a home again when you assign them in a locker or put them in one by hand.
+`assignedsuits reset` unassigns every suit, worn and carried ones too, and clears every home locker, with no confirmation; `reset assignments` only unassigns and `reset homes` only clears the homes. It works on the server or in singleplayer, and reaches only the suits and lockers that are loaded, the subs in the current round: between rounds it finds nothing. Suits get a home again when you assign them in a locker or put them in one by hand.
 `assignedsuits` on its own shows the version, the settings, the state of each game patch and the assigned suits (with each suit's home locker and room, on the server or in singleplayer). The server console has admin rights.
 
 ## Configuration

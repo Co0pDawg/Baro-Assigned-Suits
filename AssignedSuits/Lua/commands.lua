@@ -16,7 +16,8 @@ Commands.DESCRIPTIONS = {
     { "homelockers <on|off>", "turn home lockers on or off: bots put an assigned suit back in its own locker" },
     { "homes", "list the suit lockers, the suits that call each one home and any mix-ups" },
     { "tidy", "put misplaced suits back in their home lockers at once" },
-    { "reset [homes|assignments]", "unassign every suit and clear every home; add homes or assignments to do one" },
+    { "reset [homes|assignments]",
+        "unassign every suit and clear every home on the loaded subs; add homes or assignments to do only that" },
     { "reload", "reload the settings from AssignedSuits.json" },
     { "debug <on|off>", "turn the extra logging on or off" },
     { "help", "show this list" },
@@ -267,6 +268,8 @@ local function unassign_all(AS)
         if suit.owner ~= nil then
             if AS.Ownership.clear_suit_owner(suit.item) then
                 cleared = cleared + 1
+                -- As a single unassign does (Net.apply_local_assignment): an open tooltip drops the old owner.
+                if AS.Net ~= nil and AS.Net.invalidate_item_ui ~= nil then AS.Net.invalidate_item_ui(suit.item) end
             else
                 failed = failed + 1
             end

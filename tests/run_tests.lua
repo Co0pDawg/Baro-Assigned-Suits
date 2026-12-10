@@ -3574,8 +3574,8 @@ local function reset_world()
         HomeLocker.set_home(w.homed[i], i == 10 and cabinet or lockers[(i - 1) % 6 + 1])
         place(w.homed[i], i > 2 and lockers[(i - 1) % 6 + 1] or nil)
     end
-    w.homed[1].ParentInventory = { Owner = "a character" } -- worn
-    w.homed[2].ParentInventory = { Owner = "another character" } -- carried
+    w.homed[1].ParentInventory = { Owner = make_char({ name = "Crew 1" }) } -- worn by its owner
+    w.homed[2].ParentInventory = { Owner = make_char({ name = "Crew 5", is_bot = false }) } -- carried by another
     for i = 1, 2 do
         w.homeless[i] = home_suit("Homeless " .. i, "Crew " .. (10 + i))
         w.spares[i] = home_suit("Spare " .. i)
@@ -3583,14 +3583,24 @@ local function reset_world()
         HomeLocker.set_home(w.kept[i], lockers[i])
         Ownership.clear_suit_owner(w.kept[i])
     end
+    -- Tags as a save or another tool may spell them: the game matches tags case-insensitively.
+    local token = HomeLocker.get_token(w.kept[2])
+    Ownership.remove_tag(w.kept[2], HomeLocker.SUIT_PREFIX .. token)
+    Ownership.add_tag(w.kept[2], "SUITHOMEID:" .. string.upper(token))
+    Ownership.remove_tag(stale, HomeLocker.LOCKER_PREFIX .. "0badf00d")
+    Ownership.add_tag(stale, "SuitHome:0BADF00D")
     for _, list in ipairs({ w.homed, w.homeless, w.spares, w.kept }) do
         for _, suit in ipairs(list) do w.all[#w.all + 1] = suit end
     end
     _G.Item.ItemList = w.all
-    AS.Net = { broadcast_all = function(env)
-        assert_eq(env, AS, "broadcast with the mod's table")
-        w.broadcasts = w.broadcasts + 1
-    end }
+    w.refreshed = {}
+    AS.Net = {
+        broadcast_all = function(env)
+            assert_eq(env, AS, "broadcast with the mod's table")
+            w.broadcasts = w.broadcasts + 1
+        end,
+        invalidate_item_ui = function(item) w.refreshed[#w.refreshed + 1] = item end,
+    }
     return w
 end
 
@@ -3619,9 +3629,18 @@ test("reset: unassigns every suit (worn and carried too) and clears every home, 
     assert_eq(owners_left(w), 12, "control: twelve assigned suits")
     assert_eq(home_tags_left(w), 20, "control: twelve suits, six lockers and two cabinets carry home tags")
     assert_eq(HomeLocker.find_home(w.homed[10]), w.cabinet, "control: a plain cabinet is a home")
+    local held = {}
+    for _, entry in ipairs(Ownership.collect_suits()) do
+        if entry.item == w.homed[1] or entry.item == w.homed[2] then held[#held + 1] = entry.location end
+    end
+    table.sort(held)
+    assert_list(held, { "carried by Crew 1", "carried by Crew 5" }, "control: one suit worn, one carried")
     Commands.console({ "reset" }, w.AS)
     assert_list(w.AS.logs, { "Reset: unassigned 12 suits, cleared 12 homes.", RESET_HINT })
     assert_eq(owners_left(w), 0, "no owner left, worn and carried suits included")
+    assert_nil(Ownership.get_suit_owner(w.homed[1]), "the worn suit")
+    assert_nil(Ownership.get_suit_owner(w.homed[2]), "the carried suit")
+    assert_eq(#w.refreshed, 12, "each unassigned suit's tooltip is refreshed, as a single unassign does")
     assert_eq(home_tags_left(w), 0, "no suithome or suithomeid tag left on any container or item")
     assert_nil(HomeLocker.get_token(w.kept[1]), "an unassigned suit that kept a home loses it")
     assert_eq(w.broadcasts, 1, "clients get the new list once")
@@ -3753,6 +3772,33 @@ test("reset: a failing part is reported on its own line and the other part still
     w.AS.Net = { broadcast_all = function() error("no network") end }
     Commands.console({ "reset" }, w.AS)
     assert_list(w.AS.logs, { "Reset: unassigned 12 suits, cleared 12 homes.", RESET_HINT })
+end)
+
+test("reset: suits whose owner could not be cleared are counted on their own line, not as unassigned", function()
+    -- A world where clear_suit_owner fails for the suits pick(w) names.
+    local function stuck_world(pick)
+        local w = reset_world()
+        local stuck = {}
+        for _, suit in ipairs(pick(w)) do stuck[suit] = true end
+        w.AS.Ownership = setmetatable({ clear_suit_owner = function(item)
+            if stuck[item] then return false, "could not remove ownership tag" end
+            return Ownership.clear_suit_owner(item)
+        end }, { __index = Ownership })
+        return w
+    end
+    local w = stuck_world(function(world) return { world.homed[3] } end)
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs,
+        { "Reset: unassigned 11 suits, cleared 12 homes.", "Could not unassign 1 suit.", RESET_HINT })
+    assert_eq(owners_left(w), 1)
+    assert_eq(Ownership.get_suit_owner(w.homed[3]), "Crew 3")
+    assert_eq(#w.refreshed, 11, "only the cleared suits are refreshed")
+    assert_eq(w.broadcasts, 1)
+
+    w = stuck_world(function(world) return { world.homed[4], world.homeless[1] } end)
+    Commands.console({ "reset", "assignments" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 10 suits.", "Could not unassign 2 suits." })
+    assert_eq(owners_left(w), 2)
 end)
 
 test("reset homes: the reserved-home cache and a pending auto-tidy are dropped at once", function()
