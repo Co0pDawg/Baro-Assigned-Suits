@@ -16,8 +16,8 @@ SuitUp.NET_REQ = "AssignedSuits.SuitUpReq"
 SuitUp.REFUSE = "Only the captain or an admin can order everyone to suit up."
 SuitUp.OFF_TEXT = "Suit-up is off after an error; type assignedsuits in the console for details."
 
--- Set when the suit-up feature failed (setup or runtime). The tier-gate AI is unaffected. Scooter stripping keeps
--- running for orders already given, unless the stripping itself failed (strip_broken).
+-- Set when the suit-up feature failed (setup or runtime). The tier-gate AI is unaffected. Tank and scooter stripping
+-- keeps running for orders already given, unless the stripping itself failed (strip_broken).
 SuitUp.disabled = false
 SuitUp.strip_broken = false
 
@@ -234,7 +234,7 @@ function SuitUp.strip_scooter(get_items, ownership)
     return #scooters
 end
 
--- Dismisses every mod suit-up order (used when scooter stripping breaks, so no bot goes for a scooter).
+-- Dismisses every mod suit-up order (used when tank and scooter stripping breaks, so no bot goes for either).
 local function dismiss_all(AS)
     for _, bot in ipairs(SuitUp.eligible_bots(AS)) do
         local state, order = SuitUp.order_state(bot, AS.Ownership)

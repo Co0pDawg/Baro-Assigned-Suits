@@ -210,7 +210,8 @@ UI.SUIT_SEPARATOR = " — " -- an em dash
 
 -- restrict_to: on a multiplayer client without admin or captain rights, the player's own character name.
 -- The picker then lists only that character, and Unassign is offered only for the player's own suit.
--- The server enforces the same rule (Net.check_permission); this only hides choices it would refuse.
+-- The server enforces the full rule (Net.check_permission, including the one-suit cap); the picker hides only the
+-- choices it would always refuse.
 -- suits_by_owner (from UI.suits_by_owner): when given, each label ends with the member's suits.
 function UI.build_picker_entries(suit, crew_list, ownership, restrict_to, suits_by_owner)
     ownership = ownership or get_ownership()

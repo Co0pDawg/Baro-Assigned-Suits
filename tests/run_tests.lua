@@ -44,6 +44,8 @@ local function reset_globals()
     HomeLocker.authoritative = false
     HomeLocker.path_broken = false
     HomeLocker.reserve_off = false
+    HomeLocker.auto_tidy_broken = false
+    HomeLocker.cancel_tidy()
     HomeLocker.clock = REAL_CLOCK
     UI.picker_frame = nil
     UI.picker_suit = nil
@@ -1003,8 +1005,16 @@ test("server NET_ASSIGN_REQ handler enforces the permission matrix", function()
     assert_eq(Net.handle_assign_request(w.bob, w.artie_suit, false, "Bob", AS), Net.REFUSE_ASSIGN)
     assert_eq(Net.handle_assign_request(w.bob, w.artie_suit, true, "", AS), Net.REFUSE_UNASSIGN)
     assert_eq(Ownership.get_suit_owner(w.artie_suit), BOT_NAME)
+    -- Bob holds one suit: a second unassigned one is refused (the handler counts every item; no items argument)
+    local second_suit = make_suit("Second Suit")
+    _G.Item.ItemList[#_G.Item.ItemList + 1] = second_suit
+    assert_eq(Net.handle_assign_request(w.bob, second_suit, false, "Bob", AS), Net.REFUSE_LIMIT)
+    assert_nil(Ownership.get_suit_owner(second_suit))
     -- Bob may clear his own suit
     assert_contains(Net.handle_assign_request(w.bob, w.free_suit, true, "", AS), "Unassigned Free Suit (was Bob)")
+    -- ... and then claim the second one, and give it back
+    assert_contains(Net.handle_assign_request(w.bob, second_suit, false, "Bob", AS), "Assigned Second Suit to Bob")
+    assert_contains(Net.handle_assign_request(w.bob, second_suit, true, "", AS), "Unassigned Second Suit (was Bob)")
     -- a dead client without rights is refused
     assert_contains(Net.handle_assign_request(w.dead, w.free_suit, false, "Ghost", AS), "living character")
     -- the captain and an admin may assign to anyone and clear anyone's suit
@@ -1049,6 +1059,20 @@ test("server chatMessage hook enforces the permission matrix (no bypass through 
     assert_nil(Ownership.get_suit_owner(w.free_suit))
     chat("!assignsuit me", w.bob)
     assert_eq(Ownership.get_suit_owner(w.free_suit), "Bob")
+
+    -- Bob holds one suit: claiming a second through !assignsuit me is refused, until he unassigns the first
+    local second_suit = make_suit("Second Suit")
+    _G.Item.ItemList[#_G.Item.ItemList + 1] = second_suit
+    w.bob_char.FocusedItem = second_suit
+    chat("!assignsuit me", w.bob)
+    assert_eq(replies[#replies].text, Net.REFUSE_LIMIT)
+    assert_nil(Ownership.get_suit_owner(second_suit))
+    w.bob_char.FocusedItem = w.free_suit
+    chat("!unassignsuit", w.bob)
+    assert_nil(Ownership.get_suit_owner(w.free_suit))
+    w.bob_char.FocusedItem = second_suit
+    chat("!assignsuit me", w.bob)
+    assert_eq(Ownership.get_suit_owner(second_suit), "Bob")
 
     -- an admin may hand Bob's suit to Artie
     local admin_char = w.admin.Character
@@ -1920,6 +1944,49 @@ local function run_find(hook, character, suit, ignored, vanilla_pick)
     return writes, values, result
 end
 
+-- Gives a locker a game-like inventory of `capacity` slots holding the Item.ItemList items whose Container it is.
+-- TryPutItem takes an item only into a free slot, and only with no user (tidy must never pass one).
+local function slotted(locker, capacity)
+    local inventory = locker.OwnInventory
+    inventory.Capacity = capacity or 1
+    local function held()
+        local out = {}
+        for _, item in ipairs(Ownership.to_array(_G.Item.ItemList)) do
+            if item.Container == locker then out[#out + 1] = item end
+        end
+        return out
+    end
+    inventory.GetItemAt = function(index) return held()[index + 1] end
+    inventory.TryPutItem = function(item, user)
+        if user ~= nil then error("tidy must put with no user") end
+        if #held() >= inventory.Capacity then return false end
+        item.Container, item.ParentInventory = locker, inventory
+        return true
+    end
+    return locker
+end
+
+-- A suit tidy can take out of a locker: Drop(nil) leaves it on the floor and counts in drops.n.
+local function movable(suit, drops)
+    suit.Drop = function(user)
+        if user ~= nil then error("Drop takes no user here") end
+        drops.n = drops.n + 1
+        suit.Container, suit.ParentInventory = nil, nil
+    end
+    return suit
+end
+
+local function place(suit, locker)
+    suit.Container, suit.ParentInventory = locker, locker and locker.OwnInventory or nil
+end
+
+local function auto_tidy_hook(hook, event)
+    for _, add in ipairs(hook.adds) do
+        if add.event == event then return add.fn end
+    end
+    return nil
+end
+
 test("home token: 8 lowercase hex chars, created once and kept", function()
     make_env({}, {})
     local suit = home_suit("suit", BOT_NAME)
@@ -2196,8 +2263,8 @@ test("status shows homeLockers and the patch state; list and !suits show each as
 end)
 
 test("console: assignedsuits homes numbers the lockers and marks shared homes, misplaced and homeless suits", function()
-    local a = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side")
-    local b = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side")
+    local a = slotted(make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side"), 1)
+    local b = slotted(make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side"), 1)
     a.ID, b.ID = 10, 20
     local AS = home_world({ b, a }, { home_bot() })
     local first = home_suit("Combat Diving Suit", BOT_NAME)
@@ -2215,7 +2282,7 @@ test("console: assignedsuits homes numbers the lockers and marks shared homes, m
     assert_contains(all, "Locker 2: Diving Suit Locker (Mid aft side), 1 slot\n")
     assert_contains(all, "PROBLEM: 2 assigned suits share 1 slot")
     assert_contains(all, "holds now: Combat Diving Suit -> " .. BOT_NAME .. "  <-- its home is Locker 1")
-    assert_contains(all, "holds now: Spare Suit -> unassigned  <-- no home of its own")
+    assert_contains(all, "holds now: Spare Suit -> unassigned  <-- in the way: this locker's own suits need the slot")
     assert_contains(all, "No home yet: PUCS -> Avril")
     assert_contains(all, "4 things to sort out")
 
@@ -2237,39 +2304,22 @@ test("console: assignedsuits homes numbers the lockers and marks shared homes, m
     assert_contains(Commands.USAGE, "| homes |")
 end)
 
-test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts suits with no claim", function()
-    local a = make_locker("Locker", SUIT_LOCKER_TAGS, "Mid")
-    local b = make_locker("Locker", SUIT_LOCKER_TAGS, "Mid")
-    local c = make_locker("Locker", SUIT_LOCKER_TAGS, "Aft")
+test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts suits in the way", function()
+    local a = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local b = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local c = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
     a.ID, b.ID, c.ID = 10, 20, 30
-    local AS = home_world({ a, b, c }, { home_bot() })
-    local drops = 0
-    local function movable(suit)
-        suit.Submarine = MAIN_SUB
-        suit.Drop = function() drops = drops + 1; suit.Container = nil; suit.ParentInventory = nil end
-        return suit
-    end
-    for _, locker in ipairs({ a, b, c }) do
-        locker.OwnInventory.TryPutItem = function(item)
-            for _, other in ipairs(_G.Item.ItemList) do
-                if other.Container == locker then return false end
-            end
-            item.Container, item.ParentInventory = locker, locker.OwnInventory
-            return true
-        end
-    end
-    local function place(suit, locker)
-        suit.Container, suit.ParentInventory = locker, locker and locker.OwnInventory or nil
-    end
-    local first = movable(home_suit("Suit One", BOT_NAME))
-    local second = movable(home_suit("Suit Two", OTHER_NAME))
-    local spare = movable(home_suit("Spare"))
-    local worn = movable(home_suit("Worn", "Avril"))
+    local AS, hook = home_world({ a, b, c }, { home_bot() })
+    local drops = { n = 0 }
+    local first = movable(home_suit("Suit One", BOT_NAME), drops)
+    local second = movable(home_suit("Suit Two", OTHER_NAME), drops)
+    local spare = movable(home_suit("Spare"), drops)
+    local worn = movable(home_suit("Worn", "Avril"), drops)
     _G.Item.ItemList = { first, second, spare, worn }
     HomeLocker.set_home(first, a)
     HomeLocker.set_home(second, b)
     HomeLocker.set_home(worn, c)
-    -- One and Two sit in each other's homes; Worn is on its owner, and the spare sits in Worn's home.
+    -- One and Two sit in each other's one-slot homes; Worn is on its owner, and the spare fills Worn's home.
     place(first, b)
     place(second, a)
     place(spare, c)
@@ -2279,7 +2329,7 @@ test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts 
     assert_eq(second.Container, b, "swapped home")
     assert_nil(spare.Container, "no locker without a claim is left, so the spare stays on the floor")
     assert_eq(worn.ParentInventory.Owner, "a character", "worn suits are left alone")
-    assert_eq(drops, 3)
+    assert_eq(drops.n, 3)
     local all = table.concat(AS.logs, "\n")
     assert_contains(all, "Suit One -> " .. BOT_NAME .. ": Locker 2 to its home, Locker 1")
     assert_contains(all, "Spare -> unassigned: Locker 3 to the floor")
@@ -2290,23 +2340,264 @@ test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts 
     place(first, nil)
     Commands.console({ "tidy" }, AS)
     assert_eq(first.Container, a)
+    assert_contains(AS.logs[1], "Suit One -> " .. BOT_NAME .. ": the floor to its home, Locker 1")
     AS.logs = {}
-    spare.Submarine = nil
     Commands.console({ "tidy" }, AS)
     assert_contains(AS.logs[1], "Nothing to tidy")
 
-    -- Two assigned suits sharing a one-slot home: the second can't go home and says why.
+    -- Two assigned suits sharing a one-slot home: the second can't go home, so it is not touched, and says why.
     AS.logs = {}
+    drops.n = 0
     Ownership.add_tag(a, HomeLocker.LOCKER_PREFIX .. HomeLocker.get_token(second))
     Ownership.remove_tag(b, HomeLocker.LOCKER_PREFIX .. HomeLocker.get_token(second))
     Commands.console({ "tidy" }, AS)
-    assert_eq(second.Container, b, "moved to a locker that is nobody's home")
-    assert_contains(table.concat(AS.logs, "\n"), "is full)")
-    assert_contains(table.concat(AS.logs, "\n"), "1 could not go home")
+    assert_eq(drops.n, 0, "a suit that can't go home is not taken out")
+    assert_eq(second.Container, b, "and stays where it is")
+    all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Suit Two -> " .. OTHER_NAME .. ": stays in Locker 2 (its home, Locker 1, is full)")
+    assert_contains(all, "Tidied 0 suits; 1 could not go home (run assignedsuits homes).")
+    assert_true(string.find(all, "Locker 2 to Locker 2", 1, true) == nil, "never a move to where it is")
+    local _, moved = HomeLocker.tidy()
+    assert_eq(moved, 0, "tidy reports no suit moved")
+    -- Auto-tidy on the same mix-up: no print, run after run.
+    local now = 0
+    HomeLocker.clock = function() return now end
+    HomeLocker.schedule_tidy(AS)
+    AS.logs = {}
+    for _ = 1, 2 do
+        now = now + HomeLocker.AUTO_TIDY_INTERVAL
+        auto_tidy_hook(hook, "think")()
+    end
+    assert_eq(#AS.logs, 0, "auto-tidy prints nothing when nothing moved")
+    assert_eq(drops.n, 0)
 
     HomeLocker.authoritative = false
     assert_contains(HomeLocker.tidy()[1], "only works on the server")
     assert_contains(Commands.USAGE, "| tidy |")
+end)
+
+test("tidy plans to a fixed point: a suit whose home won't empty blocks the suit waiting for its locker", function()
+    -- P (home A) sits in B; Q (home C) sits in A; C is a one-slot home shared with R, which is in it. Q can't go,
+    -- so A never empties, so P can't go either: nothing is taken out.
+    local a = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local b = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local c = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    a.ID, b.ID, c.ID = 10, 20, 30
+    local AS = home_world({ a, b, c }, { home_bot() })
+    local drops = { n = 0 }
+    local p = movable(home_suit("Suit P", BOT_NAME), drops)
+    local q = movable(home_suit("Suit Q", OTHER_NAME), drops)
+    local r = movable(home_suit("Suit R", "Avril"), drops)
+    _G.Item.ItemList = { p, q, r }
+    HomeLocker.set_home(p, a)
+    HomeLocker.set_home(q, c)
+    HomeLocker.set_home(r, c)
+    place(p, b)
+    place(q, a)
+    place(r, c)
+    Commands.console({ "tidy" }, AS)
+    assert_eq(drops.n, 0, "no suit is taken out")
+    assert_eq(p.Container, b)
+    assert_eq(q.Container, a)
+    local all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Suit P -> " .. BOT_NAME .. ": stays in Locker 2 (its home, Locker 1, is full)")
+    assert_contains(all, "Suit Q -> " .. OTHER_NAME .. ": stays in Locker 1 (its home, Locker 3, is full)")
+    assert_contains(all, "Tidied 0 suits; 2 could not go home")
+end)
+
+-- A five-slot legacy home (D) of two assigned suits, a one-slot home (E) of an assigned suit that also kept the home
+-- of a since-unassigned suit, a claim-free locker (F), and a locker on another sub with no homes (Far).
+local function mixed_world()
+    local d = slotted(make_locker("Diving Suit Locker", LEGACY_LOCKER_TAGS, "Cargo"), 5)
+    local e = slotted(make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Airlock"), 1)
+    local f = slotted(make_locker("Spare Locker", SUIT_LOCKER_TAGS, "Engine"), 1)
+    local far = slotted(make_locker("Far Locker", SUIT_LOCKER_TAGS, "Shuttle"), 1)
+    far.Submarine = make_sub("Shuttle")
+    far.ID, d.ID, e.ID, f.ID = 20, 30, 40, 50
+    local AS, hook = home_world({ far, d, e, f }, { home_bot() })
+    local w = { AS = AS, hook = hook, d = d, e = e, f = f, far = far, drops = { n = 0 } }
+    w.one = movable(home_suit("Suit One", BOT_NAME), w.drops)
+    w.two = movable(home_suit("Suit Two", OTHER_NAME), w.drops)
+    w.old = movable(home_suit("Old Suit", "Avril"), w.drops)
+    w.three = movable(home_suit("Suit Three", "Avril"), w.drops)
+    w.spares = {}
+    for i = 1, 4 do w.spares[i] = movable(home_suit("Spare " .. i), w.drops) end
+    _G.Item.ItemList = { w.one, w.two, w.old, w.three, w.spares[1], w.spares[2], w.spares[3], w.spares[4] }
+    HomeLocker.set_home(w.one, d)
+    HomeLocker.set_home(w.two, d)
+    HomeLocker.set_home(w.old, e)
+    HomeLocker.set_home(w.three, e)
+    Ownership.clear_suit_owner(w.old) -- unassigned since, but it kept its home tags
+    w.one.ParentInventory = { Owner = "a character" } -- worn: away from D
+    place(w.two, d)
+    for i = 1, 3 do place(w.spares[i], d) end -- D: Two and three spares, one slot free for One
+    place(w.three, e)
+    place(w.old, f) -- the stale-home suit sits outside its old home
+    return w
+end
+
+test("homes: five-slot home, the held-slots rule, the claim rule, and only lockers on a home's sub", function()
+    local w = mixed_world()
+    Commands.console({ "homes" }, w.AS)
+    local all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "Locker 1: Diving Suit Locker (Cargo), 5 slots\n")
+    assert_contains(all, "Locker 2: Diving Suit Locker (Airlock), 1 slot\n")
+    assert_contains(all, "Locker 3: Spare Locker (Engine), 1 slot\n", "a claim-free locker on a home's sub is listed")
+    assert_true(string.find(all, "Far Locker", 1, true) == nil, "a locker on a sub with no home is not listed")
+    assert_true(string.find(all, "PROBLEM", 1, true) == nil, "two assigned suits in five slots are no problem")
+    assert_contains(all, "holds now: Spare 1 -> unassigned\n", "spares in a free slot's presence stay unmarked")
+    assert_contains(all, "holds now: Old Suit -> unassigned\n", "no claim: no 'its home is' mark")
+    assert_contains(all, "No mix-ups found.")
+
+    -- A fourth spare fills D's last slot, which One needs: the lowest-ID spare is in the way, the others aren't.
+    w.AS.logs = {}
+    place(w.spares[4], w.d)
+    Commands.console({ "homes" }, w.AS)
+    all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "holds now: Spare 1 -> unassigned  <-- in the way: this locker's own suits need the slot")
+    assert_contains(all, "holds now: Spare 2 -> unassigned\n")
+    assert_contains(all, "1 things to sort out")
+
+    -- The stale-home suit in its old home, which Three (away) needs: marked like any no-claim suit.
+    w.AS.logs = {}
+    place(w.spares[4], nil)
+    w.three.ParentInventory, w.three.Container = { Owner = "a character" }, nil
+    place(w.old, w.e)
+    Commands.console({ "homes" }, w.AS)
+    all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "holds now: Old Suit -> unassigned  <-- in the way: this locker's own suits need the slot")
+    assert_contains(all, "1 things to sort out")
+end)
+
+test("tidy: spares in a multi-slot home's free slots stay; only the excess, and a stale-home suit in the way, go",
+    function()
+    local w = mixed_world()
+    Commands.console({ "tidy" }, w.AS)
+    assert_contains(w.AS.logs[1], "Nothing to tidy", "one free slot for one suit away: the spares stay")
+    assert_eq(w.old.Container, w.f, "an unassigned suit outside its old home is left alone")
+
+    w.AS.logs = {}
+    place(w.spares[4], w.d)
+    Commands.console({ "tidy" }, w.AS)
+    assert_nil(w.spares[1].Container, "the lowest-ID spare leaves D ...")
+    assert_eq(w.drops.n, 1, "... and only it")
+    assert_eq(w.spares[2].Container, w.d)
+    assert_eq(w.spares[4].Container, w.d)
+    assert_contains(table.concat(w.AS.logs, "\n"), "Spare 1 -> unassigned: Locker 1 to the floor")
+
+    -- The stale-home suit in its old one-slot home while Three, its owner now, is away: evicted to F.
+    w.AS.logs = {}
+    w.three.ParentInventory, w.three.Container = { Owner = "a character" }, nil
+    place(w.old, w.e)
+    Commands.console({ "tidy" }, w.AS)
+    assert_eq(w.old.Container, w.f)
+    local all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "Old Suit -> unassigned: Locker 2 to Locker 3")
+    assert_contains(all, "Tidied 1 suit.")
+end)
+
+test("tidy never moves a suit between subs; an eviction picks a claim-free locker on the same sub only", function()
+    local other_sub = make_sub("Shuttle")
+    local home = slotted(make_locker("Home", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local home2 = slotted(make_locker("Home Two", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local over_there = slotted(make_locker("Free", SUIT_LOCKER_TAGS, "Shuttle bay"), 1)
+    local far_home = slotted(make_locker("Far Home", SUIT_LOCKER_TAGS, "Shuttle bay"), 1)
+    local lone = slotted(make_locker("Lone", SUIT_LOCKER_TAGS, "Wreck"), 1)
+    over_there.Submarine, far_home.Submarine = other_sub, other_sub
+    lone.Submarine = make_sub("Wreck")
+    lone.ID, home.ID, home2.ID, over_there.ID, far_home.ID = 10, 20, 25, 30, 40
+    local containers = { lone, home, home2, over_there, far_home }
+    local AS = home_world(containers, { home_bot() })
+    local drops = { n = 0 }
+    local worn = movable(home_suit("Worn", BOT_NAME), drops)
+    local far_suit = movable(home_suit("Far Suit", "Avril"), drops)
+    local loose_other = movable(home_suit("Loose Other", OTHER_NAME), drops)
+    local loose_nil = movable(home_suit("Loose Nil", OTHER_NAME), drops)
+    local spare = movable(home_suit("Spare"), drops)
+    _G.Item.ItemList = { worn, far_suit, loose_other, loose_nil, spare }
+    HomeLocker.set_home(worn, home)
+    HomeLocker.set_home(far_suit, far_home)
+    HomeLocker.set_home(loose_other, home2)
+    HomeLocker.set_home(loose_nil, home2)
+    worn.ParentInventory = { Owner = "a character" }
+    far_suit.ParentInventory = { Owner = "another character" }
+    loose_other.Submarine = other_sub -- loose, on another sub than its home
+    loose_nil.Submarine = nil -- loose, outside any sub
+    place(spare, home)
+    Commands.console({ "tidy" }, AS)
+    assert_nil(spare.Container, "the claim-free locker is on another sub, so the spare is dropped where it is")
+    assert_nil(loose_other.Container, "a claimed suit on another sub stays put")
+    assert_nil(loose_nil.Container, "a claimed suit with no sub stays put")
+    assert_eq(drops.n, 1)
+    local tidy_lines = table.concat(AS.logs, "\n")
+    assert_contains(tidy_lines, "Spare -> unassigned: Locker 1 to the floor")
+    assert_contains(tidy_lines, "Tidied 1 suit.")
+    -- homes numbers the lockers the same way (Lone, on a sub with no home, is not listed by either).
+    AS.logs = {}
+    Commands.console({ "homes" }, AS)
+    local report = table.concat(AS.logs, "\n")
+    assert_contains(report, "Locker 1: Home (Mid), 1 slot")
+    assert_contains(report, "Locker 3: Free (Shuttle bay), 1 slot")
+    assert_true(string.find(report, "Lone", 1, true) == nil)
+
+    -- A claim-free locker on the home's own sub takes the evicted spare.
+    local spare_locker = slotted(make_locker("Spare Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    spare_locker.ID = 50
+    containers[#containers + 1] = spare_locker
+    place(spare, home)
+    AS.logs = {}
+    Commands.console({ "tidy" }, AS)
+    assert_eq(spare.Container, spare_locker)
+    assert_contains(table.concat(AS.logs, "\n"), "Spare -> unassigned: Locker 1 to Locker 5")
+end)
+
+test("tidy: a failed put never strands the other suits; the suit goes back, or its line says it is on the floor",
+    function()
+    local a = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local b = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local c = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    local d = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    a.ID, b.ID, c.ID, d.ID = 10, 20, 30, 40
+    local AS = home_world({ a, b, c, d }, { home_bot() })
+    local drops = { n = 0 }
+    local first = movable(home_suit("Suit One", BOT_NAME), drops)
+    local second = movable(home_suit("Suit Two", OTHER_NAME), drops)
+    _G.Item.ItemList = { first, second }
+    HomeLocker.set_home(first, a)
+    HomeLocker.set_home(second, b)
+    place(first, c)
+    place(second, d)
+    local function throws_for(locker, item)
+        local real = locker.OwnInventory.TryPutItem
+        locker.OwnInventory.TryPutItem = function(put_item, user)
+            if put_item == item then error("put exploded") end
+            return real(put_item, user)
+        end
+    end
+    throws_for(b, second)
+    Commands.console({ "tidy" }, AS)
+    assert_eq(first.Container, a, "the first suit still goes home")
+    assert_eq(second.Container, d, "the second is back in the locker it came from")
+    local all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Suit One -> " .. BOT_NAME .. ": Locker 3 to its home, Locker 1")
+    assert_contains(all, "Suit Two -> " .. OTHER_NAME .. ": could not go to its home, Locker 2 (")
+    assert_contains(all, "put exploded")
+    assert_contains(all, "; put back in Locker 4")
+    assert_contains(all, "Tidied 1 suit.")
+
+    -- When it can't go back either, it stays on the floor and its line says so.
+    AS.logs = {}
+    place(first, c)
+    throws_for(d, second)
+    local lines, moved = HomeLocker.tidy()
+    all = table.concat(lines, "\n")
+    assert_eq(first.Container, a)
+    assert_nil(second.Container)
+    assert_contains(all, "Suit One -> " .. BOT_NAME .. ": Locker 3 to its home, Locker 1")
+    assert_contains(all, "Suit Two -> " .. OTHER_NAME .. ": could not go to its home, Locker 2 (")
+    assert_contains(all, "; left on the floor (it did not go back in Locker 4)")
+    assert_contains(all, "Tidied 1 suit; 1 left on the floor.")
+    assert_eq(moved, 2, "both suits changed place")
 end)
 
 test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the window, a suit-up cancels it", function()
@@ -2349,6 +2640,7 @@ test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the windo
         if add.id == "AssignedSuits.AutoTidy" then think = add.fn end
     end
     assert_true(think ~= nil, "the think hook is installed")
+    assert_eq(world.patches["HomeLockerAutoTidy"], "on")
 
     misplace()
     world.Config.homeLockers = false
@@ -2384,8 +2676,29 @@ test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the windo
     assert_eq(suit.Container, a, "the last run at the end of the window")
     assert_false(HomeLocker.tidy_pending(), "then it stops")
 
-    -- An error stops only the automatic tidy.
+    -- Turning the setting off ends a pending tidy at its next tick, without a run.
     misplace()
+    HomeLocker.schedule_tidy(world)
+    world.Config.homeLockers = false
+    now = now + HomeLocker.AUTO_TIDY_INTERVAL
+    think()
+    assert_eq(suit.Container, b, "nothing moved with the setting off")
+    assert_false(HomeLocker.tidy_pending(), "and nothing is pending")
+    world.Config.homeLockers = true
+
+    -- A round end cancels a pending tidy.
+    HomeLocker.schedule_tidy(world)
+    assert_true(HomeLocker.tidy_pending())
+    local round_end = nil
+    for _, add in ipairs(hook.adds) do
+        if add.id == "AssignedSuits.AutoTidyRoundEnd" then round_end = add end
+    end
+    assert_eq(round_end.event, "roundEnd")
+    round_end.fn()
+    assert_false(HomeLocker.tidy_pending(), "cancelled at round end")
+
+    -- An error stops only the automatic tidy, until the next install: its status says OFF, and a second dismiss
+    -- schedules nothing.
     HomeLocker.schedule_tidy(world)
     local real_tidy = HomeLocker.tidy
     HomeLocker.tidy = function() error("tidy exploded") end
@@ -2395,7 +2708,59 @@ test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the windo
     assert_false(HomeLocker.tidy_pending())
     assert_false(HomeLocker.disabled)
     assert_eq(world.patches["HomeLockers"], "on")
+    assert_contains(world.patches["HomeLockerAutoTidy"], "OFF: ")
+    assert_contains(world.patches["HomeLockerAutoTidy"], "tidy exploded")
+    assert_contains(world.once[#world.once], "AutoTidy: ")
+    HomeLocker.schedule_tidy(world)
+    assert_false(HomeLocker.tidy_pending(), "a second dismiss after the error schedules nothing")
+    now = now + HomeLocker.AUTO_TIDY_INTERVAL
+    think()
+    assert_eq(suit.Container, b, "and tidy does not run")
+    HomeLocker.install(world, true)
+    assert_eq(world.patches["HomeLockerAutoTidy"], "on", "the next install switches it back on")
+    HomeLocker.schedule_tidy(world)
+    assert_true(HomeLocker.tidy_pending())
     HomeLocker.clock = os.clock
+end)
+
+test("auto-tidy: a failed hook install shows FAILED, logs it, and leaves the rest of home lockers on", function()
+    local AS = make_env({}, {})
+    AS.Config.homeLockers = true
+    clr_property(_G.Item, "ContainerItems", function() return {} end)
+    _G.Hook = make_hook()
+    local add = _G.Hook.Add
+    _G.Hook.Add = function(event, id, fn)
+        if event == "think" then error("no think") end
+        return add(event, id, fn)
+    end
+    HomeLocker.install(AS, true)
+    assert_contains(AS.patches["HomeLockerAutoTidy"], "FAILED: ")
+    assert_contains(AS.patches["HomeLockerAutoTidy"], "no think")
+    assert_contains(AS.logs[#AS.logs], "automatic tidy is off")
+    assert_eq(AS.patches["HomeLockers"], "on")
+    assert_eq(AS.patches["HomeLockerReserve"], "on")
+    assert_false(HomeLocker.disabled)
+    HomeLocker.schedule_tidy(AS)
+    assert_false(HomeLocker.tidy_pending(), "nothing is scheduled without its hook")
+end)
+
+test("console: homes and tidy say when home lockers are not loaded, or when the run fails", function()
+    local AS = make_env({}, {})
+    AS.HomeLocker = nil
+    Commands.console({ "homes" }, AS)
+    Commands.console({ "tidy" }, AS)
+    assert_eq(AS.logs[1], "Home lockers are not loaded.")
+    assert_eq(AS.logs[2], "Home lockers are not loaded.")
+    AS.HomeLocker = {
+        tidy = function() error("tidy broke") end,
+        report = function() error("report broke") end,
+    }
+    Commands.console({ "tidy" }, AS)
+    assert_contains(AS.logs[3], "Could not run assignedsuits tidy: ")
+    assert_contains(AS.logs[3], "tidy broke")
+    Commands.console({ "homes" }, AS)
+    assert_contains(AS.logs[4], "Could not run assignedsuits homes: ")
+    assert_contains(AS.logs[4], "report broke")
 end)
 
 test("console: assignedsuits homelockers on|off saves the config; anything else only reports it", function()
@@ -2877,6 +3242,39 @@ test("reserved home: the home's own suit is exempt and still goes home through t
     assert_true(chain.prevented)
     assert_eq(chain.slot, w.a)
     assert_true(chain.result)
+end)
+
+test("reserved home: an assigned suit that can't use its home gets vanilla's pick, even another suit's home",
+    function()
+    local function setup()
+        local w = reserved_world()
+        local other_suit = home_suit("other", OTHER_NAME)
+        HomeLocker.set_home(other_suit, w.b)
+        w.items[#w.items + 1] = other_suit
+        return w
+    end
+    local function assert_vanilla(w, label)
+        local chain = run_chain(w, w.mechanic_suit, clr_enumerable({}), w.b)
+        assert_eq(#chain.before, 0, label .. ": the Before patch writes nothing")
+        assert_false(chain.prevented, label .. ": vanilla runs")
+        assert_eq(chain.slot, w.b, label .. ": vanilla's pick, B, stands")
+        assert_true(chain.result)
+        assert_false(HomeLocker.disabled)
+    end
+    local w = setup()
+    w.a.can_put = false
+    assert_vanilla(w, "home full")
+    w = setup()
+    Ownership.remove_tag(w.a, home_tag_of(w.mechanic_suit))
+    assert_vanilla(w, "home gone")
+    w = setup()
+    w.a.WorldPosition = { X = HomeLocker.MAX_ITEM_DISTANCE + 1, Y = 0 }
+    assert_vanilla(w, "home too far")
+    -- Unchanged: an assigned suit with no home yet, and an unassigned suit, are still kept out of B.
+    w = setup()
+    w.a.can_put = false
+    assert_true(run_chain(w, home_suit("new", "Avril"), nil, w.b).prevented, "no home yet: B stays reserved")
+    assert_true(run_chain(w, w.spare, nil, w.b).prevented, "unassigned: B stays reserved")
 end)
 
 test("reserved home: stale tags, the setting off and untagged containers leave vanilla alone", function()
