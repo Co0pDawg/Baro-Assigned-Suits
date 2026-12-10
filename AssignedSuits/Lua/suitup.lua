@@ -169,7 +169,7 @@ end
 -- Runs the toggle on the server or in singleplayer. Returns the text to show.
 function SuitUp.toggle(AS)
     if SuitUp.disabled then return SuitUp.OFF_TEXT end
-    local ok, result = pcall(function()
+    local ok, result, action = pcall(function()
         local entries = {}
         for _, bot in ipairs(SuitUp.eligible_bots(AS)) do
             local state, order = SuitUp.order_state(bot, AS.Ownership)
@@ -185,12 +185,17 @@ function SuitUp.toggle(AS)
             if prefab == nil then error("order prefab " .. SuitUp.ORDER_ID .. " not found") end
             for _, bot in ipairs(bots) do SuitUp.issue(bot, prefab) end
         end
-        return SuitUp.result_text(action, #bots)
+        return SuitUp.result_text(action, #bots), action
     end)
     if not ok then
         SuitUp.disable(AS, "SuitUp", result)
         return SuitUp.OFF_TEXT
     end
+    -- Home lockers tidy up after a dismiss, and stop tidying when the bots are told to suit up again.
+    pcall(function()
+        if AS.HomeLocker == nil then return end
+        if action == "dismiss" then AS.HomeLocker.schedule_tidy(AS) else AS.HomeLocker.cancel_tidy() end
+    end)
     return result
 end
 

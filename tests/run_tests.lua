@@ -2309,6 +2309,95 @@ test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts 
     assert_contains(Commands.USAGE, "| tidy |")
 end)
 
+test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the window, a suit-up cancels it", function()
+    -- F8 wiring: dismiss schedules, issue cancels; a HomeLocker that throws never breaks F8.
+    local bots = { make_order_bot("A") }
+    local AS = suitup_world(bots, nil)
+    local calls = {}
+    AS.HomeLocker = {
+        schedule_tidy = function() calls[#calls + 1] = "schedule" end,
+        cancel_tidy = function() calls[#calls + 1] = "cancel" end,
+    }
+    assert_eq(SuitUp.toggle(AS), "1 bot suiting up.")
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 1 bot.")
+    assert_list(calls, { "cancel", "schedule" })
+    AS.HomeLocker.cancel_tidy = function() error("boom") end
+    assert_eq(SuitUp.toggle(AS), "1 bot suiting up.")
+    assert_false(SuitUp.disabled)
+
+    -- The schedule itself.
+    local a = make_locker("Locker", SUIT_LOCKER_TAGS, "Mid")
+    local b = make_locker("Locker", SUIT_LOCKER_TAGS, "Mid")
+    a.ID, b.ID = 10, 20
+    local world, hook = home_world({ a, b }, { home_bot() })
+    local now = 100
+    HomeLocker.clock = function() return now end
+    local suit = home_suit("Suit One", BOT_NAME)
+    suit.Submarine = MAIN_SUB
+    suit.Drop = function() suit.Container, suit.ParentInventory = nil, nil end
+    for _, locker in ipairs({ a, b }) do
+        locker.OwnInventory.TryPutItem = function(item)
+            item.Container, item.ParentInventory = locker, locker.OwnInventory
+            return true
+        end
+    end
+    _G.Item.ItemList = { suit }
+    HomeLocker.set_home(suit, a)
+    local function misplace() suit.Container, suit.ParentInventory = b, b.OwnInventory end
+    local think
+    for _, add in ipairs(hook.adds) do
+        if add.id == "AssignedSuits.AutoTidy" then think = add.fn end
+    end
+    assert_true(think ~= nil, "the think hook is installed")
+
+    misplace()
+    world.Config.homeLockers = false
+    HomeLocker.schedule_tidy(world)
+    assert_false(HomeLocker.tidy_pending(), "nothing is scheduled while the setting is off")
+    world.Config.homeLockers = true
+    think()
+    assert_eq(suit.Container, b, "nothing happens unless a dismiss scheduled it")
+    HomeLocker.schedule_tidy(world)
+    now = 100 + HomeLocker.AUTO_TIDY_INTERVAL - 1
+    think()
+    assert_eq(suit.Container, b, "not before the interval")
+    now = 100 + HomeLocker.AUTO_TIDY_INTERVAL
+    world.logs = {}
+    think()
+    assert_eq(suit.Container, a, "tidied at the interval")
+    assert_contains(world.logs[1], "auto-tidy: Suit One")
+    world.logs = {}
+    think()
+    now = now + HomeLocker.AUTO_TIDY_INTERVAL
+    think()
+    assert_eq(#world.logs, 0, "a run that moves nothing prints nothing")
+
+    misplace()
+    HomeLocker.cancel_tidy()
+    now = now + HomeLocker.AUTO_TIDY_INTERVAL
+    think()
+    assert_eq(suit.Container, b, "cancelled by a new suit-up")
+
+    HomeLocker.schedule_tidy(world)
+    now = now + HomeLocker.AUTO_TIDY_WINDOW
+    think()
+    assert_eq(suit.Container, a, "the last run at the end of the window")
+    assert_false(HomeLocker.tidy_pending(), "then it stops")
+
+    -- An error stops only the automatic tidy.
+    misplace()
+    HomeLocker.schedule_tidy(world)
+    local real_tidy = HomeLocker.tidy
+    HomeLocker.tidy = function() error("tidy exploded") end
+    now = now + HomeLocker.AUTO_TIDY_INTERVAL
+    think()
+    HomeLocker.tidy = real_tidy
+    assert_false(HomeLocker.tidy_pending())
+    assert_false(HomeLocker.disabled)
+    assert_eq(world.patches["HomeLockers"], "on")
+    HomeLocker.clock = os.clock
+end)
+
 test("console: assignedsuits homelockers on|off saves the config; anything else only reports it", function()
     local AS = make_env({}, {})
     local saves = 0

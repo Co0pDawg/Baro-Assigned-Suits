@@ -632,6 +632,43 @@ function HomeLocker.tidy()
     return lines
 end
 
+-- Automatic tidy after an F8 dismiss (home lockers on): for AUTO_TIDY_WINDOW seconds, every AUTO_TIDY_INTERVAL
+-- seconds, suits that bots took off and left in the wrong place are put back. A new suit-up cancels it.
+HomeLocker.AUTO_TIDY_INTERVAL = 15
+HomeLocker.AUTO_TIDY_WINDOW = 120
+local auto_tidy = nil
+
+function HomeLocker.schedule_tidy(AS)
+    if HomeLocker.disabled or not HomeLocker.authoritative or not enabled(AS) then return end
+    local now = HomeLocker.clock()
+    auto_tidy = { next = now + HomeLocker.AUTO_TIDY_INTERVAL, stop = now + HomeLocker.AUTO_TIDY_WINDOW }
+end
+
+function HomeLocker.cancel_tidy()
+    auto_tidy = nil
+end
+
+function HomeLocker.tidy_pending()
+    return auto_tidy ~= nil
+end
+
+-- Called every frame; does nothing but one comparison unless a tidy is due. Prints only when a suit moved.
+function HomeLocker.auto_tidy_tick(AS)
+    if auto_tidy == nil then return end
+    local now = HomeLocker.clock()
+    if now < auto_tidy.next then return end
+    if now >= auto_tidy.stop or not enabled(AS) then
+        auto_tidy = nil
+    else
+        auto_tidy.next = now + HomeLocker.AUTO_TIDY_INTERVAL
+    end
+    if not enabled(AS) then return end
+    local lines = HomeLocker.tidy()
+    if #lines > 1 then
+        for _, line in ipairs(lines) do AS.log("auto-tidy: " .. line) end
+    end
+end
+
 -- Barotrauma runtime integration ------------------------------------------------------------------
 
 -- A failure here only switches home lockers off; the bot suit preference and suit-up never depend on it.
@@ -677,6 +714,19 @@ function HomeLocker.install(AS, authoritative)
     end
     patches["HomeLockers"] = "on"
     patches["HomeLockerPath"] = "on"
+
+    -- Auto-tidy after an F8 dismiss. An error stops only the automatic tidy; the command keeps working.
+    auto_tidy = nil
+    pcall(function()
+        Hook.Add("think", "AssignedSuits.AutoTidy", function()
+            if auto_tidy == nil or HomeLocker.disabled then return end
+            local done, tidy_err = pcall(HomeLocker.auto_tidy_tick, AS)
+            if not done then
+                auto_tidy = nil
+                AS.log_once("AutoTidy", tidy_err)
+            end
+        end)
+    end)
 
     -- Reserved homes: a throw or a failed install switches off only this; home lockers stay on.
     local reserving, reserve_err = pcall(function()
