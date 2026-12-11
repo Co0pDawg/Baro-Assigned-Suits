@@ -437,9 +437,9 @@ local function sample()
     end
 end
 
--- think: one comparison unless a sample is due (math.huge while nothing is recorded).
+-- think: one comparison while nothing is recorded; while recording, one clock read unless a sample is due.
 function Watch.tick()
-    if Watch.clock() < next_sample then return end
+    if not Watch.active or Watch.clock() < next_sample then return end
     guard(sample)
 end
 
@@ -612,9 +612,9 @@ end
 function Watch.report()
     if rec == nil then return { Watch.NO_RECORDING } end
     local ok, lines = pcall(build_report)
-    if ok then return lines end
+    if ok then return lines, true end
     fail(lines)
-    return { "Could not build the watch report: " .. first_line(lines) }
+    return { "Could not build the watch report: " .. first_line(lines) }, false
 end
 
 -- Writes the report next to the config. Returns the line to print.
@@ -632,10 +632,11 @@ end
 function Watch.stop()
     if rec == nil then return { Watch.NO_RECORDING } end
     if Watch.active then finish("with assignedsuits watch stop") end
-    local lines = Watch.report()
+    local lines, built = Watch.report()
     local out = {}
     for _, line in ipairs(lines) do out[#out + 1] = line end
-    out[#out + 1] = write_file(lines)
+    -- A report that could not be built is not written: an earlier good file stays.
+    if built then out[#out + 1] = write_file(lines) end
     return out
 end
 

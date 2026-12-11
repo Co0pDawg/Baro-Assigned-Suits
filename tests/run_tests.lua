@@ -4195,7 +4195,7 @@ test("watch off: each recording call returns after one comparison, reading no ar
     assert_eq(clock_reads, 0, "no clock read")
     AS.SuitUp = probe
     hook_by_id(_G.Hook, "AssignedSuits.WatchSample")()
-    assert_eq(clock_reads, 1, "the sampler compares the clock with the next sample time once")
+    assert_eq(clock_reads, 0, "the idle sampler does not even read the clock")
     assert_eq(reads, 0, "and samples nothing")
     AS.log_once("Ctx", "err")
     assert_list(AS.once, { "Ctx: err" }, "log_once still logs")
