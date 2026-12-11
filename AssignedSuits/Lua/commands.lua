@@ -3,7 +3,8 @@
 local Commands = {}
 
 Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key>"
-    .. " | homelockers <on|off> | homes | tidy | reset [homes|assignments] | reload | debug <on|off> | help]"
+    .. " | homelockers <on|off> | homes | tidy | reset [homes|assignments] | watch [stop|report] | reload"
+    .. " | debug <on|off> | help]"
 
 -- One line per subcommand for `assignedsuits help` and the game's `help assignedsuits`, in USAGE order.
 Commands.DESCRIPTIONS = {
@@ -18,6 +19,8 @@ Commands.DESCRIPTIONS = {
     { "tidy", "put misplaced suits back in their home lockers at once" },
     { "reset [homes|assignments]",
         "unassign every suit and clear every home on the loaded subs; add homes or assignments to do only that" },
+    { "watch [stop|report]",
+        "record one F8 suit-up cycle; stop prints the report (abnormal lines first) and saves it; report prints it" },
     { "reload", "reload the settings from AssignedSuits.json" },
     { "debug <on|off>", "turn the extra logging on or off" },
     { "help", "show this list" },
@@ -42,7 +45,7 @@ function Commands.valid_args()
     for _, entry in ipairs(Commands.DESCRIPTIONS) do
         subs[#subs + 1] = string.match(entry[1], "^%S+")
     end
-    return { subs, { "on", "off", "homes", "assignments" } }
+    return { subs, { "on", "off", "homes", "assignments", "stop", "report" } }
 end
 
 local function try_call(fn, ...)
@@ -320,6 +323,19 @@ function Commands.reset(AS, what)
     return lines
 end
 
+Commands.WATCH_USAGE = "Usage: assignedsuits watch [stop|report]"
+
+-- `assignedsuits watch [stop|report]`: starts (or restarts) a recording, stops it with the report, or prints the
+-- report. Returns the lines to print.
+function Commands.watch(AS, what)
+    what = string.lower(trim(tostring(what or "")))
+    if what ~= "" and what ~= "stop" and what ~= "report" then return { Commands.WATCH_USAGE } end
+    if not is_authoritative(AS) then return { "Watch only works on the server or in singleplayer." } end
+    if what == "stop" then return AS.Watch.stop() end
+    if what == "report" then return AS.Watch.report() end
+    return AS.Watch.start(AS)
+end
+
 function Commands.console(args, AS)
     args = AS.Ownership.to_array(args)
     local sub = string.lower(trim(tostring(args[1] or "list")))
@@ -329,6 +345,14 @@ function Commands.console(args, AS)
         return
     elseif sub == "reset" then
         for _, line in ipairs(Commands.reset(AS, args[2])) do AS.log(line) end
+        return
+    elseif sub == "watch" then
+        local ok, lines = pcall(Commands.watch, AS, args[2])
+        if not ok then
+            AS.log("Could not run assignedsuits watch: " .. tostring(lines))
+            return
+        end
+        for _, line in ipairs(lines) do AS.log(line) end
         return
     elseif sub == "list" or sub == "status" then
         AS.log("v" .. AS.VERSION .. " | hotkey=" .. tostring(AS.Config.hotkey)
@@ -401,6 +425,7 @@ function Commands.console(args, AS)
             AS.log("Could not run assignedsuits " .. sub .. ": " .. tostring(lines))
             return
         end
+        if sub == "tidy" then AS.Watch.tidy("manual", lines) end
         for _, line in ipairs(lines) do AS.log(line) end
         return
     elseif sub == "homelockers" then

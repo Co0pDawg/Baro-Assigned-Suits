@@ -295,6 +295,7 @@ function AI.install(AS, authoritative)
             AS.log("bot " .. tostring(AS.Ownership.character_name(instance.character))
                 .. " found no reachable suit in its tier; now trying " .. result .. " suits")
         end
+        AS.Watch.suit_choice(instance, result)
     end, Hook.HookMethodType.After) then
         setup_failed("OFF: HandlePotentialItems patch failed; bots use vanilla suit choice")
         return

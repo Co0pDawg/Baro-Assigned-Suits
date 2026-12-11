@@ -194,25 +194,28 @@ end
 
 -- Vanilla's filters on a container candidate, in Character.FindItem with FindSuitableContainer's arguments
 -- (ignoreBroken, the ignored list, searchSubmarine = the suit's sub). Returns false, or vanilla's distance factor
--- (0 < factor <= 1) when the container passes.
+-- (0 < factor <= 1) when the container passes. A false comes with the watch's reason as a second value (callers that
+-- take one value never see it).
 local function passes_find_item(home, suit, character, ignored_items)
-    if home.IsInteractable(character) ~= true then return false end
+    if home.IsInteractable(character) ~= true then return false, "not interactable" end
     for _, ignored in ipairs(each(ignored_items)) do
-        if same_item(ignored, home) then return false end
+        if same_item(ignored, home) then return false, "unknown" end -- vanilla's ignored list says no why
     end
     local sub = home.Submarine
-    if sub == nil then return false end
-    if character.IsAllowedToInteractWithItemsOnSub(sub) ~= true then return false end
-    if home.CurrentHull == nil then return false end
-    if home.Condition <= 0 then return false end
+    if sub == nil then return false, "not on this sub" end
+    if character.IsAllowedToInteractWithItemsOnSub(sub) ~= true then return false, "not interactable" end
+    if home.CurrentHull == nil then return false, "unknown" end
+    if home.Condition <= 0 then return false, "unknown" end
     local search_sub = suit.Submarine
     if search_sub == nil then search_sub = character.Submarine end
-    if search_sub ~= nil and search_sub.IsEntityFoundOnThisSub(home, true) ~= true then return false end
-    if character.IsItemTakenBySomeoneElse(home) == true then return false end
+    if search_sub ~= nil and search_sub.IsEntityFoundOnThisSub(home, true) ~= true then
+        return false, "not on this sub"
+    end
+    if character.IsItemTakenBySomeoneElse(home) == true then return false, "not interactable" end
     -- GetRootInventoryOwner is a character, or else RootContainer ?? the home: that item must be interactable too.
     local root_owner = home.GetRootInventoryOwner()
     if same_item(root_owner, home) or same_item(root_owner, home.RootContainer) then
-        if root_owner.IsInteractable(character) ~= true then return false end
+        if root_owner.IsInteractable(character) ~= true then return false, "not interactable" end
     end
     -- GetDistanceFactor's v, from the suit's position to (root owner ?? home); a factor of 0 is never picked.
     local self_pos = suit.WorldPosition
@@ -220,26 +223,27 @@ local function passes_find_item(home, suit, character, ignored_items)
     local dy = math.abs(self_pos.Y - target_pos.Y)
     if dy > 100 then dy = dy * VERTICAL_DISTANCE_MULTIPLIER else dy = 0 end
     local v = math.abs(self_pos.X - target_pos.X) + dy
-    if v >= HomeLocker.MAX_ITEM_DISTANCE then return false end
+    if v >= HomeLocker.MAX_ITEM_DISTANCE then return false, "too far" end
     return 1 - v / HomeLocker.MAX_ITEM_DISTANCE
 end
 
 -- Vanilla's priority function in FindSuitableContainer: 0 is never chosen; otherwise 10 (containable restrictions
 -- defined), 5 (preferred), 2 (secondary preferred), 1 (no preferences, or none defined), 0.5 (fallback locker).
+-- A 0 comes with the watch's reason as a second value.
 local function priority_score(home, suit, character)
-    if home.HasAccess(character) ~= true then return 0 end
+    if home.HasAccess(character) ~= true then return 0, "not interactable" end
     local inventory = home.OwnInventory
-    if inventory == nil or inventory.Container == nil then return 0 end
-    if inventory.CanBePut(suit) ~= true then return 0 end
+    if inventory == nil or inventory.Container == nil then return 0, "unknown" end
+    if inventory.CanBePut(suit) ~= true then return 0, "full" end
     local root = home.RootContainer
     if root == nil then root = home end
     for _, component in ipairs(each(root.Components)) do
         local name = string.lower(tostring(component.Name))
-        if name == "fabricator" or name == "deconstructor" then return 0 end
+        if name == "fabricator" or name == "deconstructor" then return 0, "priority 0" end
     end
     local container = inventory.Container
     local should, restrictions_defined = container.ShouldBeContained(suit)
-    if should ~= true then return 0 end
+    if should ~= true then return 0, "priority 0" end
     if restrictions_defined == true then return 10 end
     local preferred, preferences_defined, secondary = suit.IsContainerPreferred(container)
     if preferred == true then
@@ -249,7 +253,7 @@ local function priority_score(home, suit, character)
     end
     if preferences_defined == true then
         if has_tag(home, "locker") then return 0.5 end -- Tags.FallbackLocker
-        return 0
+        return 0, "priority 0"
     end
     return 1
 end
@@ -288,6 +292,19 @@ local function usable_home(suit, character, ignored_items, AS)
     if not passes_priority(home, suit, character) then return nil end
     if not reachable(home, character, AS) then return nil end
     return home
+end
+
+-- For the watch only: the first of usable_home's filters that `home` fails, as a reason (`gone`, `full`, `not on this
+-- sub`, `not interactable`, `too far`, `priority 0` or `unknown`), or nil when it passes them. The path check is not
+-- run: the caller already knows its answer. Changes nothing.
+function HomeLocker.why_unusable(home, suit, character, ignored_items)
+    if home == nil or home.Removed == true then return "gone" end
+    if character == nil then return "unknown" end
+    local factor, why = passes_find_item(home, suit, character, ignored_items)
+    if not factor then return why end
+    local score, low = priority_score(home, suit, character)
+    if score <= 0 then return low end
+    return nil
 end
 
 -- The suithome:<token> values on a container.
@@ -838,6 +855,7 @@ function HomeLocker.auto_tidy_tick(AS)
     end
     if not enabled(AS) then return end
     local lines, moved = HomeLocker.tidy()
+    AS.Watch.tidy("auto", lines)
     if moved > 0 then
         for _, line in ipairs(lines) do AS.log("auto-tidy: " .. line) end
     end
@@ -863,6 +881,7 @@ function HomeLocker.install(AS, authoritative)
                 if HomeLocker.disabled then return end
                 local done, find_err = pcall(HomeLocker.after_find, ptable, AS)
                 if not done then HomeLocker.disable(AS, "HomeLockerContainer", find_err) end
+                AS.Watch.find_after(ptable)
             end, Hook.HookMethodType.After)
     end)
     patches["HomeLockerContainer"] = ok and "on" or ("FAILED: " .. tostring(err))
@@ -875,9 +894,12 @@ function HomeLocker.install(AS, authoritative)
 
     local added, add_err = pcall(function()
         Hook.Add("inventoryPutItem", "AssignedSuits.HomeLockerPutItem", function(inventory, item, user)
-            if HomeLocker.disabled then return end
-            local done, put_err = pcall(HomeLocker.on_put_item, inventory, item, user)
-            if not done then HomeLocker.disable(AS, "HomeLockerPutItem", put_err) end
+            if not HomeLocker.disabled then
+                local done, put_err = pcall(HomeLocker.on_put_item, inventory, item, user)
+                if not done then HomeLocker.disable(AS, "HomeLockerPutItem", put_err) end
+            end
+            -- After on_put_item, so a player's put that moved the home reads as "its home".
+            AS.Watch.put(inventory, item, user)
         end)
     end)
     patches["HomeLockerPutItem"] = added and "on" or ("FAILED: " .. tostring(add_err))
@@ -923,6 +945,7 @@ function HomeLocker.install(AS, authoritative)
                     AS.patches["HomeLockerReserve"] = "OFF: disabled after an error: " .. tostring(find_err)
                     AS.log_once("HomeLockerReserve", find_err)
                 end
+                AS.Watch.find_before(ptable)
             end, Hook.HookMethodType.Before)
     end)
     patches["HomeLockerReserve"] = reserving and "on" or ("FAILED: " .. tostring(reserve_err))

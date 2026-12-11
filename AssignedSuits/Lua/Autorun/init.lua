@@ -33,6 +33,7 @@ AS.SuitUp = dofile(AS.Path .. "/Lua/suitup.lua")
 AS.Net = dofile(AS.Path .. "/Lua/net.lua")
 AS.Commands = dofile(AS.Path .. "/Lua/commands.lua")
 AS.HomeLocker = dofile(AS.Path .. "/Lua/homelocker.lua")
+AS.Watch = dofile(AS.Path .. "/Lua/watch.lua")
 if CLIENT then
     AS.UI = dofile(AS.Path .. "/Lua/ui.lua")
 end
@@ -119,6 +120,12 @@ if not home_ok then
     AS.HomeLocker.disabled = true
     AS.patches["HomeLockers"] = "OFF: install failed; bots use vanilla containers"
     AS.log("home lockers are off: " .. tostring(home_err))
+end
+local watch_ok, watch_err = pcall(AS.Watch.install, AS, authoritative)
+if not watch_ok then
+    AS.Watch.broken = true
+    AS.patches["Watch"] = "FAILED: " .. tostring(watch_err)
+    AS.log("watch is off: " .. tostring(watch_err))
 end
 
 AS.log("loaded (v" .. AS.VERSION .. ", "

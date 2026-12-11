@@ -168,7 +168,10 @@ end
 
 -- Runs the toggle on the server or in singleplayer. Returns the text to show.
 function SuitUp.toggle(AS)
-    if SuitUp.disabled then return SuitUp.OFF_TEXT end
+    if SuitUp.disabled then
+        AS.Watch.f8_text(SuitUp.OFF_TEXT)
+        return SuitUp.OFF_TEXT
+    end
     local ok, result, action = pcall(function()
         local entries = {}
         for _, bot in ipairs(SuitUp.eligible_bots(AS)) do
@@ -185,10 +188,13 @@ function SuitUp.toggle(AS)
             if prefab == nil then error("order prefab " .. SuitUp.ORDER_ID .. " not found") end
             for _, bot in ipairs(bots) do SuitUp.issue(bot, prefab) end
         end
-        return SuitUp.result_text(action, #bots), action
+        local text = SuitUp.result_text(action, #bots)
+        AS.Watch.f8(action, entries, text) -- never throws
+        return text, action
     end)
     if not ok then
         SuitUp.disable(AS, "SuitUp", result)
+        AS.Watch.f8_text(SuitUp.OFF_TEXT)
         return SuitUp.OFF_TEXT
     end
     -- Home lockers tidy up after a dismiss, and stop tidying when the bots are told to suit up again.
@@ -201,8 +207,14 @@ end
 
 -- Server handler for a client's request: the captain or an admin may toggle.
 function SuitUp.handle_request(sender, AS)
-    if SuitUp.disabled then return SuitUp.OFF_TEXT end
-    if not AS.Net.is_privileged(sender) then return SuitUp.REFUSE end
+    if SuitUp.disabled then
+        AS.Watch.f8_text(SuitUp.OFF_TEXT, sender)
+        return SuitUp.OFF_TEXT
+    end
+    if not AS.Net.is_privileged(sender) then
+        AS.Watch.f8_text(SuitUp.REFUSE, sender)
+        return SuitUp.REFUSE
+    end
     return SuitUp.toggle(AS)
 end
 

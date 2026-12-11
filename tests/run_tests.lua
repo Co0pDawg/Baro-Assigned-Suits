@@ -18,6 +18,7 @@ local Net = load_module("net")
 local Commands = load_module("commands")
 local UI = load_module("ui")
 local HomeLocker = load_module("homelocker")
+local Watch = load_module("watch")
 
 local total, passed, failed = 0, 0, 0
 
@@ -30,6 +31,8 @@ local STUB_GLOBALS = {
 }
 
 local REAL_CLOCK = HomeLocker.clock
+local REAL_WATCH_CLOCK = Watch.clock
+local WATCH_LIMITS = { MAX_SECONDS = Watch.MAX_SECONDS, MAX_EVENTS = Watch.MAX_EVENTS }
 
 local function reset_globals()
     for _, name in ipairs(STUB_GLOBALS) do
@@ -47,6 +50,9 @@ local function reset_globals()
     HomeLocker.auto_tidy_broken = false
     HomeLocker.cancel_tidy()
     HomeLocker.clock = REAL_CLOCK
+    Watch.clock = REAL_WATCH_CLOCK
+    Watch.MAX_SECONDS, Watch.MAX_EVENTS = WATCH_LIMITS.MAX_SECONDS, WATCH_LIMITS.MAX_EVENTS
+    Watch.install({ patches = {} }, false) -- drops any recording and the broken flag
     UI.picker_frame = nil
     UI.picker_suit = nil
 end
@@ -245,6 +251,7 @@ local function make_env(crew_chars, world_items)
         Commands = Commands,
         UI = UI,
         HomeLocker = HomeLocker,
+        Watch = Watch,
         Config = default_config_fn(),
         VERSION = "0.1.0",
         patches = {},
@@ -3689,7 +3696,7 @@ test("reset homes keeps the owners; reset assignments keeps the homes; singular 
     assert_eq(owners_left(w), 12)
     assert_eq(home_tags_left(w), 20)
     assert_eq(w.broadcasts, 0)
-    assert_contains(Commands.USAGE, "| tidy | reset [homes|assignments] | reload |")
+    assert_contains(Commands.USAGE, "| tidy | reset [homes|assignments] | watch [stop|report] | reload |")
 
     -- One suit with a home: singular forms.
     local locker = make_locker("Only Locker")
@@ -3824,7 +3831,7 @@ end
 
 test("help: every subcommand in USAGE has a description line; the game's help and tab completion match", function()
     local names = usage_names()
-    assert_eq(#names, 13)
+    assert_eq(#names, 14)
     assert_eq(#Commands.DESCRIPTIONS, #names, "one description per subcommand")
     local AS = make_env({}, {})
     Commands.console({ "help" }, AS)
@@ -3835,6 +3842,7 @@ test("help: every subcommand in USAGE has a description line; the game's help an
         assert_true(string.match(line, "^  .- %- %S") ~= nil, "a description after ' - ' for " .. name)
     end
     assert_contains(table.concat(AS.logs, "\n"), "  reset [homes|assignments] - ")
+    assert_contains(table.concat(AS.logs, "\n"), "  watch [stop|report] - ")
     assert_eq(AS.logs[#names + 2], "Chat commands: !assignsuit <name|me>, !unassignsuit, !suits")
     assert_eq(#AS.logs, #names + 2)
 
@@ -3847,7 +3855,7 @@ test("help: every subcommand in USAGE has a description line; the game's help an
     assert_eq(calls[1][2], table.concat(AS.logs, "\n"), "the same text as assignedsuits help")
     local valid = calls[1][4]()
     assert_list(valid[1], names, "first word: every subcommand")
-    assert_list(valid[2], { "on", "off", "homes", "assignments" })
+    assert_list(valid[2], { "on", "off", "homes", "assignments", "stop", "report" })
     assert_eq(#valid, 2)
     AS.logs = {}
     calls[1][3]({ "reset", "bogus" })
@@ -3863,6 +3871,776 @@ test("help: every subcommand in USAGE has a description line; the game's help an
     assert_eq(#calls, 1, "registered once, with three arguments")
     assert_eq(#AS.logs, 1)
     assert_contains(AS.logs[1], "tab completion is off")
+end)
+
+-- Tests: I. watch ------------------------------------------------------------------------------------------------
+
+local function hook_by_id(hook, id)
+    for _, add in ipairs(hook.adds) do
+        if add.id == id then return add.fn end
+    end
+    return nil
+end
+
+-- One game frame: every think hook once (the watch's sampler, the automatic tidy).
+local function frame(hook)
+    for _, add in ipairs(hook.adds) do
+        if add.event == "think" then add.fn() end
+    end
+end
+
+-- The lines of a report section, from the line after its title to the next title.
+local function section(lines, title)
+    local out, inside = {}, false
+    for _, line in ipairs(lines) do
+        if line == "Abnormal:" or line == "Timeline:" then
+            inside = line == title
+        elseif inside then
+            out[#out + 1] = line
+        end
+    end
+    return out
+end
+
+local function has_line(lines, fragment)
+    for _, line in ipairs(lines) do
+        if string.find(line, fragment, 1, true) then return true end
+    end
+    return false
+end
+
+-- A crew bot the watch can sample: game-like orders (make_order_bot), an outer-clothes slot it wears `worn` in, and
+-- the reads the home-locker filters make. Its sub's GetItems(true) is Item.ItemList.
+local function crew_bot(name, opts)
+    local bot = make_order_bot(name, opts)
+    bot.IsPlayer = false
+    bot.Submarine = { GetItems = function() return Ownership.to_array(_G.Item.ItemList) end }
+    bot.WorldPosition = { X = 50000, Y = 0 }
+    bot.SimPosition = { X = 500, Y = 0 }
+    bot.CurrentHull = { DisplayName = "Engine" }
+    bot.IsAllowedToInteractWithItemsOnSub = function() return true end
+    bot.IsItemTakenBySomeoneElse = function() return false end
+    bot.Inventory = {
+        GetItemInLimbSlot = function(slot)
+            if tostring(slot) == "OuterClothes" then return bot.worn end
+            return nil
+        end,
+    }
+    return bot
+end
+
+local function wear(bot, suit)
+    bot.worn = suit
+    suit.Container, suit.ParentInventory = nil, { Owner = bot }
+end
+
+local function take_off(bot)
+    local suit = bot.worn
+    bot.worn = nil
+    suit.ParentInventory = nil
+    return suit
+end
+
+-- A one-slot suit locker whose CanBePut follows what it holds (slotted), as the vanilla suit locker's does.
+local function one_slot(locker)
+    slotted(locker, 1)
+    locker.OwnInventory.CanBePut = function(item)
+        return locker.OwnInventory.GetItemAt(0) == nil and item.HasTag("deepdiving")
+            and not item.HasTag("deepdivinglarge")
+    end
+    return locker
+end
+
+-- One FindSuitableContainer call through both home-locker patches, as Harmony runs them (run_chain for any bot).
+-- Returns the container the caller gets.
+local function find_call(hook, character, item, vanilla_pick)
+    local before_pt, _, before = find_ptable(character, item, nil, nil)
+    hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, before_pt)
+    local slot = vanilla_pick
+    if before.PreventExecution == true then slot = before.suitableContainer end
+    local after_pt, _, values = find_ptable(character, item, nil, slot)
+    hook.patches["AssignedSuits.HomeLockerContainer"].fn(nil, after_pt)
+    return values.suitableContainer
+end
+
+-- A campaign crew for the watch: the player-controlled captain, ten bots (Bot 10 holds a Prepare order the captain
+-- gave by hand) and a dead one; ten one-slot suit lockers, each the home of its bot's suit, and an eleventh that is
+-- nobody's home; two assigned suits with no home and two unassigned spares on the floor; a toolbox. Home lockers on;
+-- home lockers, suit-up and the watch installed on one hook recorder; every clock reads w.now. w.run_to(t) runs one
+-- frame per second up to t.
+local function watch_world()
+    local w = { now = 0, lockers = {}, bots = {}, suits = {}, files = {} }
+    for i = 1, 11 do
+        local locker = one_slot(make_locker(i <= 10 and ("Locker " .. i) or "Spare Locker"))
+        locker.ID = 1000 + i
+        w.lockers[i] = locker
+    end
+    w.captain = make_player("Captain")
+    local crew = { w.captain }
+    for i = 1, 10 do
+        w.bots[i] = crew_bot("Bot " .. i)
+        crew[#crew + 1] = w.bots[i]
+    end
+    w.bots[10].orders = { make_order("prepareforexpedition", w.captain) }
+    w.dead = crew_bot("Dead Bot", { is_dead = true })
+    crew[#crew + 1] = w.dead
+    local AS, hook = home_world(w.lockers, crew)
+    w.AS, w.hook = AS, hook
+    HomeLocker.clock = function() return w.now end
+    Watch.clock = function() return w.now end
+    local all = {}
+    for i = 1, 10 do
+        local suit = home_suit("Suit " .. i, "Bot " .. i)
+        suit.ID = 2000 + i
+        HomeLocker.set_home(suit, w.lockers[i])
+        place(suit, w.lockers[i])
+        w.suits[i] = suit
+        all[#all + 1] = suit
+    end
+    w.homeless = { home_suit("Homeless A", "Bot 1"), home_suit("Homeless B", "Captain") }
+    w.spares = { home_suit("Spare A"), home_suit("Spare B") }
+    for i, suit in ipairs({ w.homeless[1], w.homeless[2], w.spares[1], w.spares[2] }) do
+        suit.ID = 2010 + i
+        all[#all + 1] = suit
+    end
+    w.junk = make_item({ name = "Toolbox", tags = "mechanical" })
+    w.junk.ID = 3001
+    all[#all + 1] = w.junk
+    _G.Item.ItemList = all
+    local prefab = { Identifier = identifier("prepareforexpedition") }
+    prefab.CreateInstance = function() return make_order("prepareforexpedition", nil, 0) end
+    _G.OrderPrefab = clr_property({}, "Prefabs", function() return { prefab } end)
+    SuitUp.install(AS, true)
+    Watch.install(AS, true)
+    _G.Game.SaveFolder = "C:/Saves"
+    _G.File = { Write = function(path, text) w.files[path] = text end }
+    w.put = put_hook(hook)
+    w.console = function(...)
+        AS.logs = {}
+        Commands.console({ ... }, AS)
+        return AS.logs
+    end
+    w.run_to = function(t)
+        while w.now < t do
+            w.now = w.now + 1
+            frame(hook)
+        end
+    end
+    return w
+end
+
+local WATCH_FILE = "C:/Saves/AssignedSuits-watch.txt"
+
+test("watch: an F8 cycle over a campaign crew; abnormal lines first, then the timeline, and the file", function()
+    local w = watch_world()
+    local AS, bots, suits, lockers = w.AS, w.bots, w.suits, w.lockers
+    assert_eq(AS.patches["Watch"], "on")
+    assert_eq(w.console("watch")[1], "Watch started.")
+    w.run_to(1)
+    assert_eq(SuitUp.toggle(AS), "9 bots suiting up.")
+    w.run_to(12)
+    for i = 1, 8 do wear(bots[i], suits[i]) end -- Bot 9 never suits up; Bot 10 keeps its hand-given order
+    w.run_to(50)
+    w.junk.Container = lockers[2] -- a toolbox fills Bot 2's home while its suit is out
+    w.run_to(80)
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 9 bots.")
+    w.run_to(88)
+    for i = 2, 8 do take_off(bots[i]) end -- Bot 1 keeps its suit on
+    for t = 88, 90 do
+        w.run_to(t)
+        for i = 2, 8 do
+            local target = find_call(w.hook, bots[i], suits[i], lockers[11]) -- asked every frame while walking
+            if t == 90 then
+                assert_eq(target, i == 2 and lockers[11] or lockers[i], "the features decide as before: " .. i)
+                place(suits[i], target)
+                w.put(target.OwnInventory, suits[i], bots[i])
+            end
+        end
+    end
+    w.run_to(100)
+    assert_nil(find_call(w.hook, bots[3], w.spares[1], lockers[1]), "control: nowhere else, so the spare stays out")
+    w.run_to(210)
+    local lines = w.console("watch", "stop")
+
+    assert_eq(lines[1], "Assigned Suits watch: 03:30 recorded, " .. string.match(lines[1], "(%d+) events")
+        .. " events.")
+    assert_eq(lines[2], "Stopped with assignedsuits watch stop.")
+    assert_eq(lines[3], "homeLockers=true")
+    assert_eq(lines[4], "Every feature is on.")
+    assert_eq(lines[5], "Abnormal:")
+    assert_list(section(lines, "Abnormal:"), {
+        "Bot 9 got the suit-up order at [00:01] and was not wearing a suit 60 seconds later.",
+        "Bot 1 still suited: lost the suit-up order at [01:20] and still wore Suit 1 #2001 120 seconds later"
+            .. " (it may be in a wet or unsafe room).",
+        "Suit 2 #2002 went to Spare Locker #1011 (Airlock), not its home Locker 2 #1002 (Airlock) (put by Bot 2 at"
+            .. " [01:30]); last decision: vanilla pick: home unusable (full).",
+        "auto tidy at [01:35]: Suit 2 -> Bot 2: stays in Locker 11 (its home, Locker 2, is full) (x8)",
+        "auto tidy at [01:35]: Tidied 0 suits; 1 could not go home (run assignedsuits homes). (x8)",
+        "Spare A #2013 was dropped by a reservation at [01:40] (Bot 3).",
+        "Mix-up now: holds now: Suit 2 -> Bot 2  <-- its home is Locker 2",
+        "Mix-up now: No home yet: Homeless A -> Bot 1 (put it in its locker by hand once)",
+        "Mix-up now: No home yet: Homeless B -> Captain (put it in its locker by hand once)",
+    })
+    local timeline = section(lines, "Timeline:")
+    for _, expected in ipairs({
+        "[00:01] F8: issue: 9 bots suiting up.",
+        "[00:01] Bot 1: got the suit-up order",
+        "[00:01] Bot 9: got the suit-up order",
+        "[00:01] Bot 10: skipped: has a hand-given order",
+        "[00:01] Captain: skipped: player-controlled",
+        "[00:01] Dead Bot: skipped: not eligible: dead",
+        "[00:15] Bot 4: now wears Suit 4 #2004 (Bot 4's)",
+        "[01:20] F8: dismiss: Suit-up dismissed for 9 bots.",
+        "[01:20] Bot 1: lost the suit-up order",
+        "[01:28] Bot 2: Suit 2 #2002: vanilla pick: home unusable (full) (x3)",
+        "[01:28] Bot 3: Suit 3 #2003: home: Locker 3 #1003 (Airlock) (x3)",
+        "[01:30] Bot 3: took its suit off",
+        "[01:30] Bot 3: put Suit 3 #2003 (Bot 3's) in Locker 3 #1003 (Airlock), its home",
+        "[01:30] Bot 2: put Suit 2 #2002 (Bot 2's) in Spare Locker #1011 (Airlock), not its home"
+            .. " (Locker 2 #1002 (Airlock))",
+        "[01:35] auto tidy: Suit 2 -> Bot 2: stays in Locker 11 (its home, Locker 2, is full)",
+        "[01:40] Bot 3: Spare A #2013: no container: left out of a reserved home",
+    }) do
+        assert_true(has_line(timeline, expected), "timeline: " .. expected)
+    end
+    assert_false(has_line(timeline, "Bot 10: got"), "a hand-given order is never the mod's")
+    assert_false(has_line(timeline, "Bot 1: took its suit off"))
+    assert_eq(lines[#lines], "Watch report written to " .. WATCH_FILE)
+    local report = {}
+    for i = 1, #lines - 1 do report[i] = lines[i] end
+    assert_eq(w.files[WATCH_FILE], table.concat(report, "\n") .. "\n", "the file holds the printed report")
+
+    -- With the recording stopped the mod runs as before and nothing more is recorded.
+    assert_eq(SuitUp.toggle(AS), "9 bots suiting up.")
+    w.run_to(230)
+    assert_eq(w.console("watch", "report")[1], lines[1])
+end)
+
+test("watch commands: start, restart, report, stop, usage, server only; the status key", function()
+    local AS = make_env({}, {})
+    Commands.console({ "watch" }, AS)
+    Commands.console({ "watch", "bogus" }, AS)
+    assert_list(AS.logs, { "Watch only works on the server or in singleplayer.", Commands.WATCH_USAGE })
+    _G.Hook = make_hook()
+    Watch.install(AS, false)
+    assert_nil(AS.patches["Watch"], "a client has no watch")
+    assert_eq(#_G.Hook.adds, 0)
+
+    local w = watch_world()
+    assert_true(hook_by_id(w.hook, "AssignedSuits.WatchSample") ~= nil, "the sampler is a think hook")
+    assert_list(w.console("watch", "report"), { Watch.NO_RECORDING })
+    assert_list(w.console("watch", "stop"), { Watch.NO_RECORDING })
+    assert_nil(next(w.files), "no recording, no file")
+    local started = w.console("watch")
+    assert_eq(#started, 2)
+    assert_contains(started[2], "then type assignedsuits watch stop. It stops by itself after 10 minutes, 2000 events")
+    w.run_to(3)
+    SuitUp.toggle(w.AS)
+    assert_eq(w.console("watch")[1], "Watch restarted; the earlier recording is dropped.")
+    w.run_to(4)
+    local report = w.console("watch", "REPORT")
+    assert_eq(report[2], "Still recording.")
+    assert_false(has_line(report, "issue: 9 bots"), "the restart dropped the earlier recording")
+    assert_nil(next(w.files), "watch report writes nothing")
+    assert_true(Watch.active, "and does not stop the recording")
+    SuitUp.toggle(w.AS)
+    local stopped = w.console("watch", " Stop ")
+    assert_true(has_line(stopped, "[00:01] F8: dismiss: Suit-up dismissed for 9 bots."))
+    assert_eq(stopped[#stopped], "Watch report written to " .. WATCH_FILE)
+    assert_false(Watch.active)
+    assert_list(w.console("watch", "start"), { Commands.WATCH_USAGE })
+end)
+
+test("watch report: zero events, and a file that cannot be written", function()
+    local AS = home_world({}, {})
+    Watch.install(AS, true)
+    _G.Game.SaveFolder = "C:/Saves"
+    _G.File = { Write = function() error("disk full", 0) end }
+    Commands.console({ "watch" }, AS)
+    AS.logs = {}
+    Commands.console({ "watch", "stop" }, AS)
+    assert_list(AS.logs, {
+        "Assigned Suits watch: 00:00 recorded, 0 events.", "Stopped with assignedsuits watch stop.", "homeLockers=true",
+        "Every feature is on.", "Abnormal:", "Nothing abnormal.", "Timeline:", "No events.",
+        "Could not write the watch report: disk full",
+    })
+    _G.Game.SaveFolder = nil
+    AS.logs = {}
+    Commands.console({ "watch", "stop" }, AS)
+    assert_contains(AS.logs[#AS.logs], "Could not write the watch report: ")
+end)
+
+test("watch off: each recording call returns after one comparison, reading no argument and no clock", function()
+    local AS = make_env({}, {})
+    _G.Hook = make_hook()
+    Watch.install(AS, true)
+    local reads, clock_reads = 0, 0
+    -- Lazy details: these functions run only if the watch looks at its arguments.
+    local probe = setmetatable({}, {
+        __index = function() reads = reads + 1 end,
+        __len = function() reads = reads + 1 return 0 end,
+        __tostring = function() reads = reads + 1 return "probe" end,
+    })
+    Watch.clock = function() clock_reads = clock_reads + 1 return 0 end
+    Watch.f8("issue", probe, probe)
+    Watch.f8_text(probe, probe)
+    Watch.suit_choice(probe, "own")
+    Watch.find_before(probe)
+    Watch.find_after(probe)
+    Watch.put(probe, probe, probe)
+    Watch.tidy("auto", probe)
+    Watch.error(probe, probe)
+    Watch.round_end()
+    assert_eq(reads, 0, "no argument read")
+    assert_eq(clock_reads, 0, "no clock read")
+    AS.SuitUp = probe
+    hook_by_id(_G.Hook, "AssignedSuits.WatchSample")()
+    assert_eq(clock_reads, 1, "the sampler compares the clock with the next sample time once")
+    assert_eq(reads, 0, "and samples nothing")
+    AS.log_once("Ctx", "err")
+    assert_list(AS.once, { "Ctx: err" }, "log_once still logs")
+    assert_list(Watch.report(), { Watch.NO_RECORDING })
+end)
+
+test("watch limits: it stops itself at MAX_SECONDS, at MAX_EVENTS and at round end, logs one line, says why",
+    function()
+    local w = watch_world()
+    w.console("watch")
+    w.run_to(Watch.MAX_SECONDS - 1)
+    assert_true(Watch.active)
+    w.AS.logs = {}
+    w.run_to(Watch.MAX_SECONDS)
+    assert_false(Watch.active, "the sampler stops it at the time limit")
+    assert_list(w.AS.logs, {
+        "watch stopped at the time limit (600 seconds); type assignedsuits watch stop for the report.",
+    })
+    SuitUp.toggle(w.AS)
+    local lines = w.console("watch", "report")
+    assert_eq(lines[1], "Assigned Suits watch: 10:00 recorded, 0 events.")
+    assert_eq(lines[2], "Stopped at the time limit (600 seconds).")
+
+    -- An event past the limit is not added, even before the sampler's next turn.
+    w.console("watch")
+    w.now = w.now + Watch.MAX_SECONDS
+    w.AS.logs = {}
+    SuitUp.toggle(w.AS)
+    assert_false(Watch.active)
+    assert_eq(#w.AS.logs, 1)
+    assert_eq(w.console("watch", "report")[1], "Assigned Suits watch: 10:00 recorded, 0 events.")
+
+    Watch.MAX_EVENTS = 5
+    w.console("watch")
+    w.AS.logs = {}
+    SuitUp.toggle(w.AS)
+    assert_false(Watch.active, "stopped at the event limit")
+    assert_list(w.AS.logs, {
+        "watch stopped at the event limit (5 events); type assignedsuits watch stop for the report.",
+    })
+    lines = w.console("watch", "stop")
+    assert_eq(lines[1], "Assigned Suits watch: 00:00 recorded, 5 events.")
+    assert_eq(lines[2], "Stopped at the event limit (5 events).")
+    Watch.MAX_EVENTS = WATCH_LIMITS.MAX_EVENTS
+
+    w.console("watch")
+    local round_end = nil
+    for _, add in ipairs(w.hook.adds) do
+        if add.id == "AssignedSuits.WatchRoundEnd" then round_end = add end
+    end
+    assert_eq(round_end.event, "roundEnd")
+    w.AS.logs = {}
+    round_end.fn()
+    assert_false(Watch.active)
+    assert_list(w.AS.logs, { "watch stopped at round end; type assignedsuits watch stop for the report." })
+    assert_eq(w.console("watch", "report")[2], "Stopped at round end.")
+    round_end.fn()
+    assert_eq(#w.AS.logs, #w.console("watch", "report"), "a second round end logs nothing")
+end)
+
+test("watch: identical put-away decisions within 5 seconds of the first count on it; from 5 seconds a new event",
+    function()
+    local w = watch_world()
+    w.console("watch")
+    local bot, suit = w.bots[3], w.suits[3]
+    place(suit, nil)
+    for _, t in ipairs({ 10, 14.9, 15, 19.5 }) do
+        w.now = t
+        find_call(w.hook, bot, suit, w.lockers[11])
+    end
+    find_call(w.hook, w.bots[4], suit, w.lockers[11]) -- another bot asking: its own event
+    local timeline = section(w.console("watch", "report"), "Timeline:")
+    assert_list(timeline, {
+        "[00:10] Bot 3: Suit 3 #2003: home: Locker 3 #1003 (Airlock) (x2)",
+        "[00:15] Bot 3: Suit 3 #2003: home: Locker 3 #1003 (Airlock) (x2)",
+        "[00:19] Bot 4: Suit 3 #2003: home: Locker 3 #1003 (Airlock)",
+    })
+end)
+
+test("watch: every put-away outcome and the first filter an unusable home fails, without a second path check",
+    function()
+    local AS, hook, bot, suit, home = path_world()
+    local other = make_locker("Other")
+    local now = 0
+    Watch.clock = function() return now end
+    Watch.install(AS, true)
+    Watch.start(AS)
+    local function ask(pick, ignored)
+        now = now + 10
+        return run_find(hook, bot, suit, ignored, pick)
+    end
+    ask(other)
+    home.interactable = false
+    ask(other)
+    home.interactable = true
+    home.can_put = false
+    ask(other)
+    home.can_put = true
+    home.WorldPosition = { X = 20000, Y = 0 }
+    ask(other)
+    home.WorldPosition = { X = 500, Y = 0 }
+    home.Submarine = make_sub("Shuttle")
+    ask(other)
+    home.Submarine = MAIN_SUB
+    home.should = false
+    ask(other)
+    home.should = true
+    ask(other, { home })
+    bot.AIController = path_ai({ unreachable = true })
+    _G.LuaUserData.IsTargetType = function(obj) return obj.is_human == true end
+    ask(other)
+    assert_eq(#bot.AIController.calls, 1, "the After hook's path check only; the watch runs none")
+    HomeLocker.path_broken = true
+    home.access = false
+    ask(other)
+    home.access = true
+    home.Removed = true
+    ask(other)
+    home.Removed = false
+    local homeless = home_suit("homeless", BOT_NAME)
+    now = now + 10
+    run_find(hook, bot, homeless, nil, other)
+    local spare = home_suit("spare")
+    run_find(hook, bot, spare, nil, other)
+    run_find(hook, bot, make_item({ name = "tank", tags = TANK_TAGS }), nil, other)
+    AS.Config.homeLockers = false
+    now = now + 10
+    run_find(hook, bot, suit, nil, other)
+    local id = "#" .. suit.ID
+    assert_list(section(Watch.report(), "Timeline:"), {
+        "[00:10] " .. BOT_NAME .. ": suit " .. id .. ": home: Home #" .. home.ID .. " (Airlock)",
+        "[00:20] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (not interactable)",
+        "[00:30] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (full)",
+        "[00:40] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (too far)",
+        "[00:50] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (not on this sub)",
+        "[01:00] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (priority 0)",
+        "[01:10] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (unknown)",
+        "[01:20] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (no path)",
+        "[01:30] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (not interactable)",
+        "[01:40] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (gone)",
+        "[01:50] " .. BOT_NAME .. ": homeless #" .. homeless.ID .. ": no home yet",
+        "[01:50] " .. BOT_NAME .. ": spare #" .. spare.ID .. ": vanilla pick: unassigned",
+        "[02:00] " .. BOT_NAME .. ": suit " .. id .. ": setting off",
+    })
+
+    -- The reservation: a spare diverted to another locker, or left out with nowhere to go (only that is abnormal).
+    local w = reserved_world()
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    run_chain(w, w.spare, nil, w.a)
+    w.b.can_put = false
+    w.now = 2
+    run_chain(w, w.spare, nil, w.a)
+    run_chain(w, make_item({ name = "tank", tags = TANK_TAGS }), nil, w.a)
+    local lines = Watch.report()
+    assert_list(section(lines, "Timeline:"), {
+        "[00:00] " .. BOT_NAME .. ": spare #" .. w.spare.ID .. ": diverted from a reserved home to Locker B #"
+            .. w.b.ID .. " (Airlock)",
+        "[00:00] " .. BOT_NAME .. ": spare #" .. w.spare.ID .. ": no container: left out of a reserved home",
+    })
+    assert_true(has_line(section(lines, "Abnormal:"), "spare #" .. w.spare.ID .. " was dropped by a reservation"))
+    assert_false(has_line(section(lines, "Abnormal:"), "diverted"))
+end)
+
+test("watch: each suit put in a container, who put it there, and whether it is the suit's home", function()
+    local w = watch_world()
+    local bots, suits, lockers = w.bots, w.suits, w.lockers
+    w.console("watch")
+    w.now = 7
+    place(suits[4], nil)
+    w.put(lockers[4].OwnInventory, suits[4], bots[4])
+    w.put(lockers[11].OwnInventory, suits[5], nil)
+    w.put(lockers[11].OwnInventory, suits[6], w.captain)
+    w.put(lockers[1].OwnInventory, w.spares[2], bots[1])
+    w.put(lockers[9].OwnInventory, w.homeless[1], bots[1])
+    w.put({ Owner = bots[7] }, suits[7], bots[7]) -- picked up or worn: not a container
+    w.put(lockers[1].OwnInventory, w.junk, bots[1]) -- not a suit
+    local lines = w.console("watch", "report")
+    assert_list(section(lines, "Timeline:"), {
+        "[00:07] Bot 4: put Suit 4 #2004 (Bot 4's) in Locker 4 #1004 (Airlock), its home",
+        "[00:07] tidy: put Suit 5 #2005 (Bot 5's) in Spare Locker #1011 (Airlock), not its home"
+            .. " (Locker 5 #1005 (Airlock))",
+        "[00:07] player: put Suit 6 #2006 (Bot 6's) in Spare Locker #1011 (Airlock), its home",
+        "[00:07] Bot 1: put Spare B #2014 (unassigned) in Locker 1 #1001 (Airlock); it has no home",
+        "[00:07] Bot 1: put Homeless A #2011 (Bot 1's) in Locker 9 #1009 (Airlock); it has no home",
+    })
+    local abnormal = section(lines, "Abnormal:")
+    assert_true(has_line(abnormal, "Suit 5 #2005 went to Spare Locker #1011 (Airlock), not its home Locker 5 #1005"
+        .. " (Airlock) (put by tidy at [00:07]); last decision: no put-away decision recorded."))
+    assert_false(has_line(abnormal, " went to Locker"), "a suit put in its home, or one with no home, is fine")
+    assert_false(has_line(abnormal, "Suit 6 #2006 went"), "a player's put moves the home first")
+end)
+
+test("watch: the bot suit preference's choice (suit, owner, tier) and each tier escalation", function()
+    local AS, hook = install_ai()
+    Watch.install(AS, true)
+    Watch.start(AS)
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    finish_empty(hook, obj) -- own suit unreachable: escalates to unassigned
+    obj.targetItem = s.free
+    run_patch(hook, "HandlePotentialItems", obj, { deltaTime = 0.1 })
+    run_patch(hook, "HandlePotentialItems", obj, { deltaTime = 0.1 })
+    local other_bot = make_objective(make_bot(OTHER_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", other_bot)
+    other_bot.targetItem = s.other
+    run_patch(hook, "HandlePotentialItems", other_bot, { deltaTime = 0.1 })
+    local third = make_objective(make_bot("Third Bot", { s.other })) -- only another's suit on its sub
+    run_patch(hook, "FindTargetItemBefore", third)
+    third.targetItem = s.other
+    run_patch(hook, "HandlePotentialItems", third, { deltaTime = 0.1 })
+    local unsteered = make_objective(make_bot("Mask Seeker", s.list))
+    unsteered.targetItem = s.own
+    run_patch(hook, "HandlePotentialItems", unsteered, { deltaTime = 0.1 }) -- not a search the mod steers
+    local timeline = section(Watch.report(), "Timeline:")
+    assert_list(timeline, {
+        "[00:00] " .. BOT_NAME .. ": found no reachable suit in its tier; now trying unassigned suits",
+        "[00:00] " .. BOT_NAME .. ": chose free #" .. s.free.ID .. " (unassigned, tier unassigned) (x2)",
+        "[00:00] " .. OTHER_NAME .. ": chose other #" .. s.other.ID .. " (" .. OTHER_NAME .. "'s, tier own)",
+        "[00:00] Third Bot: chose other #" .. s.other.ID .. " (" .. OTHER_NAME .. "'s, tier another's)",
+    })
+    assert_eq(obj.targetItem, s.free, "the choice is untouched")
+end)
+
+test("watch: a bot in another crew member's suit is abnormal only while its own or an unassigned one was usable",
+    function()
+    local w = watch_world()
+    local bots, suits = w.bots, w.suits
+    w.console("watch")
+    w.run_to(4)
+    wear(bots[9], suits[10]) -- its own suit sits in Locker 9
+    suits[6].Removed = true
+    wear(bots[6], suits[5]) -- its own is gone, the spares are on the floor
+    w.run_to(9)
+    w.spares[1].Removed, w.spares[2].Removed = true, true
+    suits[8].Removed = true
+    wear(bots[8], suits[7]) -- no own suit and no unassigned one left
+    w.run_to(10)
+    local lines = w.console("watch", "stop")
+    local abnormal = section(lines, "Abnormal:")
+    assert_true(has_line(abnormal, "Bot 9 took another crew member's suit at [00:05]: now wears Suit 10 #2010"
+        .. " (Bot 10's); its own suit was on the sub."))
+    assert_true(has_line(abnormal, "Bot 6 took another crew member's suit at [00:05]: now wears Suit 5 #2005"
+        .. " (Bot 5's); an unassigned suit was on the sub."))
+    assert_false(has_line(abnormal, "Bot 8 took"))
+    assert_true(has_line(section(lines, "Timeline:"), "[00:10] Bot 8: now wears Suit 7 #2007 (Bot 7's)"))
+end)
+
+test("watch: not flagged when the recording ends first, the order is dismissed first, or the suit comes off",
+    function()
+    local w = watch_world()
+    local AS, bots, suits = w.AS, w.bots, w.suits
+    w.console("watch")
+    w.run_to(1)
+    SuitUp.toggle(AS)
+    w.run_to(30)
+    local abnormal = section(w.console("watch", "stop"), "Abnormal:")
+    assert_false(has_line(abnormal, "got the suit-up order"), "stopped before 60 seconds")
+
+    w.console("watch")
+    w.run_to(31)
+    wear(bots[1], suits[1])
+    w.run_to(40)
+    SuitUp.toggle(AS) -- dismiss, Bot 1 suited
+    w.run_to(150)
+    abnormal = section(w.console("watch", "stop"), "Abnormal:")
+    assert_false(has_line(abnormal, "still suited"), "stopped before 120 seconds")
+
+    w.console("watch")
+    w.run_to(151)
+    SuitUp.toggle(AS) -- issue
+    w.run_to(180)
+    SuitUp.toggle(AS) -- dismissed before 60 seconds
+    w.run_to(190)
+    take_off(bots[1])
+    w.run_to(400)
+    local lines = w.console("watch", "stop")
+    abnormal = section(lines, "Abnormal:")
+    assert_false(has_line(abnormal, "got the suit-up order"), "dismissed before 60 seconds")
+    assert_false(has_line(abnormal, "still suited"), "took its suit off")
+    assert_true(has_line(section(lines, "Timeline:"), "Bot 1: took its suit off"))
+end)
+
+test("watch: tidy runs that moved or could not move something, F8 presses refused or failed, and errors", function()
+    stub_permissions()
+    local w = watch_world()
+    local AS, suits, lockers = w.AS, w.suits, w.lockers
+    w.console("watch")
+    w.console("tidy") -- nothing to tidy: no event
+    movable(suits[3], { n = 0 })
+    place(suits[3], lockers[11])
+    w.console("tidy")
+    w.junk.Container = lockers[2]
+    place(suits[2], lockers[11])
+    w.now = 3
+    w.console("tidy")
+    w.now = 4
+    local crewmate = make_client(make_char({ name = "Bob", is_bot = false }))
+    assert_eq(SuitUp.handle_request(crewmate, AS), SuitUp.REFUSE)
+    _G.OrderPrefab = clr_property({}, "Prefabs", function() return {} end)
+    assert_eq(SuitUp.toggle(AS), SuitUp.OFF_TEXT)
+    assert_eq(SuitUp.toggle(AS), SuitUp.OFF_TEXT)
+    HomeLocker.disable(AS, "HomeLockerContainer", "boom\nstack line")
+    HomeLocker.disable(AS, "HomeLockerContainer", "boom\nstack line")
+    local lines = w.console("watch", "report")
+    assert_contains(lines[4], "HomeLockers=OFF: disabled after an error in HomeLockerContainer")
+    assert_contains(lines[4], "SuitUp=OFF: disabled after an error in SuitUp")
+    local timeline = section(lines, "Timeline:")
+    -- The prefab error carries the file position Lua adds; compare up to it.
+    assert_true(string.find(timeline[6], "^%[00:04%] error: SuitUp: .*order prefab prepareforexpedition not found$")
+        ~= nil, timeline[6])
+    timeline[6] = "error: SuitUp"
+    assert_list(timeline, {
+        "[00:00] manual tidy: Suit 3 -> Bot 3: Locker 11 to its home, Locker 3",
+        "[00:00] manual tidy: Tidied 1 suit.",
+        "[00:03] manual tidy: Suit 2 -> Bot 2: stays in Locker 11 (its home, Locker 2, is full)",
+        "[00:03] manual tidy: Tidied 0 suits; 1 could not go home (run assignedsuits homes).",
+        "[00:04] F8 by Bob: " .. SuitUp.REFUSE,
+        "error: SuitUp",
+        "[00:04] F8: " .. SuitUp.OFF_TEXT,
+        "[00:04] F8: " .. SuitUp.OFF_TEXT,
+        "[00:04] error: HomeLockerContainer: boom",
+    })
+    local abnormal = section(lines, "Abnormal:")
+    assert_eq(#abnormal, 4, "home lockers are off now, so no mix-up lines")
+    assert_eq(abnormal[1], "manual tidy at [00:03]: Suit 2 -> Bot 2: stays in Locker 11 (its home, Locker 2, is full)")
+    assert_eq(abnormal[2], "manual tidy at [00:03]: Tidied 0 suits; 1 could not go home (run assignedsuits homes).")
+    assert_contains(abnormal[3], "Error at [00:04]: SuitUp: ")
+    assert_eq(abnormal[4], "Error at [00:04]: HomeLockerContainer: boom")
+    assert_eq(#AS.once, 3, "each log_once still logs")
+end)
+
+test("watch fail-safe: a throw inside the watch never reaches F8; it stops, logs once, OFF until the next install",
+    function()
+    local player = make_char({ name = "Cooper", is_bot = false })
+    local controlled_bot = make_order_bot("Controlled")
+    local bots = {
+        make_order_bot("A"), make_order_bot("B"),
+        make_order_bot("Vanilla", { orders = { make_order("prepareforexpedition", player) } }),
+        controlled_bot,
+    }
+    local AS, prefab = suitup_world({ player, table.unpack(bots) }, controlled_bot)
+    _G.Hook = make_hook()
+    AS.patches["SuitUp"] = "on"
+    Watch.install(AS, true)
+    Watch.start(AS)
+    Watch.clock = function() error("clock broke") end
+    assert_eq(SuitUp.toggle(AS), "2 bots suiting up.")
+    assert_list(prefab.create_calls, { 0, 0 })
+    for i = 1, 2 do
+        assert_eq(#bots[i].set_order_calls, 1)
+        assert_eq(bots[i].set_order_calls[1].order.ManualPriority, 3)
+    end
+    assert_eq(#bots[3].set_order_calls, 0)
+    assert_false(SuitUp.disabled)
+    assert_eq(AS.patches["SuitUp"], "on")
+    assert_false(Watch.active)
+    assert_contains(AS.patches["Watch"], "OFF: ")
+    assert_contains(AS.patches["Watch"], "clock broke")
+    assert_eq(#AS.once, 1)
+    assert_contains(AS.once[1], "Watch: ")
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 2 bots.")
+    assert_eq(#AS.once, 1, "logged once")
+    assert_list(Watch.start(AS), { Watch.BROKEN_TEXT })
+    Watch.clock = function() return 0 end
+    assert_contains(Watch.report()[2], "Stopped after an error: ")
+
+    -- The sampler and the report: the same.
+    Watch.install(AS, true)
+    assert_eq(AS.patches["Watch"], "on", "the next install switches it back on")
+    assert_false(Watch.broken)
+    Watch.start(AS)
+    AS.SuitUp = { eligible_bots = function() error("crew list broke") end }
+    Watch.clock = function() return 5 end
+    hook_by_id(_G.Hook, "AssignedSuits.WatchSample")()
+    assert_false(Watch.active)
+    assert_contains(AS.patches["Watch"], "crew list broke")
+    AS.SuitUp = SuitUp
+    Watch.install(AS, true)
+    Watch.start(AS)
+    local config = AS.Config
+    AS.Config = setmetatable({}, { __index = function() error("config broke") end })
+    local lines = Watch.report()
+    AS.Config = config
+    assert_eq(#lines, 1)
+    assert_contains(lines[1], "Could not build the watch report: ")
+    assert_contains(AS.patches["Watch"], "config broke")
+    assert_false(Watch.active)
+end)
+
+test("watch fail-safe: a throw while the reservation and the home override run changes none of their writes",
+    function()
+    -- The reservation scenario: C would outscore B but is on vanilla's ignored list.
+    local c = make_locker("Locker C", CABINET_TAGS)
+    c.restricted = true
+    local w = reserved_world({ c })
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    local broken = setmetatable({}, { __index = function(_, key) error("ownership broke: " .. tostring(key)) end })
+    w.AS.Ownership = broken -- the watch's view only; home lockers keep their own
+    local writes, values = run_before(w, w.spare, clr_enumerable({ c }))
+    assert_list(writes, { "suitableContainer", "ReturnValue", "PreventExecution" })
+    assert_eq(values.suitableContainer, w.b)
+    assert_true(values.ReturnValue)
+    assert_true(values.PreventExecution)
+    assert_eq(values.itemIndex, 0)
+    assert_false(HomeLocker.reserve_off)
+    assert_eq(w.AS.patches["HomeLockerReserve"], "on")
+    assert_contains(w.AS.patches["Watch"], "ownership broke")
+    assert_false(Watch.active)
+
+    w.AS.Ownership = Ownership
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    w.AS.Ownership = broken
+    local chain = run_chain(w, w.mechanic_suit, nil, w.b)
+    assert_eq(chain.slot, w.a, "the home override still wins")
+    assert_true(chain.result)
+    assert_list(chain.after, { "suitableContainer", "ReturnValue" })
+    assert_eq(w.AS.patches["HomeLockerContainer"], "on")
+    assert_false(HomeLocker.disabled)
+    assert_contains(w.AS.patches["Watch"], "ownership broke")
+    assert_false(Watch.active)
+    w.AS.Ownership = Ownership
+end)
+
+test("init.lua loads the watch and installs it on the server", function()
+    _G.SERVER = true
+    _G.CLIENT = false
+    _G.Game = { SaveFolder = "C:/Saves", IsSingleplayer = false, AddCommand = function() end }
+    _G.File = { Exists = function() return false end, Write = function() end }
+    _G.json = { serialize = function() return "{}" end }
+    _G.Hook = make_hook()
+    _G.LuaUserData = { RegisterType = function() return {} end, MakeFieldAccessible = function() end }
+    _G.Descriptors = { ["Barotrauma.AIObjectiveGetItem"] = {} }
+    _G.Networking = { Receive = function() end }
+    local real_print = print
+    _G.print = function() end
+    local ok, err = pcall(function() assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT) end)
+    _G.print = real_print
+    assert_true(ok, tostring(err))
+    local AS = _G.AssignedSuits
+    assert_eq(AS.patches["Watch"], "on")
+    assert_true(hook_by_id(_G.Hook, "AssignedSuits.WatchSample") ~= nil)
+    assert_true(AS.log_once_unwatched ~= nil, "log_once records while watching")
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))
