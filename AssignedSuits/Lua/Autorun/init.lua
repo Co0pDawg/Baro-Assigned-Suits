@@ -2,6 +2,7 @@
 -- hotkey crew-picker UI, slot/world tooltips, SP/MP sync, and a suit-up hotkey for every bot.
 
 AssignedSuits = {}
+-- The package folder: LuaCs calls each autorun listed in ModConfig.xml with it (LuaScriptManagementService.cs:581).
 AssignedSuits.Path = ...
 AssignedSuits.VERSION = "1.0.0"
 AssignedSuits.patches = {}
@@ -132,5 +133,5 @@ end
 
 AS.log("loaded (v" .. AS.VERSION .. ", "
     .. (authoritative and client and "singleplayer" or (authoritative and "server" or "client"))
-    .. "). Type assignedsuits in console or press " .. tostring(AS.Config.hotkey) .. "; "
-    .. tostring(AS.Config.suitUpHotkey) .. " suits up the bots.")
+    .. "). Type assignedsuits in console or press " .. AS.Commands.key_label(AS, "picker") .. "; "
+    .. AS.Commands.key_label(AS, "suit_up") .. " suits up the bots.")

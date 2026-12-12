@@ -12,12 +12,13 @@ The in-game steps for Barotrauma 1.15.38.1. One package:
 ## Before you start
 
 - [ ] The in-game checks in `TESTING.md` pass. Don't upload before they do.
-- [ ] From the repo root, all three are green:
+- [ ] From the repo root, all four are green:
 
   ```
   lua tests/run_tests.lua
   pwsh -NoProfile -File tools/run_moonsharp.ps1
   luacheck --config tests/.luacheckrc AssignedSuits/Lua tests/run_tests.lua
+  pwsh -NoProfile -File tests/check_xml.ps1 -GameDir "<Barotrauma install>"
   ```
 - [ ] `<Barotrauma>/LocalMods/AssignedSuits` matches the repo's `AssignedSuits` folder. If it doesn't, copy the
   folder over it.

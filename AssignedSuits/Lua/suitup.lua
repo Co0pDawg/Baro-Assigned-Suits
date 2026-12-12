@@ -338,11 +338,21 @@ local function check_indoor(entry, AS)
     return true
 end
 
--- After an F8 dismiss (setting dismissIndoorSuits, on unless false): every bot in `entries` that held the mod's
+-- Whether a dismiss takes indoor suits off: the Mod Settings checkbox where it decides (UI.indoor_setting,
+-- singleplayer), else dismissIndoorSuits from AssignedSuits.json (on unless false). Read at each dismiss; never throws.
+function SuitUp.indoor_enabled(AS)
+    if AS.UI ~= nil and AS.UI.indoor_setting ~= nil then
+        local ok, value = pcall(AS.UI.indoor_setting, AS)
+        if ok and type(value) == "boolean" then return value end
+    end
+    return AS.Config.dismissIndoorSuits ~= false
+end
+
+-- After an F8 dismiss (SuitUp.indoor_enabled): every bot in `entries` that held the mod's
 -- order and wears a suit wearable indoors goes on the pending list. Returns how many; never throws.
 function SuitUp.schedule_indoor_off(AS, entries)
     indoor = nil
-    if SuitUp.indoor_broken or AS.Config.dismissIndoorSuits == false then return 0 end
+    if SuitUp.indoor_broken or not SuitUp.indoor_enabled(AS) then return 0 end
     local ok, count = pcall(function()
         local list = {}
         for _, entry in ipairs(entries) do

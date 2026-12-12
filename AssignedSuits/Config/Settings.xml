@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Assigned Suits page in Settings > Mod Settings (LuaCs). Shape: SettingsFileParserService.cs:72-125.
+     Names become XML element names in the saved file, so they have no spaces. Texts: Texts/English.xml, keys
+     Assigned_x0020_Suits.<Name>.DisplayName / .Tooltip / .DisplayCategory. The page lists the rows in file order
+     (LuaCsPackageSettings.cs:24-27) with a heading each time the category changes (:88-97).
+     Client only (ModConfig.xml): "control" exists only on the client (SettingsFactoryRegistrationProvider.cs:52-58),
+     and a dedicated server has no page, so there the server's AssignedSuits.json decides DismissIndoorSuits. -->
+<Configuration>
+  <Settings>
+    <Setting Name="PickerKey" Type="control" Value="F7" />
+    <Setting Name="SuitUpKey" Type="control" Value="F8" />
+    <Setting Name="DismissIndoorSuits" Type="bool" Value="true" />
+  </Settings>
+</Configuration>

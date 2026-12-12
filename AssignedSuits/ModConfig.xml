@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LuaCs mod config, read by path (ModConfigService.cs:135-139), so filelist.xml does not list it.
+     With this file LuaCs no longer scans Lua/Autorun (ModConfigService.cs:98-103), so init.lua is listed here, with no
+     Target, so it runs on a client, in singleplayer and on a dedicated server as before. LuaCs calls every autorun
+     with the package folder and a mod table (LuaScriptManagementService.cs:568-581), the same call the old
+     Lua/Autorun scan made, so init.lua's `...` (AssignedSuits.Path) is unchanged. The other modules are not listed:
+     init.lua loads them itself with dofile(AssignedSuits.Path .. ...), in the same order as before, and dofile may
+     read any file in a mod folder (LuaCsUtility.cs:31-53, LuaScriptManagementService.cs:217-236).
+     The settings page is client only: the "control" setting type exists only on the client
+     (SettingsFactoryRegistrationProvider.cs:52-58), and a Config with Target="Client" is skipped on a server
+     (ConfigService.cs:326-334, 352). -->
+<ModConfig>
+  <Lua File="%ModDir%/Lua/Autorun/init.lua" IsAutorun="true" />
+  <Config File="%ModDir%/Config/Settings.xml" Target="Client" />
+</ModConfig>

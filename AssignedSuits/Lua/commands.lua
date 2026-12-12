@@ -12,8 +12,9 @@ Commands.DESCRIPTIONS = {
     { "assign <name|me>", "assign the suit you hover, look at or wear to a crew member, or to yourself" },
     { "unassign", "unassign the suit you hover, look at or wear" },
     { "suitup", "order every bot to suit up, or dismiss that order (the same as the suit-up hotkey)" },
-    { "hotkey <key>", "set the key that opens the assign picker (default F7)" },
-    { "suithotkey <key>", "set the suit-up key (default F8)" },
+    { "hotkey <key>",
+        "set the key that opens the assign picker (default F7) (older LuaCs only; otherwise use Mod Settings)" },
+    { "suithotkey <key>", "set the suit-up key (default F8) (older LuaCs only; otherwise use Mod Settings)" },
     { "homelockers <on|off>", "turn home lockers on or off: bots put an assigned suit back in its own locker" },
     { "indoorsuits <on|off>",
         "turn on or off taking indoor-wearable suits (PUCS and the like) off the bots after an F8 dismiss" },
@@ -338,6 +339,22 @@ function Commands.watch(AS, what)
     return AS.Watch.start(AS)
 end
 
+-- The key in use ("picker" or "suit_up"): from the Mod Settings page when it is in force, else from the JSON.
+function Commands.key_label(AS, which)
+    if AS.UI ~= nil then return AS.UI.key_label(AS, which) end
+    return tostring(AS.Config[which == "picker" and "hotkey" or "suitUpHotkey"])
+end
+
+local function is_key_page_active(AS)
+    return AS.UI ~= nil and AS.UI.settings ~= nil
+end
+
+-- The dismissIndoorSuits value in force: the Mod Settings checkbox where it decides, else the JSON.
+local function indoor_in_force(AS)
+    if AS.SuitUp ~= nil then return AS.SuitUp.indoor_enabled(AS) end
+    return AS.Config.dismissIndoorSuits ~= false
+end
+
 function Commands.console(args, AS)
     args = AS.Ownership.to_array(args)
     local sub = string.lower(trim(tostring(args[1] or "list")))
@@ -357,12 +374,12 @@ function Commands.console(args, AS)
         for _, line in ipairs(lines) do AS.log(line) end
         return
     elseif sub == "list" or sub == "status" then
-        AS.log("v" .. AS.VERSION .. " | hotkey=" .. tostring(AS.Config.hotkey)
-            .. " | suitUpHotkey=" .. tostring(AS.Config.suitUpHotkey)
+        AS.log("v" .. AS.VERSION .. " | hotkey=" .. Commands.key_label(AS, "picker")
+            .. " | suitUpHotkey=" .. Commands.key_label(AS, "suit_up")
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
             .. " | tooltip=" .. tostring(AS.Config.enableTooltip)
             .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true)
-            .. " | dismissIndoorSuits=" .. tostring(AS.Config.dismissIndoorSuits ~= false))
+            .. " | dismissIndoorSuits=" .. tostring(indoor_in_force(AS)))
         local patch_list = {}
         for k, v in pairs(AS.patches or {}) do
             patch_list[#patch_list + 1] = k .. "=" .. tostring(v)
@@ -402,6 +419,10 @@ function Commands.console(args, AS)
         AS.log(text or "Suit-up request sent; the server replies in chat.")
         return
     elseif sub == "hotkey" or sub == "suithotkey" then
+        if is_key_page_active(AS) then
+            AS.log(AS.UI.CHANGE_KEYS_TEXT)
+            return
+        end
         local field = sub == "hotkey" and "hotkey" or "suitUpHotkey"
         local example = sub == "hotkey" and "F7" or "F8"
         local spec = trim(tostring(args[2] or ""))
@@ -448,6 +469,10 @@ function Commands.console(args, AS)
         AS.log("homeLockers = " .. tostring(value) .. " (saved). In multiplayer the server's config decides.")
         return
     elseif sub == "indoorsuits" then
+        if AS.UI ~= nil and AS.UI.indoor_setting(AS) ~= nil then
+            AS.log(AS.UI.CHANGE_INDOOR_TEXT)
+            return
+        end
         local arg = string.lower(trim(tostring(args[2] or "")))
         local value
         if arg == "on" or arg == "true" then

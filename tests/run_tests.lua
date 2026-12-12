@@ -27,7 +27,7 @@ local STUB_GLOBALS = {
     "AssignedSuits", "Character", "Item", "Game", "Hook", "LuaUserData", "Descriptors", "CLIENT", "SERVER", "GUI",
     "Color", "ChatMessage", "ChatMessageType", "Networking", "DeliveryMethod", "ClientPermissions", "Entity",
     "Inventory", "Keys", "PlayerInput", "RichString", "ColoredText", "File", "json", "InvSlotType", "Client",
-    "Submarine",
+    "Submarine", "ConfigService", "SettingControl", "SettingBase", "ContentPackageManager",
 }
 
 local REAL_CLOCK = HomeLocker.clock
@@ -59,6 +59,7 @@ local function reset_globals()
     Watch.install({ patches = {} }, false) -- drops any recording and the broken flag
     UI.picker_frame = nil
     UI.picker_suit = nil
+    UI.settings = nil
 end
 
 local function assert_eq(actual, expected, msg)
@@ -5412,6 +5413,354 @@ test("init.lua loads the watch and installs it on the server", function()
     assert_true(AS.Config.dismissIndoorSuits, "a new config: on")
     assert_true(hook_by_id(_G.Hook, "AssignedSuits.WatchSample") ~= nil)
     assert_true(AS.log_once_unwatched ~= nil, "log_once records while watching")
+end)
+
+-- Tests: K. the Mod Settings page (the two keys and the indoor-suits checkbox) -------------------------------------
+
+-- A LuaCs SettingControl. IsHit and GetStringValue are called with a colon, so they get the setting as self.
+local function key_setting(name)
+    local setting = { name = name, hit = false, polls = 0, throws = nil, no_name = false }
+    function setting:IsHit()
+        self.polls = self.polls + 1
+        if self.throws ~= nil then error(self.throws, 0) end
+        return self.hit
+    end
+    function setting:GetStringValue()
+        if self.no_name then error("no member GetStringValue", 0) end
+        return self.name
+    end
+    return setting
+end
+
+-- The page as LuaCs serves it: the package among the enabled ones (found by name), the kind tables LuaCs puts in
+-- the globals, and ConfigService.TryGetConfig(kind, package, name) returning found, setting.
+local function stub_settings_page()
+    local package = { Name = "Assigned Suits" }
+    local page = {
+        settings = {
+            PickerKey = key_setting("F6"),
+            SuitUpKey = key_setting("F9"),
+            DismissIndoorSuits = { Value = true },
+        },
+        lookups = {},
+    }
+    _G.SettingControl = { kind = "control" }
+    _G.SettingBase = { Boolean = { kind = "bool" } }
+    local kinds = { PickerKey = _G.SettingControl, SuitUpKey = _G.SettingControl,
+        DismissIndoorSuits = _G.SettingBase.Boolean }
+    _G.ContentPackageManager = { EnabledPackages = { All = { { Name = "LuaCsForBarotrauma" }, package } } }
+    _G.ConfigService = {
+        TryGetConfig = function(kind, pkg, name)
+            page.lookups[#page.lookups + 1] = name
+            local setting = page.settings[name]
+            if pkg ~= package or setting == nil or kind ~= kinds[name] then return false, nil end
+            return true, setting
+        end,
+    }
+    return page
+end
+
+-- PlayerInput for the JSON keys: `hit` is the key hit this frame, `held` the keys held down.
+local function stub_json_input(hit, held)
+    held = held or {}
+    _G.Keys = setmetatable({}, { __index = function(_, key) return key end })
+    _G.PlayerInput = {
+        KeyHit = function(key) return key == hit end,
+        KeyDown = function(key) return held[key] == true end,
+    }
+end
+
+local function install_ui(AS)
+    _G.CLIENT = true
+    _G.Hook = make_hook()
+    _G.LuaUserData = { RegisterType = function() end, CreateStatic = function() return function() return {} end end }
+    UI.install(AS)
+    return _G.Hook
+end
+
+local function fallback_line(why, hotkey)
+    return "key settings unavailable (" .. why .. "); using hotkey=" .. (hotkey or "F7")
+        .. ", suitUpHotkey=F8 from AssignedSuits.json"
+end
+
+test("key settings: both keys and the checkbox read once at install by package name; the think hook polls the keys",
+    function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    stub_json_input("F7") -- the JSON picker key is hit every frame: it does nothing while the page is in force
+    local hook = install_ui(AS)
+    assert_list(page.lookups, { "PickerKey", "SuitUpKey", "DismissIndoorSuits" })
+    assert_eq(AS.patches["KeySettings"], "on")
+    assert_eq(#AS.logs, 0, "no fallback line")
+    assert_eq(page.settings.PickerKey.polls, 1, "probed once at install")
+    assert_eq(page.settings.SuitUpKey.polls, 1, "probed once at install")
+    local requests, notes = 0, {}
+    AS.SuitUp = { request = function() requests = requests + 1 return "suiting up" end }
+    _G.Game.RoundStarted = true
+    _G.GUI = { KeyboardDispatcher = {}, AddMessage = function(text) notes[#notes + 1] = text end }
+    _G.Color = function() return {} end
+    local think = hook_by_id(hook, "AssignedSuits.UIThink")
+    think()
+    assert_eq(requests, 0, "the JSON key does nothing while the page is in force")
+    assert_eq(#notes, 0)
+    page.settings.SuitUpKey.hit = true
+    think()
+    assert_eq(requests, 1, "the page's suit-up key")
+    assert_eq(notes[1], "suiting up")
+    page.settings.SuitUpKey.hit = false
+    page.settings.PickerKey.hit = true
+    think()
+    assert_eq(requests, 1)
+    assert_eq(notes[2], "Hover a diving suit slot, focus a suit, or wear one to assign it.", "the picker path")
+    assert_eq(page.settings.PickerKey.polls, 4, "the probe, then once per frame")
+end)
+
+test("key settings: no press while typing in chat or with an input-blocking menu open", function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    local hook = install_ui(AS)
+    local requests = 0
+    AS.SuitUp = { request = function() requests = requests + 1 end }
+    _G.Game.RoundStarted = true
+    page.settings.SuitUpKey.hit = true
+    local think = hook_by_id(hook, "AssignedSuits.UIThink")
+    _G.GUI = { KeyboardDispatcher = { Subscriber = {} } }
+    think()
+    assert_eq(requests, 0, "typing in chat")
+    _G.GUI = { KeyboardDispatcher = {}, InputBlockingMenuOpen = true }
+    think()
+    assert_eq(requests, 0, "an input-blocking menu")
+    _G.GUI.InputBlockingMenuOpen = false
+    think()
+    assert_eq(requests, 1, "the same press with nothing blocking")
+end)
+
+test("key settings fallback: each cause gives one log line, KeySettings=OFF and the JSON keys, modifiers included",
+    function()
+    local cases = {
+        { why = "no ConfigService in this LuaCs", setup = function() _G.ConfigService = nil end },
+        { why = "package Assigned Suits not found",
+            setup = function() _G.ContentPackageManager.EnabledPackages.All = { { Name = "Other" } } end },
+        { why = "setting SuitUpKey not found", setup = function(page) page.settings.SuitUpKey = nil end },
+        { why = "boom", setup = function(page) page.settings.PickerKey.throws = "boom\nstack line" end },
+    }
+    for _, case in ipairs(cases) do
+        UI.settings = nil
+        local AS = make_env({}, {})
+        AS.Config.hotkey = "Ctrl+U"
+        local page = stub_settings_page()
+        case.setup(page)
+        install_ui(AS)
+        assert_list(AS.logs, { fallback_line(case.why, "Ctrl+U") }, case.why)
+        assert_eq(AS.patches["KeySettings"], "OFF: " .. case.why)
+        assert_nil(UI.settings, case.why)
+        stub_json_input("U", { LeftControl = true })
+        assert_true(UI.is_key_pressed(AS, "picker", false), case.why .. ": Ctrl+U")
+        assert_false(UI.is_key_pressed(AS, "picker", true), case.why .. ": not while typing")
+        stub_json_input("U")
+        assert_false(UI.is_key_pressed(AS, "picker", false), case.why .. ": U without Ctrl")
+        stub_json_input("F8")
+        assert_true(UI.is_key_pressed(AS, "suit_up", false), case.why .. ": F8")
+        assert_eq(#AS.logs, 1, case.why .. ": still one line")
+    end
+end)
+
+test("key settings: a throw from IsHit at run time switches to the JSON keys once, never per frame", function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    install_ui(AS)
+    assert_eq(AS.patches["KeySettings"], "on")
+    page.settings.PickerKey.throws = "input gone"
+    stub_json_input("F7")
+    assert_true(UI.is_key_pressed(AS, "picker", false), "frame 1: the JSON key answers at once")
+    assert_list(AS.logs, { fallback_line("IsHit failed: input gone") })
+    assert_eq(AS.patches["KeySettings"], "OFF: IsHit failed: input gone")
+    local polls = page.settings.PickerKey.polls
+    assert_true(UI.is_key_pressed(AS, "picker", false), "frame 2: the JSON key")
+    assert_false(UI.is_key_pressed(AS, "suit_up", false), "F8 is not hit")
+    stub_json_input("F8")
+    assert_true(UI.is_key_pressed(AS, "suit_up", false), "the JSON suit-up key")
+    assert_eq(page.settings.PickerKey.polls, polls, "the page's key is not polled again")
+    assert_eq(page.settings.SuitUpKey.polls, 1, "nor the other one")
+    assert_eq(#AS.logs, 1, "one line, not one per frame")
+end)
+
+test("hotkey and suithotkey: with the page in force they change nothing; in the fallback they save as before",
+    function()
+    local AS = make_env({}, {})
+    local saves = 0
+    AS.save_config = function() saves = saves + 1 end
+    stub_settings_page()
+    install_ui(AS)
+    AS.logs = {}
+    Commands.console({ "hotkey", "F5" }, AS)
+    Commands.console({ "suithotkey", "F6" }, AS)
+    Commands.console({ "hotkey" }, AS)
+    for i = 1, 3 do
+        assert_eq(AS.logs[i], "Change the keys in Settings > Mod Settings > Assigned Suits.")
+    end
+    assert_eq(AS.Config.hotkey, "F7")
+    assert_eq(AS.Config.suitUpHotkey, "F8")
+    assert_eq(saves, 0)
+    UI.use_json_keys(AS, "test")
+    AS.logs = {}
+    Commands.console({ "hotkey", "F5" }, AS)
+    Commands.console({ "suithotkey", "Ctrl+F6" }, AS)
+    assert_eq(AS.Config.hotkey, "F5")
+    assert_eq(AS.Config.suitUpHotkey, "Ctrl+F6")
+    assert_eq(saves, 2)
+    assert_list(AS.logs, { "Hotkey set to F5 and saved.", "Suit-up hotkey set to Ctrl+F6 and saved." })
+    local described = 0
+    for _, entry in ipairs(Commands.DESCRIPTIONS) do
+        if entry[1] == "hotkey <key>" or entry[1] == "suithotkey <key>" then
+            assert_contains(entry[2], "(older LuaCs only; otherwise use Mod Settings)")
+            described = described + 1
+        end
+    end
+    assert_eq(described, 2)
+    assert_contains(Commands.USAGE, "hotkey <key> | suithotkey <key>")
+end)
+
+test("status line: the keys in use, from the page (words when unreadable) or from the JSON", function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    install_ui(AS)
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(AS.logs[1], "v0.1.0 | hotkey=F6 | suitUpHotkey=F9 | ")
+    assert_true(has_line(AS.logs, "KeySettings=on"))
+    page.settings.PickerKey.no_name = true
+    page.settings.SuitUpKey.name = 42
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(AS.logs[1], " | hotkey=the picker key | suitUpHotkey=the suit-up key | ")
+    UI.use_json_keys(AS, "test")
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(AS.logs[1], " | hotkey=F7 | suitUpHotkey=F8 | ")
+    assert_true(has_line(AS.logs, "KeySettings=OFF: test"))
+end)
+
+-- Runs init.lua as a singleplayer client, or as a dedicated server. Returns the mod table and the printed lines.
+local function run_init(is_server)
+    _G.SERVER = is_server
+    _G.CLIENT = not is_server
+    _G.Game = { SaveFolder = "C:/Saves", IsSingleplayer = not is_server, AddCommand = function() end }
+    _G.File = { Exists = function() return false end, Write = function() end }
+    _G.json = { serialize = function() return "{}" end }
+    _G.Hook = make_hook()
+    _G.LuaUserData = { RegisterType = function() return {} end, MakeFieldAccessible = function() end,
+        CreateStatic = function() return function() return {} end end }
+    _G.Descriptors = { ["Barotrauma.AIObjectiveGetItem"] = {} }
+    _G.Networking = { Receive = function() end }
+    local printed = {}
+    local real_print = print
+    _G.print = function(line) printed[#printed + 1] = tostring(line) end
+    local ok, err = pcall(function() assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT) end)
+    _G.print = real_print
+    assert_true(ok, tostring(err))
+    return _G.AssignedSuits, printed
+end
+
+test("load line: the page's keys in singleplayer, the JSON keys without it; a dedicated server reads no settings",
+    function()
+    stub_settings_page()
+    local AS, printed = run_init(false)
+    assert_eq(AS.patches["KeySettings"], "on")
+    assert_true(has_line(printed, "loaded (v1.0.0, singleplayer). Type assignedsuits in console or press F6; F9 suits"
+        .. " up the bots."), table.concat(printed, " / "))
+
+    _G.ConfigService = nil
+    AS, printed = run_init(false)
+    assert_eq(AS.patches["KeySettings"], "OFF: no ConfigService in this LuaCs")
+    assert_true(has_line(printed, fallback_line("no ConfigService in this LuaCs")))
+    assert_true(has_line(printed, "or press F7; F8 suits up the bots."), table.concat(printed, " / "))
+
+    stub_settings_page()
+    _G.ConfigService = { TryGetConfig = function() error("a dedicated server must not read the settings") end }
+    _G.ContentPackageManager = nil
+    AS, printed = run_init(true)
+    assert_nil(AS.UI, "no UI on a dedicated server")
+    assert_nil(AS.patches["KeySettings"])
+    assert_true(has_line(printed, "loaded (v1.0.0, server). Type assignedsuits in console or press F7; F8 suits up"),
+        table.concat(printed, " / "))
+    assert_false(has_line(printed, "key settings"))
+    assert_false(has_line(printed, "error"), table.concat(printed, " / "))
+    assert_true(SuitUp.indoor_enabled(AS), "a dedicated server: the JSON decides")
+end)
+
+test("indoor suits checkbox: decides each dismiss in singleplayer; a change between two dismisses counts", function()
+    local w = report_world({ singleplayer = true })
+    make_safe(w)
+    local page = stub_settings_page()
+    UI.settings = UI.load_settings(w.AS)
+    w.AS.Config.dismissIndoorSuits = true
+    page.settings.DismissIndoorSuits.Value = false
+    w.run_to(1)
+    SuitUp.toggle(w.AS)
+    w.run_to(10)
+    local text = SuitUp.toggle(w.AS)
+    assert_nil(string.find(text, "indoor", 1, true), "checkbox off beats the JSON's true: " .. text)
+    assert_eq(SuitUp.indoor_pending(), 0)
+    page.settings.DismissIndoorSuits.Value = true
+    w.AS.Config.dismissIndoorSuits = false
+    SuitUp.toggle(w.AS)
+    text = SuitUp.toggle(w.AS)
+    assert_contains(text, "; 2 indoor suits will come off.", "checkbox on since the last dismiss")
+    assert_eq(SuitUp.indoor_pending(), 2)
+    w.AS.logs = {}
+    Commands.console({ "status" }, w.AS)
+    assert_contains(w.AS.logs[1], " | dismissIndoorSuits=true", "the status shows the checkbox")
+    local saves = 0
+    w.AS.save_config = function() saves = saves + 1 end
+    Commands.console({ "indoorsuits", "on" }, w.AS)
+    Commands.console({ "indoorsuits" }, w.AS)
+    assert_eq(w.AS.logs[#w.AS.logs - 1], "Change this in Settings > Mod Settings > Assigned Suits.")
+    assert_eq(w.AS.logs[#w.AS.logs], "Change this in Settings > Mod Settings > Assigned Suits.")
+    assert_false(w.AS.Config.dismissIndoorSuits, "the JSON is not written")
+    assert_eq(saves, 0)
+end)
+
+test("indoor suits checkbox fallback: older LuaCs, multiplayer, a dedicated server or a failed read use the JSON",
+    function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    _G.Game.IsSingleplayer = true
+    UI.settings = UI.load_settings(AS)
+    page.settings.DismissIndoorSuits.Value = false
+    AS.Config.dismissIndoorSuits = true
+    assert_false(SuitUp.indoor_enabled(AS), "singleplayer with the page: the checkbox")
+    UI.settings = nil
+    assert_true(SuitUp.indoor_enabled(AS), "no page (older LuaCs, or the fallback): the JSON")
+    AS.Config.dismissIndoorSuits = false
+    assert_false(SuitUp.indoor_enabled(AS), "no page: the JSON's false")
+    AS.Config.dismissIndoorSuits = true
+    UI.settings = UI.load_settings(AS)
+    _G.Game.IsSingleplayer = false
+    assert_true(SuitUp.indoor_enabled(AS), "multiplayer: the server's JSON")
+    _G.Game.IsSingleplayer = true
+    AS.UI = nil
+    assert_true(SuitUp.indoor_enabled(AS), "a dedicated server (no UI): the JSON")
+    AS.UI = UI
+    UI.settings.indoor = setmetatable({}, { __index = function() error("setting disposed", 0) end })
+    assert_true(SuitUp.indoor_enabled(AS), "a failed read: the JSON")
+    assert_eq(AS.once[1], "DismissIndoorSuits setting: setting disposed")
+    UI.settings.indoor = { Value = "yes" }
+    assert_true(SuitUp.indoor_enabled(AS), "not a boolean: the JSON")
+    -- Where the checkbox does not decide, the command writes the JSON as before.
+    _G.Game.IsSingleplayer = false
+    UI.settings.indoor = { Value = false }
+    local saves = 0
+    AS.save_config = function() saves = saves + 1 end
+    Commands.console({ "indoorsuits", "off" }, AS)
+    assert_false(AS.Config.dismissIndoorSuits)
+    assert_eq(saves, 1)
+    assert_eq(AS.logs[#AS.logs], "dismissIndoorSuits = false (saved). In multiplayer the server's config decides.")
+    UI.settings = nil
+    _G.Game.IsSingleplayer = true
+    Commands.console({ "indoorsuits", "on" }, AS)
+    assert_true(AS.Config.dismissIndoorSuits)
+    assert_eq(saves, 2)
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))

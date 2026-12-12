@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<infotexts language="English" nowhitespace="false" translatedname="English">
+  <!-- Mod Settings page (LuaCs): <package name with each space encoded as _x0020_>.<setting>.<field>
+       (SettingsFileParserService.cs:83, 115-120). -->
+  <Assigned_x0020_Suits.PickerKey.DisplayName>Assign picker key</Assigned_x0020_Suits.PickerKey.DisplayName>
+  <Assigned_x0020_Suits.PickerKey.Tooltip>Opens the crew picker for the diving suit you hover over, look at or wear, to assign it to a crew member. Does nothing while you type in chat or the console.</Assigned_x0020_Suits.PickerKey.Tooltip>
+  <Assigned_x0020_Suits.PickerKey.DisplayCategory>Keys</Assigned_x0020_Suits.PickerKey.DisplayCategory>
+  <Assigned_x0020_Suits.SuitUpKey.DisplayName>Suit-up key</Assigned_x0020_Suits.SuitUpKey.DisplayName>
+  <Assigned_x0020_Suits.SuitUpKey.Tooltip>Orders every bot on your crew to suit up; press again to dismiss that order. In multiplayer only the captain or an admin can use it.</Assigned_x0020_Suits.SuitUpKey.Tooltip>
+  <Assigned_x0020_Suits.SuitUpKey.DisplayCategory>Keys</Assigned_x0020_Suits.SuitUpKey.DisplayCategory>
+  <Assigned_x0020_Suits.DismissIndoorSuits.DisplayName>Take indoor suits off after a dismiss</Assigned_x0020_Suits.DismissIndoorSuits.DisplayName>
+  <Assigned_x0020_Suits.DismissIndoorSuits.Tooltip>After a suit-up dismiss, bots also take off suits that can be worn indoors (PUCS, the exosuit and the like) and put them back in a locker once their room is safe. In multiplayer the server's AssignedSuits.json decides.</Assigned_x0020_Suits.DismissIndoorSuits.Tooltip>
+  <Assigned_x0020_Suits.DismissIndoorSuits.DisplayCategory>After a dismiss</Assigned_x0020_Suits.DismissIndoorSuits.DisplayCategory>
+</infotexts>
