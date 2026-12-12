@@ -4381,7 +4381,9 @@ local function make_safe(w)
         character.TeamID = "Team1"
         character.AnimController = { InWater = false, HeadInWater = false }
         character.Submarine = MAIN_SUB
-        character.CurrentHull = { DisplayName = "Crew Quarters", OxygenPercentage = 100, IsWetRoom = false }
+        character.CurrentHull = { DisplayName = "Crew Quarters", OxygenPercentage = 100, IsWetRoom = false,
+            LethalPressure = 0, WaterPercentage = 0, ConnectedGaps = {} }
+        character.IsClimbing = false
     end
     for _, name in ipairs({ "Avril Gould", "Marcellus Craig" }) do
         w.suits[name].Drop = function() error("an indoor suit is never dropped") end
@@ -4442,6 +4444,7 @@ test("indoor suits: each safe condition blocks the removal on its own, and an un
     local w = report_world()
     make_safe(w)
     local bot = w.by_name["Avril Gould"]
+    local hull = bot.CurrentHull
     assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "the safe baseline")
     local broken = setmetatable({}, { __index = function() error("cannot read") end })
     local cases = {
@@ -4461,7 +4464,21 @@ test("indoor suits: each safe condition blocks the removal on its own, and an un
         { "shuttle (no main sub)", function() _G.Submarine = { MainSubs = {} } end,
             function() _G.Submarine = { MainSubs = { MAIN_SUB } } end },
         { "no hull", function() bot.CurrentHull = nil end,
-            function() bot.CurrentHull = { OxygenPercentage = 100, IsWetRoom = false } end },
+            function() bot.CurrentHull = hull end },
+        { "lethal pressure", function() hull.LethalPressure = 1 end, function() hull.LethalPressure = 0 end },
+        { "pressure unreadable", function() hull.LethalPressure = nil end, function() hull.LethalPressure = 0 end },
+        { "over 60 percent flooded", function() hull.WaterPercentage = 61 end,
+            function() hull.WaterPercentage = 0 end },
+        { "water level unreadable", function() hull.WaterPercentage = nil end,
+            function() hull.WaterPercentage = 0 end },
+        { "an open breach to the outside", function() hull.ConnectedGaps = { { IsRoomToRoom = false, Open = 1 } } end,
+            function() hull.ConnectedGaps = {} end },
+        { "a gap that can't be read", function() hull.ConnectedGaps = { {} } end,
+            function() hull.ConnectedGaps = {} end },
+        { "gaps unreadable", function() hull.ConnectedGaps = nil end, function() hull.ConnectedGaps = {} end },
+        { "climbing", function() bot.IsClimbing = true end, function() bot.IsClimbing = false end },
+        { "team unreadable on both", function() bot.TeamID = nil; MAIN_SUB.TeamID = nil end,
+            function() bot.TeamID = "Team1"; MAIN_SUB.TeamID = "Team1" end },
         { "oxygen 39", function() bot.CurrentHull.OxygenPercentage = 39 end,
             function() bot.CurrentHull.OxygenPercentage = 100 end },
         { "oxygen unreadable", function() bot.CurrentHull.OxygenPercentage = nil end,
@@ -4482,7 +4499,12 @@ test("indoor suits: each safe condition blocks the removal on its own, and an un
     _G.Submarine = { MainSub = MAIN_SUB }
     assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "Submarine.MainSub when MainSubs can't be read")
     bot.orders = { make_order("prepareforexpedition", w.captain) }
-    assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "a hand-given Prepare order is not the mod's")
+    assert_false(SuitUp.is_safe_to_undress(bot, Ownership), "a hand-given Prepare order keeps the suit on too")
+    hull.ConnectedGaps = { { IsRoomToRoom = true, Open = 1 }, { IsRoomToRoom = false, Open = 0.9 } }
+    bot.orders = {}
+    assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "an open door and a sealed outer gap are fine")
+    hull.WaterPercentage = 60
+    assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "60 percent water is the limit")
 
     -- Through the checks: a flooded room keeps the suit on until the room is safe.
     bot.orders = {}
@@ -4701,6 +4723,18 @@ test("singleplayer F8: the controlled character gets the same order and dismissa
     assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for your character.")
     assert_eq(SuitUp.result_text("dismiss", 1, true), "Suit-up dismissed for 1 bot and your character.")
     assert_eq(SuitUp.result_text("issue", 0, false), "No bots to suit up.")
+end)
+
+test("indoor suits: a bot a remote player took over inside the window keeps its suit on", function()
+    local w = dismissed_world()
+    local bot = w.by_name["Avril Gould"]
+    bot.IsBot = false
+    w.run_to(30)
+    assert_eq(worn_by(bot), w.suits["Avril Gould"], "never off a player's character")
+    assert_nil(worn_by(w.by_name["Marcellus Craig"]), "the other bot's came off")
+    bot.IsBot = true
+    w.run_to(40)
+    assert_nil(worn_by(bot), "handled like a bot again once the player left it")
 end)
 
 test("F8 orders only the pressing player's team: an AI submarine's crew (Team2) gets no order", function()

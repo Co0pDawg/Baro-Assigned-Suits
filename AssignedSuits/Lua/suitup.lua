@@ -30,6 +30,8 @@ SuitUp.INDOOR_OFF_WINDOW = 120
 SuitUp.INDOOR_OFF_INTERVAL = 5
 -- The game keeps diving gear on below this hull oxygen percentage (UnequipUnnecessaryItems).
 SuitUp.INDOOR_MIN_OXYGEN = 40
+SuitUp.INDOOR_MAX_WATER = 60
+SuitUp.INDOOR_MAX_GAP_OPEN = 0.9
 -- Seconds; injectable as HomeLocker.clock is.
 SuitUp.clock = os.clock
 -- Set after a throw in the indoor-suit feature; until the next install nothing is put on the list.
@@ -259,8 +261,9 @@ end
 
 -- True when the bot's situation is one where the game itself takes diving gear off (UnequipUnnecessaryItems): alive
 -- and conscious, on a player sub of its own team that is a main sub (no outpost, wreck, ruin or shuttle), in a dry
--- hull (not in water, head included, not a wet room) with at least INDOOR_MIN_OXYGEN percent oxygen, and not holding
--- the mod's order again. Every read is guarded; a value that can't be read means not safe.
+-- hull (not in water, head included, not a wet room) with at least INDOOR_MIN_OXYGEN percent oxygen, no lethal
+-- pressure, at most INDOOR_MAX_WATER percent water and no open gap to the outside, not climbing, and holding no
+-- Prepare for expedition order. Every read is guarded; a value that can't be read means not safe.
 function SuitUp.is_safe_to_undress(bot, ownership)
     ownership = ownership or get_ownership()
     if not reads_false(function() return bot.IsDead end) then return false end
@@ -269,8 +272,11 @@ function SuitUp.is_safe_to_undress(bot, ownership)
     if not reads_false(function() return bot.AnimController.HeadInWater end) then return false end
     local sub = try_call(function() return bot.Submarine end)
     if sub == nil then return false end
-    local team = try_call(function() return tostring(bot.TeamID) end)
-    if team == nil or try_call(function() return tostring(sub.TeamID) end) ~= team then return false end
+    local bot_team = try_call(function() return bot.TeamID end)
+    local sub_team = try_call(function() return sub.TeamID end)
+    if bot_team == nil or sub_team == nil then return false end
+    local team = try_call(function() return tostring(bot_team) end)
+    if team == nil or try_call(function() return tostring(sub_team) end) ~= team then return false end
     if try_call(function() return sub.Info.IsPlayer end) ~= true then return false end
     if not is_main_sub(sub, ownership) then return false end
     local hull = try_call(function() return bot.CurrentHull end)
@@ -278,8 +284,25 @@ function SuitUp.is_safe_to_undress(bot, ownership)
     local oxygen = try_call(function() return hull.OxygenPercentage end)
     if type(oxygen) ~= "number" or oxygen < SuitUp.INDOOR_MIN_OXYGEN then return false end
     if not reads_false(function() return hull.IsWetRoom end) then return false end
+    -- The rest of the game's own keep-it-on rule (HumanAIController.NeedsDivingGear): lethal pressure, a hull more
+    -- than 60 percent flooded, or a gap to the outside that is open (a breach that has not flooded the room yet).
+    local pressure = try_call(function() return hull.LethalPressure end)
+    if type(pressure) ~= "number" or pressure > 0 then return false end
+    local water = try_call(function() return hull.WaterPercentage end)
+    if type(water) ~= "number" or water > SuitUp.INDOOR_MAX_WATER then return false end
+    local gaps = try_call(function() return hull.ConnectedGaps end)
+    if gaps == nil then return false end
+    for _, gap in ipairs(ownership.to_array(gaps)) do
+        local inner = try_call(function() return gap.IsRoomToRoom end)
+        if inner ~= true then
+            local open = try_call(function() return gap.Open end)
+            if inner == nil or type(open) ~= "number" or open > SuitUp.INDOOR_MAX_GAP_OPEN then return false end
+        end
+    end
+    if not reads_false(function() return bot.IsClimbing end) then return false end
+    -- Any Prepare for expedition order, the mod's or one given by hand, keeps the suit on.
     local ok, state = pcall(SuitUp.order_state, bot, ownership)
-    return ok and state ~= "mod"
+    return ok and state == "none"
 end
 
 -- Puts the worn suit straight into a locker on `sub` with no user (so no home changes): through HomeLocker, else
@@ -304,7 +327,8 @@ end
 local function check_indoor(entry, AS)
     if try_call(function() return entry.bot.IsDead end) == true then return true end
     if not same_entity(worn_suit(entry.bot), entry.suit) then return true end
-    if SuitUp.is_controlled(entry.bot) then return false end
+    -- Never off a character a player controls: this client's, or (multiplayer) a remote player's.
+    if SuitUp.is_controlled(entry.bot) or not AS.AI.is_bot(entry.bot) then return false end
     if not SuitUp.is_safe_to_undress(entry.bot, AS.Ownership) then return false end
     local locker = put_away(AS, entry.suit, try_call(function() return entry.bot.Submarine end))
     if locker == nil then return false end

@@ -90,12 +90,14 @@ classification, pure Lua), `ai.lua` (tiers), `suitup.lua` (F8), `homelocker.lua`
 `watch.lua` (recorder). `tests/run_tests.lua` covers them with stubbed game objects and runs on plain Lua and on
 MoonSharp.
 
-## Coming next on our side
-
-Not pushed yet at the time of writing:
+## Added since the first runs
 
 - An F8 dismiss also takes off suits that are wearable indoors (PUCS and similar, tagged
-  `divinggearwearableindoors`), which the game never removes by itself.
+  `divinggear_wearableindoors`), which the game never removes by itself. The mod puts the suit straight into its
+  home, or a free suit locker, once the bot's room passes the game's own keep-it-on rule (`suitup.lua`,
+  `is_safe_to_undress`). Setting: `assignedsuits indoorsuits <on|off>`.
+- In singleplayer F8 also orders the character the player controls, so it suits up when the player switches away.
+- F8 orders only the pressing player's team, not the crew of an AI submarine in a sub-versus-sub mission.
 - The watch report marks put-aways that bypassed the game's container search and counts them.
 
 ## Known limits
