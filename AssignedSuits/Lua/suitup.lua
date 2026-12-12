@@ -21,6 +21,20 @@ SuitUp.OFF_TEXT = "Suit-up is off after an error; type assignedsuits in the cons
 SuitUp.disabled = false
 SuitUp.strip_broken = false
 
+-- Suits the game lets a bot keep on indoors (Tags.DivingGearWearableIndoors: PUCS, the exosuit and modded ones):
+-- HumanAIController.UnequipUnnecessaryItems never takes them off, so after a dismiss the mod does (config
+-- dismissIndoorSuits). For INDOOR_OFF_WINDOW seconds, every INDOOR_OFF_INTERVAL seconds, each bot on the list whose
+-- situation is safe has its suit put straight into a locker.
+SuitUp.INDOOR_TAG = "divinggear_wearableindoors"
+SuitUp.INDOOR_OFF_WINDOW = 120
+SuitUp.INDOOR_OFF_INTERVAL = 5
+-- The game keeps diving gear on below this hull oxygen percentage (UnequipUnnecessaryItems).
+SuitUp.INDOOR_MIN_OXYGEN = 40
+-- Seconds; injectable as HomeLocker.clock is.
+SuitUp.clock = os.clock
+-- Set after a throw in the indoor-suit feature; until the next install nothing is put on the list.
+SuitUp.indoor_broken = false
+
 local function try_call(fn, ...)
     local ok, a = pcall(fn, ...)
     if ok then return a end
@@ -79,6 +93,13 @@ function SuitUp.has_tag(collection, tag, ownership)
         if lower_id(value) == tag then return true end
     end
     return false
+end
+
+-- True for a suit the game lets a bot wear indoors: the tag on the item or its prefab, in any case.
+function SuitUp.is_wearable_indoors(item, ownership)
+    if item == nil then return false end
+    ownership = ownership or get_ownership()
+    return SuitUp.has_tag(ownership.get_all_tags(item), SuitUp.INDOOR_TAG, ownership)
 end
 
 -- The extras vanilla's order fetches before the suit (Orders.xml targetitems): spare oxygen tanks and a scooter.

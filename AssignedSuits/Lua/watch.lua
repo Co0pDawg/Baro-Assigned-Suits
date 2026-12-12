@@ -15,6 +15,9 @@ Watch.SUIT_OFF_SECONDS = 120
 -- An identical put-away decision (same bot, suit and outcome) within this many seconds of the first one is counted
 -- on that first event: bots ask every frame while they walk.
 Watch.COLLAPSE_SECONDS = 5
+-- A bot's put with no put-away decision for that bot and suit in this many seconds before it did not go through
+-- the game's container search (another mod placed the suit).
+Watch.FIND_BEFORE_PUT_SECONDS = 30
 Watch.FILE_NAME = "AssignedSuits-watch.txt"
 -- Seconds; injectable as HomeLocker.clock is.
 Watch.clock = os.clock
@@ -285,6 +288,7 @@ function Watch.suit_choice(objective, new_tier)
 end
 
 local function record_find_before(ptable)
+    rec.hooks.before = rec.hooks.before + 1
     rec.pending = nil
     if try(function() return ptable.PreventExecution end) ~= true then return end
     local slot = ptable["suitableContainer"]
@@ -312,12 +316,14 @@ local function home_outcome(item, ptable)
 end
 
 local function record_find_after(ptable)
+    rec.hooks.after = rec.hooks.after + 1
     local pending = rec.pending
     rec.pending = nil
     local item = ptable["containableItem"]
     if item == nil then return end
     if pending ~= nil and pending.id ~= id_of(item) then pending = nil end
     local is_suit = own().is_diving_suit(item)
+    if is_suit then rec.hooks.suits = rec.hooks.suits + 1 end
     local owner = is_suit and own().get_suit_owner(item) or nil
     local outcome
     local fields = nil
@@ -350,6 +356,16 @@ function Watch.find_after(ptable)
     guard(record_find_after, ptable)
 end
 
+-- True when `who` asked the container search about `suit` (a find event) in the FIND_BEFORE_PUT_SECONDS before t.
+local function searched_before(who, suit, t)
+    for i = #rec.events, 1, -1 do
+        local event = rec.events[i]
+        if event.t < t - Watch.FIND_BEFORE_PUT_SECONDS then return false end
+        if event.kind == "find" and event.who == who and event.suit == suit then return true end
+    end
+    return false
+end
+
 local function record_put(inventory, item, user)
     if item == nil or not own().is_diving_suit(item) then return end
     local container = try(function() return inventory.Owner end)
@@ -377,6 +393,11 @@ local function record_put(inventory, item, user)
         fields.home = place_label(home)
         what = what .. ", not its home (" .. fields.home .. ")"
         fields.misplaced = owner ~= nil
+    end
+    -- A bot's put that no container search led to: another mod put the suit there.
+    if who ~= "tidy" and who ~= "player" and not searched_before(who, suit, now()) then
+        what = what .. "; not through the game's container search (another mod placed it)"
+        fields.bypassed = true
     end
     add("put", who, what, fields)
 end
@@ -413,8 +434,18 @@ function Watch.error(context, err)
     guard(record_error, context, err)
 end
 
--- Every crew bot: whether it holds the mod's order and wears a diving suit; changes become events.
-local function sample()
+-- The first sample of a recording: one event per bot that already wears a diving suit.
+local function note_baseline(bot, name)
+    local worn_label, worn = worn_suit(bot)
+    if not worn_label then return end
+    local what = "already wears " .. worn_label .. " (" .. owner_text(own().get_suit_owner(worn)) .. ")"
+    if env.SuitUp.is_wearable_indoors(worn, own()) then what = what .. "; wearable indoors" end
+    add("suit", name, what)
+end
+
+-- Every crew bot: whether it holds the mod's order and wears a diving suit; changes become events. baseline: the
+-- first sample of a recording, which also notes each suit already worn.
+local function sample(baseline)
     if now() >= Watch.MAX_SECONDS then
         stop_by_itself("at the time limit (" .. Watch.MAX_SECONDS .. " seconds)")
         return
@@ -433,6 +464,7 @@ local function sample()
         end
         if not Watch.active then return end
         look(bot, name)
+        if baseline then note_baseline(bot, name) end
         if not Watch.active then return end
     end
 end
@@ -462,23 +494,47 @@ local function worn_at(name, t)
     return worn
 end
 
--- True when the bot's order changed to `change` ("got" or "lost") after event `index` and by time t.
-local function order_changed(name, index, t, change)
+-- The time the bot's order next changed to `change` ("got" or "lost") after event `index`, or nil.
+local function order_change_at(name, index, change)
     for i = index + 1, #rec.events do
         local event = rec.events[i]
-        if event.t > t then return false end
-        if event.who == name and event.order == change then return true end
+        if event.who == name and event.order == change then return event.t end
     end
-    return false
+    return nil
 end
 
--- The last put-away decision for the suit before event `index`.
+-- True when the bot's order changed to `change` after event `index` and by time t.
+local function order_changed(name, index, t, change)
+    local at = order_change_at(name, index, change)
+    return at ~= nil and at <= t
+end
+
+-- The first time after `from` and by `to` that the bot took off a suit it wore in that span (or wore at `from`),
+-- or nil.
+local function took_off_between(name, from, to)
+    local state = rec.bots[name]
+    if state == nil then return nil end
+    local wore = worn_at(name, from) and true or false
+    for _, entry in ipairs(state.wear) do
+        if entry.t > to then break end
+        if entry.t > from then
+            if entry.worn then
+                wore = true
+            elseif wore then
+                return entry.t
+            end
+        end
+    end
+    return nil
+end
+
+-- The last put-away decision for the suit before event `index`, or nil.
 local function last_decision(suit, index)
     for i = index - 1, 1, -1 do
         local event = rec.events[i]
         if event.kind == "find" and event.suit == suit then return event.outcome end
     end
-    return "no put-away decision recorded"
+    return nil
 end
 
 local function abnormal_lines(t_end)
@@ -501,7 +557,12 @@ local function abnormal_lines(t_end)
         local at = stamp(event.t)
         if event.order == "got" then
             local due = event.t + Watch.SUIT_UP_SECONDS
-            if t_end >= due and not order_changed(event.who, index, due, "lost") and not worn_at(event.who, due) then
+            local lost = order_change_at(event.who, index, "lost")
+            local off = took_off_between(event.who, event.t, lost or t_end)
+            if off ~= nil then
+                out[#out + 1] = event.who .. " took its suit off at " .. stamp(off) .. " while it still had the suit-up"
+                    .. " order (another mod or the game removed it)."
+            elseif t_end >= due and not (lost ~= nil and lost <= due) and not worn_at(event.who, due) then
                 out[#out + 1] = event.who .. " got the suit-up order at " .. at .. " and was not wearing a suit "
                     .. Watch.SUIT_UP_SECONDS .. " seconds later."
             end
@@ -515,8 +576,15 @@ local function abnormal_lines(t_end)
         elseif event.took_other then
             out[#out + 1] = event.who .. " took another crew member's suit at " .. at .. ": " .. event.what .. "."
         elseif event.misplaced then
+            local decision = last_decision(event.suit, index)
+            local why
+            if decision == nil and event.bypassed then
+                why = "placed by another mod, not through the game's container search"
+            else
+                why = "last decision: " .. (decision or "no put-away decision recorded")
+            end
             out[#out + 1] = event.suit .. " went to " .. event.place .. ", not its home " .. event.home .. " (put by "
-                .. event.who .. " at " .. at .. "); last decision: " .. last_decision(event.suit, index) .. "."
+                .. event.who .. " at " .. at .. "); " .. why .. "."
         elseif event.dropped then
             out[#out + 1] = event.suit .. " was dropped by a reservation at " .. at .. " (" .. event.who .. ")."
         elseif event.kind == "tidy" then
@@ -564,6 +632,16 @@ local function build_report()
     end
     table.sort(off)
     lines[#lines + 1] = #off == 0 and "Every feature is on." or ("Off: " .. table.concat(off, ", "))
+    lines[#lines + 1] = "Container search hooks: before " .. rec.hooks.before .. ", after " .. rec.hooks.after
+        .. ", for suits " .. rec.hooks.suits .. "."
+    local bypassed = 0
+    for _, event in ipairs(rec.events) do
+        if event.bypassed then bypassed = bypassed + 1 end
+    end
+    if bypassed > 0 then
+        lines[#lines + 1] = count_of(bypassed, "put-away") .. " bypassed the game's container search, so home"
+            .. " lockers and reservations could not act on them."
+    end
     lines[#lines + 1] = "Abnormal:"
     local abnormal = abnormal_lines(t_end)
     if #abnormal == 0 then lines[#lines + 1] = "Nothing abnormal." end
@@ -591,9 +669,12 @@ function Watch.start(AS)
     local restarted = Watch.active
     finish("restarted")
     local ok, err = pcall(function()
-        rec = { started = Watch.clock(), events = {}, recent = {}, errors = {}, bots = {}, last_t = 0 }
+        rec = {
+            started = Watch.clock(), events = {}, recent = {}, errors = {}, bots = {}, last_t = 0,
+            hooks = { before = 0, after = 0, suits = 0 },
+        }
         Watch.active = true
-        sample() -- the first look at every bot, at 00:00
+        sample(true) -- the first look at every bot, at 00:00
     end)
     if not ok then
         fail(err)

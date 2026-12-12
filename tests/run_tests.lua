@@ -4067,7 +4067,8 @@ test("watch: an F8 cycle over a campaign crew; abnormal lines first, then the ti
     assert_eq(lines[2], "Stopped with assignedsuits watch stop.")
     assert_eq(lines[3], "homeLockers=true")
     assert_eq(lines[4], "Every feature is on.")
-    assert_eq(lines[5], "Abnormal:")
+    assert_eq(lines[5], "Container search hooks: before 22, after 22, for suits 22.")
+    assert_eq(lines[6], "Abnormal:", "every bot put went through the container search: no bypass line")
     assert_list(section(lines, "Abnormal:"), {
         "Bot 9 got the suit-up order at [00:01] and was not wearing a suit 60 seconds later.",
         "Bot 1 still suited: lost the suit-up order at [01:20] and still wore Suit 1 #2001 120 seconds later"
@@ -4116,6 +4117,213 @@ test("watch: an F8 cycle over a campaign crew; abnormal lines first, then the ti
     assert_eq(w.console("watch", "report")[1], lines[1])
 end)
 
+-- The crew of the first in-game watch report (AssignedSuits-watch.txt, 2026-12-12): the player-controlled captain
+-- and ten bots; eleven assigned suits with homes in nine lockers (the Large locker, five slots, is the home of three);
+-- a tenth locker in Storage that is nobody's home; Avril Gould and Marcellus Craig wear suits the game lets them keep
+-- on indoors (a PUCS and a mod hardsuit). Every suit can be dropped (tidy). Home lockers on; every clock reads w.now;
+-- w.run_to(t) runs one frame per second up to t.
+local REPORT_BOTS = {
+    "Avril Gould", "Marcellus Craig", "Williams Tate", "Artie Dolittle", "Pamela Carey", "Aunt Doris", "Ignatius May",
+    "Reed Baumgardner", "Cuck Jack", "Rosina Little",
+}
+local INDOOR_TAGS = "diving,deepdiving,divinggear_wearableindoors,human"
+
+local function report_world()
+    local w = { now = 0, bots = {}, by_name = {}, suits = {}, lockers = {}, drops = { n = 0 } }
+    local function locker(id, hull, capacity)
+        local name = capacity == 5 and "Large Diving Suit Locker (Descendants)" or "Diving Suit Locker (Descendants)"
+        local l = make_locker(name, SUIT_LOCKER_TAGS, hull)
+        l.ID = id
+        if capacity == 5 then
+            slotted(l, 5)
+            l.OwnInventory.CanBePut = function() return l.OwnInventory.GetItemAt(4) == nil end
+        else
+            one_slot(l)
+        end
+        w.lockers[id] = l
+        return l
+    end
+    local list = {
+        locker(1870, "Forward access shaft"), locker(1873, "Airlock Access"), locker(1875, "Airlock Access"),
+        locker(1877, "Airlock Access"), locker(2536, "Airlock Access"), locker(2640, "Armory"),
+        locker(2649, "Armory"), locker(3092, "Cargo", 5), locker(3101, "Storage"), locker(3095, "Storage"),
+    }
+    w.captain = make_player("Captain Hognose")
+    local crew = { w.captain }
+    for _, name in ipairs(REPORT_BOTS) do
+        local bot = crew_bot(name)
+        w.bots[#w.bots + 1] = bot
+        w.by_name[name] = bot
+        crew[#crew + 1] = bot
+    end
+    local AS, hook = home_world(list, crew)
+    w.AS, w.hook = AS, hook
+    HomeLocker.clock = function() return w.now end
+    Watch.clock = function() return w.now end
+    local items = {}
+    local function suit(owner, name, id, home, tags)
+        local s = movable(home_suit(name, owner, tags), w.drops)
+        s.ID = id
+        HomeLocker.set_home(s, w.lockers[home])
+        place(s, w.lockers[home])
+        w.suits[owner] = s
+        items[#items + 1] = s
+        return s
+    end
+    suit("Avril Gould", "PUCS", 2701, 3092, INDOOR_TAGS)
+    suit("Marcellus Craig", "Military Mk-II Hardsuit", 2702, 3092, INDOOR_TAGS)
+    suit("Williams Tate", "Military Mk-I Hardsuit", 610, 2649)
+    suit("Artie Dolittle", "Combat Diving Suit", 180, 2536)
+    suit("Pamela Carey", "Military Mk-I Hardsuit", 84, 1870)
+    suit("Aunt Doris", "Combat Diving Suit", 69, 1873)
+    suit("Ignatius May", "Military Mk-I Hardsuit", 136, 2640)
+    suit("Reed Baumgardner", "Combat Diving Suit", 2643, 1875)
+    suit("Cuck Jack", "Combat Diving Suit", 2650, 3092)
+    suit("Rosina Little", "Combat Diving Suit", 143, 1877)
+    suit("Captain Hognose", "Combat Diving Suit", 488, 3101)
+    wear(w.by_name["Avril Gould"], w.suits["Avril Gould"])
+    wear(w.by_name["Marcellus Craig"], w.suits["Marcellus Craig"])
+    w.junk = make_item({ name = "Toolbox", tags = "mechanical" })
+    w.junk.ID = 3001
+    items[#items + 1] = w.junk
+    _G.Item.ItemList = items
+    local prefab = { Identifier = identifier("prepareforexpedition") }
+    prefab.CreateInstance = function() return make_order("prepareforexpedition", nil, 0) end
+    _G.OrderPrefab = clr_property({}, "Prefabs", function() return { prefab } end)
+    SuitUp.install(AS, true)
+    Watch.install(AS, true)
+    _G.Game.SaveFolder = "C:/Saves"
+    _G.File = { Write = function() end }
+    w.put = put_hook(hook)
+    w.console = function(...)
+        AS.logs = {}
+        Commands.console({ ... }, AS)
+        return AS.logs
+    end
+    w.run_to = function(t)
+        while w.now < t do
+            w.now = w.now + 1
+            frame(hook)
+        end
+    end
+    -- A bot takes its suit off and puts it in `locker` its own way (another AI mod: no container search).
+    w.stow = function(name, locker_id)
+        w.run_to(w.now)
+        local bot = w.by_name[name]
+        local s = take_off(bot)
+        place(s, w.lockers[locker_id])
+        w.put(w.lockers[locker_id].OwnInventory, s, bot)
+    end
+    return w
+end
+
+test("watch: the first in-game report's run; suits taken off under the order, puts that bypass the search, hooks",
+    function()
+    local w = report_world()
+    local AS, by_name, suits = w.AS, w.by_name, w.suits
+    assert_eq(w.console("watch")[1], "Watch started.")
+    w.run_to(12)
+    assert_eq(SuitUp.toggle(AS), "10 bots suiting up.")
+    w.run_to(19)
+    for _, name in ipairs(REPORT_BOTS) do
+        if not string.find(name, "Avril") and not string.find(name, "Marcellus") and name ~= "Pamela Carey" then
+            wear(by_name[name], suits[name])
+        end
+    end
+    w.run_to(24)
+    wear(by_name["Pamela Carey"], suits["Pamela Carey"])
+    for _, put in ipairs({
+        { 38, "Cuck Jack", 3092 }, { 39, "Ignatius May", 1870 }, { 48, "Williams Tate", 1873 },
+        { 54, "Reed Baumgardner", 1875 }, { 63, "Rosina Little", 3095 }, { 72, "Pamela Carey", 1877 },
+    }) do
+        w.run_to(put[1])
+        w.stow(put[2], put[3])
+    end
+    w.run_to(76)
+    assert_eq(string.match(SuitUp.toggle(AS), "^[^;]*"), "Suit-up dismissed for 10 bots.")
+    w.run_to(77)
+    w.stow("Artie Dolittle", 2536)
+    w.stow("Aunt Doris", 2640)
+    w.run_to(100)
+    -- Container searches: one for a suit, two for a toolbox, and a Before hook whose After never came.
+    find_call(w.hook, by_name["Artie Dolittle"], suits["Captain Hognose"], nil)
+    find_call(w.hook, by_name["Artie Dolittle"], w.junk, nil)
+    find_call(w.hook, by_name["Artie Dolittle"], w.junk, nil)
+    w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, find_ptable(by_name["Artie Dolittle"], w.junk))
+    w.run_to(162)
+    local lines = w.console("watch", "stop")
+
+    assert_eq(lines[1], "Assigned Suits watch: 02:42 recorded, " .. string.match(lines[1], "(%d+) events")
+        .. " events.")
+    assert_eq(lines[4], "Every feature is on.")
+    assert_eq(lines[5], "Container search hooks: before 4, after 3, for suits 1.")
+    assert_eq(lines[6], "8 put-aways bypassed the game's container search, so home lockers and reservations could"
+        .. " not act on them.")
+    assert_eq(lines[7], "Abnormal:")
+    local placed = "; placed by another mod, not through the game's container search."
+    local still = " while it still had the suit-up order (another mod or the game removed it)."
+    assert_list(section(lines, "Abnormal:"), {
+        "Williams Tate took its suit off at [00:50]" .. still,
+        "Pamela Carey took its suit off at [01:15]" .. still,
+        "Ignatius May took its suit off at [00:40]" .. still,
+        "Reed Baumgardner took its suit off at [00:55]" .. still,
+        "Cuck Jack took its suit off at [00:40]" .. still,
+        "Rosina Little took its suit off at [01:05]" .. still,
+        "Military Mk-I Hardsuit #136 went to Diving Suit Locker (Descendants) #1870 (Forward access shaft), not its"
+            .. " home Diving Suit Locker (Descendants) #2640 (Armory) (put by Ignatius May at [00:39])" .. placed,
+        "Military Mk-I Hardsuit #610 went to Diving Suit Locker (Descendants) #1873 (Airlock Access), not its home"
+            .. " Diving Suit Locker (Descendants) #2649 (Armory) (put by Williams Tate at [00:48])" .. placed,
+        "Combat Diving Suit #143 went to Diving Suit Locker (Descendants) #3095 (Storage), not its home Diving Suit"
+            .. " Locker (Descendants) #1877 (Airlock Access) (put by Rosina Little at [01:03])" .. placed,
+        "Military Mk-I Hardsuit #84 went to Diving Suit Locker (Descendants) #1877 (Airlock Access), not its home"
+            .. " Diving Suit Locker (Descendants) #1870 (Forward access shaft) (put by Pamela Carey at [01:12])"
+            .. placed,
+        "Combat Diving Suit #69 went to Diving Suit Locker (Descendants) #2640 (Armory), not its home Diving Suit"
+            .. " Locker (Descendants) #1873 (Airlock Access) (put by Aunt Doris at [01:17])" .. placed,
+    })
+    local timeline = section(lines, "Timeline:")
+    for _, expected in ipairs({
+        "[00:00] Avril Gould: already wears PUCS #2701 (Avril Gould's); wearable indoors",
+        "[00:00] Marcellus Craig: already wears Military Mk-II Hardsuit #2702 (Marcellus Craig's); wearable indoors",
+        "[00:12] Avril Gould: got the suit-up order",
+        "[00:12] Captain Hognose: skipped: player-controlled",
+        "[00:20] Williams Tate: now wears Military Mk-I Hardsuit #610 (Williams Tate's)",
+        "[00:38] Cuck Jack: put Combat Diving Suit #2650 (Cuck Jack's) in Large Diving Suit Locker (Descendants)"
+            .. " #3092 (Cargo), its home; not through the game's container search (another mod placed it)",
+        "[00:40] Cuck Jack: took its suit off",
+        "[01:16] F8: dismiss: Suit-up dismissed for 10 bots.",
+        "[01:31] auto tidy: Tidied 5 suits.",
+        "[01:40] Artie Dolittle: Combat Diving Suit #488: vanilla pick: home unusable (full)",
+    }) do
+        assert_true(has_line(timeline, expected), "timeline: " .. expected)
+    end
+    -- The tidy event prints six lines, and the last line says where the file went.
+    assert_eq(#timeline, tonumber(string.match(lines[1], "(%d+) events")) + 6, "one line per event otherwise")
+    for _, name in ipairs({ "Williams Tate", "Pamela Carey", "Aunt Doris", "Ignatius May", "Rosina Little" }) do
+        assert_eq(suits[name].Container, HomeLocker.find_home(suits[name]), "the automatic tidy put it home: " .. name)
+    end
+end)
+
+test("watch: a suit taken off under the order is reported once, as taken off, even inside the first 60 seconds",
+    function()
+    local w = report_world()
+    w.console("watch")
+    w.run_to(1)
+    SuitUp.toggle(w.AS)
+    w.run_to(9)
+    wear(w.by_name["Reed Baumgardner"], w.suits["Reed Baumgardner"])
+    w.run_to(14)
+    take_off(w.by_name["Reed Baumgardner"]) -- inside the first 60 seconds
+    w.run_to(90)
+    local abnormal = section(w.console("watch", "stop"), "Abnormal:")
+    assert_true(has_line(abnormal, "Reed Baumgardner took its suit off at [00:15] while it still had the suit-up"
+        .. " order (another mod or the game removed it)."))
+    assert_false(has_line(abnormal, "Reed Baumgardner got the suit-up order"), "not also as never suited")
+    assert_true(has_line(abnormal, "Williams Tate got the suit-up order at [00:01] and was not wearing a suit 60"
+        .. " seconds later."), "a bot that never had a suit on keeps the 60-second line")
+    assert_false(has_line(abnormal, "Avril Gould"), "an already suited bot counts as suited")
+end)
+
 test("watch commands: start, restart, report, stop, usage, server only; the status key", function()
     local AS = make_env({}, {})
     Commands.console({ "watch" }, AS)
@@ -4161,7 +4369,8 @@ test("watch report: zero events, and a file that cannot be written", function()
     Commands.console({ "watch", "stop" }, AS)
     assert_list(AS.logs, {
         "Assigned Suits watch: 00:00 recorded, 0 events.", "Stopped with assignedsuits watch stop.", "homeLockers=true",
-        "Every feature is on.", "Abnormal:", "Nothing abnormal.", "Timeline:", "No events.",
+        "Every feature is on.", "Container search hooks: before 0, after 0, for suits 0.", "Abnormal:",
+        "Nothing abnormal.", "Timeline:", "No events.",
         "Could not write the watch report: disk full",
     })
     _G.Game.SaveFolder = nil
@@ -4374,14 +4583,17 @@ test("watch: each suit put in a container, who put it there, and whether it is t
     w.put({ Owner = bots[7] }, suits[7], bots[7]) -- picked up or worn: not a container
     w.put(lockers[1].OwnInventory, w.junk, bots[1]) -- not a suit
     local lines = w.console("watch", "report")
+    local bypass = "; not through the game's container search (another mod placed it)"
     assert_list(section(lines, "Timeline:"), {
-        "[00:07] Bot 4: put Suit 4 #2004 (Bot 4's) in Locker 4 #1004 (Airlock), its home",
+        "[00:07] Bot 4: put Suit 4 #2004 (Bot 4's) in Locker 4 #1004 (Airlock), its home" .. bypass,
         "[00:07] tidy: put Suit 5 #2005 (Bot 5's) in Spare Locker #1011 (Airlock), not its home"
             .. " (Locker 5 #1005 (Airlock))",
         "[00:07] player: put Suit 6 #2006 (Bot 6's) in Spare Locker #1011 (Airlock), its home",
-        "[00:07] Bot 1: put Spare B #2014 (unassigned) in Locker 1 #1001 (Airlock); it has no home",
-        "[00:07] Bot 1: put Homeless A #2011 (Bot 1's) in Locker 9 #1009 (Airlock); it has no home",
+        "[00:07] Bot 1: put Spare B #2014 (unassigned) in Locker 1 #1001 (Airlock); it has no home" .. bypass,
+        "[00:07] Bot 1: put Homeless A #2011 (Bot 1's) in Locker 9 #1009 (Airlock); it has no home" .. bypass,
     })
+    assert_eq(lines[6], "3 put-aways bypassed the game's container search, so home lockers and reservations could"
+        .. " not act on them.", "bot puts only: tidy and player puts never count")
     local abnormal = section(lines, "Abnormal:")
     assert_true(has_line(abnormal, "Suit 5 #2005 went to Spare Locker #1011 (Airlock), not its home Locker 5 #1005"
         .. " (Airlock) (put by tidy at [00:07]); last decision: no put-away decision recorded."))
