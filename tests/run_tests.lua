@@ -4703,6 +4703,32 @@ test("singleplayer F8: the controlled character gets the same order and dismissa
     assert_eq(SuitUp.result_text("issue", 0, false), "No bots to suit up.")
 end)
 
+test("F8 orders only the pressing player's team: an AI submarine's crew (Team2) gets no order", function()
+    local me = make_order_bot("Me", { is_bot = false })
+    local mine = { make_order_bot("A"), make_order_bot("B") }
+    local enemy = { make_order_bot("E1"), make_order_bot("E2"), make_order_bot("E3") }
+    me.TeamID = "Team1"
+    for _, bot in ipairs(mine) do bot.TeamID = "Team1" end
+    for _, bot in ipairs(enemy) do bot.TeamID = "Team2" end
+    local unknown = make_order_bot("NoTeam") -- team unreadable: kept, as before
+    local AS = suitup_world({ me, mine[1], enemy[1], mine[2], enemy[2], enemy[3], unknown }, me)
+    _G.Game = { IsSingleplayer = true }
+    assert_eq(SuitUp.toggle(AS), "3 bots and your character suiting up.")
+    for _, bot in ipairs(enemy) do assert_eq(#bot.set_order_calls, 0, "the other sub's crew gets no order") end
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 3 bots and your character.")
+
+    -- Multiplayer: the requesting client's character decides the team; with no sender it is Team1.
+    _G.Game = { IsSingleplayer = false }
+    assert_eq(SuitUp.crew_team({ Character = { TeamID = "Team2" } }), "Team2")
+    assert_eq(SuitUp.crew_team({ TeamID = "Team2" }), "Team2", "a client with no character: its own team")
+    _G.Character.Controlled = nil
+    assert_eq(SuitUp.crew_team(nil), "Team1")
+    assert_eq(SuitUp.toggle(AS, { Character = { TeamID = "Team2" } }), "4 bots suiting up.")
+    for _, bot in ipairs(mine) do assert_eq(#bot.set_order_calls, 2, "Team1 bots untouched by a Team2 press") end
+    assert_eq(#enemy[1].set_order_calls, 1)
+    assert_eq(#SuitUp.eligible_bots(AS), 6, "no team given: every player-team bot, for dismiss_all")
+end)
+
 test("singleplayer watch: the controlled character's order lines, and the three rules skip it while controlled",
     function()
     local w = report_world({ singleplayer = true })

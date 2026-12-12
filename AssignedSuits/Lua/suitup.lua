@@ -150,15 +150,34 @@ function SuitUp.is_controlled(character)
     return controlled ~= nil and controlled == character
 end
 
--- Living player-team bots that no player controls, and in singleplayer the living player-team character the player
--- controls (so it is suited when the player switches to another one). In multiplayer every player's character is
--- skipped; so is the controlled one when singleplayer can't be read.
-function SuitUp.eligible_bots(AS)
+-- The team whose bots a press orders, as text: the team of the character the player controls (singleplayer), of the
+-- requesting client's character or the client itself (multiplayer), else Team1. IsOnPlayerTeam alone is true for
+-- Team2 as well, which is the crew of an AI submarine in a sub-versus-sub mission.
+function SuitUp.crew_team(sender)
+    local function team_of(owner)
+        if owner == nil then return nil end
+        local team = try_call(function() return owner.TeamID end)
+        if team == nil then return nil end
+        return try_call(function() return tostring(team) end)
+    end
+    return team_of(sender ~= nil and try_call(function() return sender.Character end) or nil)
+        or team_of(sender)
+        or team_of(try_call(function() return _G.Character.Controlled end))
+        or "Team1"
+end
+
+-- Living bots of the crew's team (crew_team) that no player controls, and in singleplayer the living character the
+-- player controls (so it is suited when the player switches to another one). In multiplayer every player's character
+-- is skipped; so is the controlled one when singleplayer can't be read. A character on a player team whose own team
+-- can't be read is kept, as before. `team` nil means any player team (dismiss_all).
+function SuitUp.eligible_bots(AS, team)
     local controlled = try_call(function() return _G.Character.Controlled end)
     local singleplayer = try_call(function() return _G.Game.IsSingleplayer end) == true
     local out = {}
     for _, character in ipairs(AS.Ownership.to_array(try_call(function() return _G.Character.CharacterList end))) do
-        if try_call(function() return character.IsOnPlayerTeam end) == true then
+        local own_team = try_call(function() return character.TeamID end)
+        if try_call(function() return character.IsOnPlayerTeam end) == true
+            and (team == nil or own_team == nil or try_call(function() return tostring(own_team) end) == team) then
             if character ~= controlled then
                 if AS.AI.is_bot(character) then out[#out + 1] = character end
             elseif singleplayer and try_call(function() return character.IsDead end) == false then
@@ -347,14 +366,14 @@ function SuitUp.indoor_tick(AS)
 end
 
 -- Runs the toggle on the server or in singleplayer. Returns the text to show.
-function SuitUp.toggle(AS)
+function SuitUp.toggle(AS, sender)
     if SuitUp.disabled then
         AS.Watch.f8_text(SuitUp.OFF_TEXT)
         return SuitUp.OFF_TEXT
     end
     local ok, result, action = pcall(function()
         local entries = {}
-        for _, bot in ipairs(SuitUp.eligible_bots(AS)) do
+        for _, bot in ipairs(SuitUp.eligible_bots(AS, SuitUp.crew_team(sender))) do
             local state, order = SuitUp.order_state(bot, AS.Ownership)
             entries[#entries + 1] = { bot = bot, state = state, order = order, controlled = SuitUp.is_controlled(bot) }
         end
@@ -408,7 +427,7 @@ function SuitUp.handle_request(sender, AS)
         AS.Watch.f8_text(SuitUp.REFUSE, sender)
         return SuitUp.REFUSE
     end
-    return SuitUp.toggle(AS)
+    return SuitUp.toggle(AS, sender)
 end
 
 -- The hotkey or console command: toggles directly when authoritative, otherwise asks the server.

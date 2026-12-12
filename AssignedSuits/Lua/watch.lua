@@ -470,7 +470,7 @@ local function sample(baseline)
         return
     end
     next_sample = Watch.clock() + Watch.SAMPLE_SECONDS
-    for _, bot in ipairs(env.SuitUp.eligible_bots(env)) do
+    for _, bot in ipairs(env.SuitUp.eligible_bots(env, env.SuitUp.crew_team and env.SuitUp.crew_team() or nil)) do
         local name = own().character_name(bot) or "?"
         local state = state_of(name)
         local has = env.SuitUp.order_state(bot, own()) == "mod"
