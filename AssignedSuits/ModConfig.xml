@@ -5,7 +5,9 @@
      with the package folder and a mod table (LuaScriptManagementService.cs:568-581), the same call the old
      Lua/Autorun scan made, so init.lua's `...` (AssignedSuits.Path) is unchanged. The other modules are not listed:
      init.lua loads them itself with dofile(AssignedSuits.Path .. ...), in the same order as before, and dofile may
-     read any file in a mod folder (LuaCsUtility.cs:31-53, LuaScriptManagementService.cs:217-236).
+     read any file in a mod folder (LuaCsUtility.cs:31-53, LuaScriptManagementService.cs:217-236), and the script
+     loader under it reads any file under the Workshop or LocalMods folders, listed or not (LuaScriptLoader.cs:28-51,
+     StorageService.cs:362-385, SafeStorageService.cs:29, 44-52).
      The settings page is client only: the "control" setting type exists only on the client
      (SettingsFactoryRegistrationProvider.cs:52-58), and a Config with Target="Client" is skipped on a server
      (ConfigService.cs:326-334, 352). -->

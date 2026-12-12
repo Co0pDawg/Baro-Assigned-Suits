@@ -59,7 +59,7 @@ Console (**F3**): `assignedsuits [list | assign <name|me> | unassign | suitup | 
 
 The page's **Reset** puts back the defaults above. If a key is also bound in **Controls**, one press does both. Neither key fires while you type in chat or the console, or while a menu that blocks input is open.
 
-With the page in use, `assignedsuits` shows `KeySettings=on`. When the page can't be read (an older LuaCs without Mod Settings, for example), the console shows `key settings unavailable (<why>); using hotkey=<key>, suitUpHotkey=<key> from AssignedSuits.json`, `assignedsuits` shows `KeySettings=OFF: <why>`, and the keys and the indoor-suits setting come from `AssignedSuits.json` as before (with modifiers such as `Ctrl+Shift+U`).
+With the page in use, `assignedsuits` shows `KeySettings=on`. When the page can't be read (an older LuaCs without Mod Settings, for example, or a key that starts failing during play), the console shows `key settings unavailable (<why>); using hotkey=<key>, suitUpHotkey=<key> from AssignedSuits.json`, `assignedsuits` shows `KeySettings=OFF: <why>`, and the keys and the indoor-suits setting come from `AssignedSuits.json` as before (with modifiers such as `Ctrl+Shift+U`).
 
 Changed a key in `AssignedSuits.json` with an earlier build? That key is not carried over: set it once on the page. The `hotkey` and `suitUpHotkey` entries stay in the file and count only when the page can't be read.
 
