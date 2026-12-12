@@ -1318,6 +1318,12 @@ test("init.lua loads an old config that still holds the removed keys", function(
     assert_true(config.enableBotAI)
     assert_false(config.homeLockers, "a homeLockers value that isn't a boolean falls back to the default")
     assert_true(config.dismissIndoorSuits, "a config saved before the setting gets the true default")
+    _G.json.parse = function() return { dismissIndoorSuits = "off" } end
+    assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT)
+    assert_true(_G.AssignedSuits.Config.dismissIndoorSuits, "a value that isn't a boolean falls back to true")
+    _G.json.parse = function() return { dismissIndoorSuits = false } end
+    assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT)
+    assert_false(_G.AssignedSuits.Config.dismissIndoorSuits, "a saved false is kept")
     assert_eq(next(written), nil, "loading must not rewrite the config")
 end)
 
@@ -4721,15 +4727,25 @@ test("singleplayer watch: the controlled character's order lines, and the three 
     w.run_to(84)
     wear(captain, w.suits["Captain Hognose"])
     w.run_to(89)
-    take_off(captain)
+    take_off(captain) -- while controlled: sampled at [00:10]
     wear(w.by_name["Williams Tate"], w.suits["Williams Tate"])
+    w.run_to(91)
+    _G.Character.Controlled = w.by_name["Artie Dolittle"] -- the player switches away; the captain is a bot now
+    captain.IsBot = true
+    w.run_to(92)
+    wear(captain, w.suits["Captain Hognose"])
     w.run_to(94)
     take_off(w.by_name["Williams Tate"])
+    w.run_to(96)
+    take_off(captain) -- as a bot, still holding the order: sampled at [00:20]
     w.run_to(100)
     lines = w.console("watch", "stop")
     abnormal = section(lines, "Abnormal:")
-    assert_false(has_line(abnormal, "Captain Hognose took its suit off"), "taken off while controlled")
+    assert_false(has_line(abnormal, "Captain Hognose took its suit off at [00:10]"), "taken off while controlled")
+    assert_true(has_line(abnormal, "Captain Hognose took its suit off at [00:20]"), "taken off as a bot")
     assert_true(has_line(abnormal, "Williams Tate took its suit off at [00:15]"), "control: a bot is reported")
+    _G.Character.Controlled = captain
+    captain.IsBot = false
 
     w.console("watch")
     wear(captain, w.suits["Captain Hognose"])

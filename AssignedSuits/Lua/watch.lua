@@ -541,7 +541,7 @@ local function order_changed(name, index, t, change)
 end
 
 -- The first time after `from` and by `to` that the bot took off a suit it wore in that span (or wore at `from`),
--- or nil.
+-- or nil. A take-off while a player controlled the character does not count.
 local function took_off_between(name, from, to)
     local state = rec.bots[name]
     if state == nil then return nil end
@@ -552,7 +552,7 @@ local function took_off_between(name, from, to)
             if entry.worn then
                 wore = true
             elseif wore then
-                return entry.t
+                if not controlled_at(name, entry.t) then return entry.t end
             end
         end
     end
@@ -591,10 +591,8 @@ local function abnormal_lines(t_end)
             local lost = order_change_at(event.who, index, "lost")
             local off = took_off_between(event.who, event.t, lost or t_end)
             if off ~= nil then
-                if not controlled_at(event.who, off) then
-                    out[#out + 1] = event.who .. " took its suit off at " .. stamp(off) .. " while it still had the"
-                        .. " suit-up order (another mod or the game removed it)."
-                end
+                out[#out + 1] = event.who .. " took its suit off at " .. stamp(off) .. " while it still had the"
+                    .. " suit-up order (another mod or the game removed it)."
             elseif t_end >= due and not (lost ~= nil and lost <= due) and not worn_at(event.who, due)
                 and not controlled_at(event.who, due) then
                 out[#out + 1] = event.who .. " got the suit-up order at " .. at .. " and was not wearing a suit "
