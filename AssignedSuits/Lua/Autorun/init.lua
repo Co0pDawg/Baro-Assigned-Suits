@@ -3,7 +3,7 @@
 
 AssignedSuits = {}
 AssignedSuits.Path = ...
-AssignedSuits.VERSION = "0.1.0"
+AssignedSuits.VERSION = "1.0.0"
 AssignedSuits.patches = {}
 AssignedSuits.errors = {}
 

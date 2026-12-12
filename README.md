@@ -2,12 +2,12 @@
 
 A Barotrauma Lua mod for assigning diving suits to specific crew members, for singleplayer and multiplayer. Bots take their own suit first, and one key tells every bot to suit up.
 
-Not yet tested with SBAI (3822006749).
+Tested in singleplayer next to Advanced AI - Smarter Bots (KAIO, Workshop 3822006749); see "With other AI mods" below and `KAIO-INTEGRATION.md`.
 
 ## Requirements
 
 - **Lua For Barotrauma** (Workshop 2559634234), on the client and on the server. In multiplayer, every player needs it.
-- Barotrauma 1.15.34.1.
+- Barotrauma 1.15.38.1 or later.
 
 ## Features and rules
 
