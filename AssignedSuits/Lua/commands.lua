@@ -3,8 +3,8 @@
 local Commands = {}
 
 Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key>"
-    .. " | homelockers <on|off> | homes | tidy | reset [homes|assignments] | watch [stop|report] | reload"
-    .. " | debug <on|off> | help]"
+    .. " | homelockers <on|off> | indoorsuits <on|off> | homes | tidy | reset [homes|assignments]"
+    .. " | watch [stop|report] | reload | debug <on|off> | help]"
 
 -- One line per subcommand for `assignedsuits help` and the game's `help assignedsuits`, in USAGE order.
 Commands.DESCRIPTIONS = {
@@ -15,6 +15,8 @@ Commands.DESCRIPTIONS = {
     { "hotkey <key>", "set the key that opens the assign picker (default F7)" },
     { "suithotkey <key>", "set the suit-up key (default F8)" },
     { "homelockers <on|off>", "turn home lockers on or off: bots put an assigned suit back in its own locker" },
+    { "indoorsuits <on|off>",
+        "turn on or off taking indoor-wearable suits (PUCS and the like) off the bots after an F8 dismiss" },
     { "homes", "list the suit lockers, the suits that call each one home and any mix-ups" },
     { "tidy", "put misplaced suits back in their home lockers at once" },
     { "reset [homes|assignments]",
@@ -359,7 +361,8 @@ function Commands.console(args, AS)
             .. " | suitUpHotkey=" .. tostring(AS.Config.suitUpHotkey)
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
             .. " | tooltip=" .. tostring(AS.Config.enableTooltip)
-            .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true))
+            .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true)
+            .. " | dismissIndoorSuits=" .. tostring(AS.Config.dismissIndoorSuits ~= false))
         local patch_list = {}
         for k, v in pairs(AS.patches or {}) do
             patch_list[#patch_list + 1] = k .. "=" .. tostring(v)
@@ -443,6 +446,22 @@ function Commands.console(args, AS)
         AS.Config.homeLockers = value
         AS.save_config()
         AS.log("homeLockers = " .. tostring(value) .. " (saved). In multiplayer the server's config decides.")
+        return
+    elseif sub == "indoorsuits" then
+        local arg = string.lower(trim(tostring(args[2] or "")))
+        local value
+        if arg == "on" or arg == "true" then
+            value = true
+        elseif arg == "off" or arg == "false" then
+            value = false
+        else
+            AS.log("dismissIndoorSuits = " .. tostring(AS.Config.dismissIndoorSuits ~= false)
+                .. " (usage: assignedsuits indoorsuits on|off)")
+            return
+        end
+        AS.Config.dismissIndoorSuits = value
+        AS.save_config()
+        AS.log("dismissIndoorSuits = " .. tostring(value) .. " (saved). In multiplayer the server's config decides.")
         return
     elseif sub == "reload" then
         AS.load_config()

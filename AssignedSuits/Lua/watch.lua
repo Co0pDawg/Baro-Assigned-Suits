@@ -186,6 +186,13 @@ local function look(bot, name)
     local worn_label, worn = worn_suit(bot)
     local state = state_of(name)
     local t = now()
+    -- Whether a player controls it, on every look (the report's rules skip a character while it is controlled).
+    local controlled = try(function() return _G.Character.Controlled end) == bot
+    if state.controlled ~= controlled then
+        state.controlled = controlled
+        state.control = state.control or {}
+        state.control[#state.control + 1] = { t = t, controlled = controlled }
+    end
     if #state.wear > 0 and state.worn == worn_label then return state end
     local first_look = #state.wear == 0
     state.worn = worn_label
@@ -227,12 +234,13 @@ local function record_f8(action, entries, text)
         local name = own().character_name(entry.bot) or "?"
         seen[name] = true
         local state = look(entry.bot, name)
+        local mark = entry.controlled and " (player-controlled)" or ""
         if action == "dismiss" and entry.state == "mod" then
             state.order = false
-            add("order", name, "lost the suit-up order", { order = "lost" })
+            add("order", name, "lost the suit-up order" .. mark, { order = "lost" })
         elseif action == "issue" and entry.state == "none" then
             state.order = true
-            add("order", name, "got the suit-up order", { order = "got" })
+            add("order", name, "got the suit-up order" .. mark, { order = "got" })
         elseif entry.state == "vanilla" then
             add("order", name, "skipped: has a hand-given order")
         else
@@ -421,6 +429,17 @@ function Watch.tidy(kind, lines)
     guard(record_tidy, kind, lines)
 end
 
+local function record_indoor_off(name, suit, locker)
+    add("indoor", tostring(name), "indoor suit " .. label(suit) .. " put in " .. place_label(locker)
+        .. " after the dismiss")
+end
+
+-- SuitUp's indoor suits: a suit wearable indoors that the mod took off a bot and put in a locker after a dismiss.
+function Watch.indoor_off(name, suit, locker)
+    if not Watch.active then return end
+    guard(record_indoor_off, name, suit, locker)
+end
+
 local function record_error(context, err)
     local msg = tostring(context) .. ": " .. first_line(err)
     if rec.errors[msg] then return end
@@ -503,6 +522,18 @@ local function order_change_at(name, index, change)
     return nil
 end
 
+-- True when a player controlled the character at its last look at or before time t.
+local function controlled_at(name, t)
+    local state = rec.bots[name]
+    if state == nil then return false end
+    local controlled = false
+    for _, entry in ipairs(state.control or {}) do
+        if entry.t > t then break end
+        controlled = entry.controlled
+    end
+    return controlled
+end
+
 -- True when the bot's order changed to `change` after event `index` and by time t.
 local function order_changed(name, index, t, change)
     local at = order_change_at(name, index, change)
@@ -560,16 +591,19 @@ local function abnormal_lines(t_end)
             local lost = order_change_at(event.who, index, "lost")
             local off = took_off_between(event.who, event.t, lost or t_end)
             if off ~= nil then
-                out[#out + 1] = event.who .. " took its suit off at " .. stamp(off) .. " while it still had the suit-up"
-                    .. " order (another mod or the game removed it)."
-            elseif t_end >= due and not (lost ~= nil and lost <= due) and not worn_at(event.who, due) then
+                if not controlled_at(event.who, off) then
+                    out[#out + 1] = event.who .. " took its suit off at " .. stamp(off) .. " while it still had the"
+                        .. " suit-up order (another mod or the game removed it)."
+                end
+            elseif t_end >= due and not (lost ~= nil and lost <= due) and not worn_at(event.who, due)
+                and not controlled_at(event.who, due) then
                 out[#out + 1] = event.who .. " got the suit-up order at " .. at .. " and was not wearing a suit "
                     .. Watch.SUIT_UP_SECONDS .. " seconds later."
             end
         elseif event.order == "lost" and worn_at(event.who, event.t) then
             local due = event.t + Watch.SUIT_OFF_SECONDS
             local still = t_end >= due and worn_at(event.who, due) or false
-            if still and not order_changed(event.who, index, due, "got") then
+            if still and not order_changed(event.who, index, due, "got") and not controlled_at(event.who, due) then
                 out[#out + 1] = event.who .. " still suited: lost the suit-up order at " .. at .. " and still wore "
                     .. still .. " " .. Watch.SUIT_OFF_SECONDS .. " seconds later (it may be in a wet or unsafe room)."
             end

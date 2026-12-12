@@ -80,6 +80,8 @@ end
 
 function AS.load_config()
     local defaults = load_defaults()
+    -- F8's dismiss also takes off suits that are wearable indoors (SuitUp); on unless the file says false.
+    defaults.dismissIndoorSuits = true
     local ok_path, path = pcall(AS.config_path)
     if not ok_path then
         AS.Config = defaults

@@ -564,6 +564,48 @@ local function in_the_way(lockers, suits)
     return out
 end
 
+-- TryPutItem with no user, so on_put_item never moves a home. True, or false and why not.
+local function put(locker, item)
+    local ok, result = pcall(function() return locker.OwnInventory.TryPutItem(item, nil) end)
+    if ok and result == true then return true end
+    return false, ok and "it did not fit" or tostring(result)
+end
+
+-- After an F8 dismiss (SuitUp's indoor suits): puts a suit a bot wears straight into a locker on `sub`, the way tidy
+-- moves suits (no user, so no home changes). Its home when it has a claim, the home is on `sub` and has a slot left
+-- once each other suit of that home that is out holds one (the held-slots rule); else a suit locker on `sub` that is
+-- nobody's home and takes it (lowest item ID first). Returns the locker, or nil when none took it: the suit stays on.
+function HomeLocker.stow_worn_suit(suit, sub)
+    local _, suits = survey()
+    local claimed, entry = {}, nil
+    for _, s in ipairs(suits) do
+        if s.claim then claimed[#claimed + 1] = s.home end
+        if same_item(s.item, suit) then entry = s end
+    end
+    if entry ~= nil and entry.claim and same_sub(entry.home.Submarine, sub) then
+        local held = 0
+        for _, s in ipairs(suits) do
+            if s.claim and not same_item(s.item, suit) and same_item(s.home, entry.home)
+                and not same_item(s.locker, entry.home) then
+                held = held + 1
+            end
+        end
+        if free_slots(entry.home) > held and put(entry.home, suit) then return entry.home end
+    end
+    local candidates = {}
+    for _, container in ipairs(container_items()) do
+        if container.Removed ~= true and HomeLocker.is_locker(container) and not contains_item(claimed, container)
+            and same_sub(container.Submarine, sub) then
+            candidates[#candidates + 1] = container
+        end
+    end
+    table.sort(candidates, function(x, y) return (tonumber(x.ID) or 0) < (tonumber(y.ID) or 0) end)
+    for _, locker in ipairs(candidates) do
+        if put(locker, suit) then return locker end
+    end
+    return nil
+end
+
 -- A report of the suit lockers for `assignedsuits homes`: which suits call each one home, what it holds now, and the
 -- mix-ups that keep suits from going home. Lockers are numbered in item-ID order so two in one room can be told
 -- apart. Server or singleplayer only (the home tags aren't synced to clients).
@@ -708,12 +750,6 @@ function HomeLocker.tidy()
     end
 
     local lines, moved, stuck, left = {}, 0, 0, 0
-    -- TryPutItem with no user, so on_put_item never moves a home. True, or false and why not.
-    local function put(locker, item)
-        local ok, result = pcall(function() return locker.OwnInventory.TryPutItem(item, nil) end)
-        if ok and result == true then return true end
-        return false, ok and "it did not fit" or tostring(result)
-    end
     -- Every suit that leaves a locker is taken out first, so the swaps have room.
     for _, list in ipairs({ movers, evicted }) do
         for _, suit in ipairs(list) do
