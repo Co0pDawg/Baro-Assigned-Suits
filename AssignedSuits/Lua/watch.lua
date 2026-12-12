@@ -247,8 +247,9 @@ local function record_f8(action, entries, text)
             add("order", name, "skipped: has no suit-up order")
         end
     end
+    local team = env.SuitUp.crew_team and env.SuitUp.crew_team() or nil
     for _, character in ipairs(own().to_array(try(function() return _G.Character.CharacterList end))) do
-        if try(function() return character.IsOnPlayerTeam end) == true then
+        if own().on_crew_team(character, team) then
             local name = own().character_name(character) or "?"
             if not seen[name] then add("order", name, "skipped: " .. skip_reason(character)) end
         end

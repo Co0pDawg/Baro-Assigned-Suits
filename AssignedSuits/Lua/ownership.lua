@@ -453,13 +453,46 @@ function Ownership.resolve_crew_member(query, crew_list)
     return nil, "not_found"
 end
 
--- Gathers living crew members (players + bots) in the current game session.
+-- A team as text, or nil when it can't be read.
+function Ownership.team_of(owner)
+    if owner == nil then return nil end
+    local team = try_call(function() return owner.TeamID end)
+    if team == nil then return nil end
+    return try_call(function() return tostring(team) end)
+end
+
+-- The crew's own team as text: the team of the character the player controls; with none, Team1 in singleplayer.
+-- nil on a server and when it can't be told: both player teams then count (two player crews in multiplayer).
+-- IsOnPlayerTeam alone is true for Team2 as well, the crew of an AI submarine in a sub-versus-sub mission.
+function Ownership.local_team()
+    local team = Ownership.team_of(try_call(function() return _G.Character.Controlled end))
+    if team ~= nil then return team end
+    if try_call(function() return _G.Game.IsSingleplayer end) == true then return "Team1" end
+    return nil
+end
+
+-- True for a character on a player team and, when `team` is given, on that one. A character whose own team can't be
+-- read counts.
+function Ownership.on_crew_team(character, team)
+    if try_call(function() return character.IsOnPlayerTeam end) ~= true then return false end
+    if team == nil then return true end
+    local own_team = Ownership.team_of(character)
+    return own_team == nil or own_team == team
+end
+
+-- Gathers living crew members (players + bots) in the current game session: the crew's own team only
+-- (local_team), so the picker and the name commands never list another submarine's crew.
 function Ownership.get_crew_list()
     local entries = {}
     local seen = {}
+    local team = Ownership.local_team()
 
     local function add_char(ch)
         if ch == nil then return end
+        if team ~= nil then
+            local own_team = Ownership.team_of(ch)
+            if own_team ~= nil and own_team ~= team then return end
+        end
         if try_call(function() return ch.IsDead end) == true then return end
         if try_call(function() return ch.IsHuman end) == false then return end
         local name = Ownership.character_name(ch)
@@ -491,8 +524,7 @@ function Ownership.get_crew_list()
     local char_list = try_call(function() return _G.Character and _G.Character.CharacterList or nil end)
     if char_list ~= nil then
         for _, ch in ipairs(Ownership.to_array(char_list)) do
-            local on_player_team = try_call(function() return ch.IsOnPlayerTeam end)
-            if on_player_team == true then
+            if Ownership.on_crew_team(ch, team) then
                 add_char(ch)
             end
         end

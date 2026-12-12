@@ -815,6 +815,10 @@ test("non-qualifying searches are never steered", function()
         { "contain-target search", function(o) o.ContainTarget = {} end },
         { "dead bot", function(o) o.character.IsDead = true end },
         { "outpost NPC or enemy (not on the player team)", function(o) o.character.IsOnPlayerTeam = false end },
+        { "singleplayer: an AI submarine's crew (Team2)", function(o)
+            o.character.TeamID = "Team2"
+            _G.Game = { IsSingleplayer = true }
+        end },
     }
     for _, case in ipairs(cases) do
         local bot = make_bot(BOT_NAME, s.list)
@@ -4735,6 +4739,38 @@ test("indoor suits: a bot a remote player took over inside the window keeps its 
     bot.IsBot = true
     w.run_to(40)
     assert_nil(worn_by(bot), "handled like a bot again once the player left it")
+end)
+
+test("crew list and bot tiers keep to the crew's own team; a server counts both player teams", function()
+    local me = make_char({ name = "Me", is_bot = false })
+    local mate = make_char({ name = "Mate" })
+    local enemy = make_char({ name = "Enemy" })
+    local unknown = make_char({ name = "NoTeam" })
+    me.TeamID, mate.TeamID, enemy.TeamID = "Team1", "Team1", "Team2"
+    local old_character, old_game = _G.Character, _G.Game
+    _G.Character = { Controlled = me, CharacterList = { me, mate, enemy, unknown } }
+    _G.Game = { IsSingleplayer = true }
+    local function names()
+        local out = {}
+        for _, entry in ipairs(Ownership.get_crew_list()) do out[#out + 1] = entry.name end
+        table.sort(out)
+        return table.concat(out, ",")
+    end
+    assert_eq(names(), "Mate,Me,NoTeam", "the other submarine's crew is not listed")
+    assert_eq(Ownership.local_team(), "Team1")
+    _G.Character.Controlled = nil
+    assert_eq(Ownership.local_team(), "Team1", "singleplayer with no character: Team1")
+    assert_eq(names(), "Mate,Me,NoTeam")
+    _G.Game = { IsSingleplayer = false }
+    assert_nil(Ownership.local_team(), "a server: no single team")
+    assert_eq(names(), "Enemy,Mate,Me,NoTeam", "both player teams count on a server")
+    _G.Character.Controlled = enemy
+    assert_eq(names(), "Enemy,NoTeam", "a client sees its own team")
+    assert_true(Ownership.on_crew_team(enemy, nil))
+    assert_false(Ownership.on_crew_team(enemy, "Team1"))
+    enemy.IsOnPlayerTeam = false
+    assert_false(Ownership.on_crew_team(enemy, "Team2"), "not on a player team at all")
+    _G.Character, _G.Game = old_character, old_game
 end)
 
 test("F8 orders only the pressing player's team: an AI submarine's crew (Team2) gets no order", function()
