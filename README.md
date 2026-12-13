@@ -91,7 +91,7 @@ Older config files may still contain `emergencyOxygenThreshold`, `ownSuitPriorit
 - **Your own character in singleplayer.** F8 gives the character you control the suit-up order too, which takes one of its order slots like any other order.
 - **Crew list icon.** In multiplayer the suit-up order doesn't show as an icon in other players' crew lists. The bots still follow it.
 - **Tankless suits.** A bot wearing a suit with no oxygen tank in it may still take the suit off when it runs short of air in a breathable room. That's the game's own rule.
-- **A suit that appears late.** If a suit spawns in the same moment another item is removed, so the item count doesn't change, the homes report, tidy, `list`, `!suits` and the picker can take up to five minutes to show it. Assigning it, a new round or `assignedsuits reload` shows it at once.
+- **A suit that appears late.** If a suit spawns in the same moment another item is removed, so the item count doesn't change, the homes report, tidy, `list`, `!suits` and the picker can take up to five minutes to show it. Assigning it, a new round or `assignedsuits reload` shows it at once. The same goes for a suit locker that is built in the same moment another container is removed. On a LuaCs where the item count can't be read (`assignedsuits perf` then says `by enumeration`), any new suit or locker can take up to a second to show.
 - **Unreachable suits cost time.** Each tier whose suits all turn out to be out of reach costs the bot one more search, so it may take a moment longer to fall back to an unassigned or someone else's suit.
 
 ## Verification
