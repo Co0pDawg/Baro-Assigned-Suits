@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<contentpackage name="Assigned Suits" corepackage="false" modversion="1.0.0" gameversion="1.15.38.1">
+<contentpackage name="Assigned Suits" corepackage="false" modversion="1.0.0" steamworkshopid="3855798324" gameversion="1.15.38.1">
   <Text file="%ModDir%/Texts/English.xml" />
 </contentpackage>
