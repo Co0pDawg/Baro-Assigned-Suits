@@ -39,12 +39,18 @@ function Ownership.trim(s)
     return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
 end
 
+-- Appends keep their own count: MoonSharp's # walks the table, so out[#out + 1] in a loop is quadratic (8000 items:
+-- about 0.5 s against 20 ms).
 function Ownership.to_array(list)
-    local out = {}
+    local out, n = {}, 0
     if list == nil then return out end
     if type(list) == "table" then
         for i = 1, #list do
-            out[#out + 1] = list[i]
+            local value = list[i]
+            if value ~= nil then
+                n = n + 1
+                out[n] = value
+            end
         end
         return out
     end
@@ -53,15 +59,20 @@ function Ownership.to_array(list)
     -- in game (the enumerator type isn't registered), so it is only a fallback.
     local ok = pcall(function()
         for value in list do
-            out[#out + 1] = value
+            n = n + 1
+            out[n] = value
         end
     end)
     if ok then return out end
-    out = {}
+    out, n = {}, 0
     pcall(function()
         local enum = list.GetEnumerator()
         while enum.MoveNext() do
-            out[#out + 1] = enum.Current
+            local value = enum.Current
+            if value ~= nil then
+                n = n + 1
+                out[n] = value
+            end
         end
     end)
     return out
@@ -397,6 +408,7 @@ function Ownership.set_suit_owner(item, owner_or_char)
         end
     end
     if existing_count == 1 and existing_first == name then
+        Ownership.keep_in_suit_index(item)
         return true, name
     end
 
@@ -409,6 +421,7 @@ function Ownership.set_suit_owner(item, owner_or_char)
             return false, "could not write ownership tag"
         end
     end
+    Ownership.keep_in_suit_index(item)
     return true, name
 end
 
@@ -570,13 +583,30 @@ function Ownership.suit_location_hint(item)
     return "on floor"
 end
 
+-- How many entries `list` (a C# collection or a table) has, and the array of them when they had to be read. `state`
+-- remembers the way that worked: mode "Count" reads list.Count; mode "enumeration" (Count can't be read) reads the
+-- list once into a table with `enumerate` (default to_array), touching no item. Count is not tried again in that mode.
+function Ownership.list_size(list, state, enumerate)
+    if state.mode ~= "enumeration" then
+        local count = try_call(function() return list.Count end)
+        if type(count) == "number" then
+            state.mode = "Count"
+            return count, nil
+        end
+    end
+    state.mode = "enumeration"
+    local values = (enumerate or Ownership.to_array)(list)
+    return #values, values
+end
+
 -- The diving suits in Item.ItemList, kept between calls (a modded sub has thousands of items). Rebuilt when there is
--- none, when Item.ItemList.Count changed, when SUIT_INDEX_SECONDS have passed, or after invalidate_suit_index (round
--- start and end, assignedsuits reload). An unreadable Count rebuilds it on every call. Seconds come from
--- Ownership.clock (MoonSharp's os.clock is wall time since load).
-Ownership.SUIT_INDEX_SECONDS = 30
+-- none, when the item count changed (list_size), when SUIT_INDEX_SECONDS have passed, or after invalidate_suit_index
+-- (round start and end, assignedsuits reload, assigning a suit the index lacks). Seconds come from Ownership.clock
+-- (MoonSharp's os.clock is wall time since load).
+Ownership.SUIT_INDEX_SECONDS = 300
 Ownership.clock = os.clock
 local suit_index_cache = nil
+local suit_count_state = {}
 
 -- The tags is_diving_suit can accept (SUIT_TAGS and "diving").
 local PREFILTER_TAGS = { "deepdiving", "deepdivinglarge", "divingsuit", "diving" }
@@ -592,21 +622,38 @@ end
 
 function Ownership.invalidate_suit_index()
     suit_index_cache = nil
+    suit_count_state = {}
+end
+
+-- "Count" or "enumeration": how the suit index reads the item count (nil before its first read).
+function Ownership.suit_count_mode()
+    return suit_count_state.mode
+end
+
+-- After an assign: a suit the current index lacks (it appeared without the item count changing) drops the index, so
+-- the next read lists it.
+function Ownership.keep_in_suit_index(item)
+    local cache = suit_index_cache
+    if cache == nil then return end
+    local id = try_call(function() return item.ID end)
+    for _, suit in ipairs(cache.suits) do
+        if suit == item or (id ~= nil and try_call(function() return suit.ID end) == id) then return end
+    end
+    Ownership.invalidate_suit_index()
 end
 
 -- The diving-suit items, in Item.ItemList order. Removed items may be in it; callers check. Do not change the list.
 -- Raises when Item.ItemList can't be read.
 function Ownership.suit_index()
     local list = _G.Item ~= nil and _G.Item.ItemList or nil
-    local count = try_call(function() return list.Count end)
+    local count, values = Ownership.list_size(list, suit_count_state)
     local now = Ownership.clock()
     local cache = suit_index_cache
-    if cache ~= nil and type(count) == "number" and cache.count == count and now >= cache.at
-        and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
+    if cache ~= nil and cache.count == count and now >= cache.at and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
         return cache.suits
     end
     local suits = {}
-    for _, item in ipairs(Ownership.to_array(list)) do
+    for _, item in ipairs(values or Ownership.to_array(list)) do
         -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
         local ok, hit = pcall(has_prefilter_tag, item)
         if (not ok or hit) and Ownership.is_diving_suit(item) then

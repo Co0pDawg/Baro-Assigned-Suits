@@ -39,14 +39,24 @@ local function enabled(AS)
 end
 
 -- C# collections arrive as iterators; plain tables (tests, stubs) are read by index. Never GetEnumerator.
+-- Appends keep their own count (MoonSharp's # walks the table; see Ownership.to_array).
 local function each(coll)
-    local out = {}
+    local out, n = {}, 0
     if coll == nil then return out end
     if type(coll) == "table" then
-        for i = 1, #coll do out[#out + 1] = coll[i] end
+        for i = 1, #coll do
+            local value = coll[i]
+            if value ~= nil then
+                n = n + 1
+                out[n] = value
+            end
+        end
         return out
     end
-    for value in coll do out[#out + 1] = value end
+    for value in coll do
+        n = n + 1
+        out[n] = value
+    end
     return out
 end
 
@@ -57,27 +67,31 @@ local function container_items()
 end
 
 -- The containers survey and reserved_homes look at: each one that is a suit locker or carries a suithome tag, in
--- Item.ContainerItems order, kept between calls. Rebuilt when there is none, when Item.ContainerItems.Count changed,
--- when LOCKER_INDEX_SECONDS have passed, or after invalidate_locker_index (set_home, clear_homes, round start and
--- end, assignedsuits reload). An unreadable Count rebuilds it on every call. Callers read the tags fresh.
-HomeLocker.LOCKER_INDEX_SECONDS = 30
+-- Item.ContainerItems order, kept between calls. Rebuilt when there is none, when the container count changed
+-- (Ownership.list_size: Item.ContainerItems.Count, else the length of one read), when LOCKER_INDEX_SECONDS have
+-- passed, or after invalidate_locker_index (set_home, clear_homes, round start and end, assignedsuits reload). Callers
+-- read the tags fresh. A home tag is always in the raw Tags string (Item.Tags is the instance tag set), so every
+-- container carrying one is a candidate.
+HomeLocker.LOCKER_INDEX_SECONDS = 300
 local locker_index = nil
+local locker_count_state = {}
 
 function HomeLocker.invalidate_locker_index()
     locker_index = nil
+    locker_count_state = {}
 end
 
 local function locker_candidates()
     local coll = _G.Item ~= nil and _G.Item.ContainerItems or nil
-    local count = ownership().try(function() return coll.Count end)
+    local count, values = ownership().list_size(coll, locker_count_state, each)
     local now = HomeLocker.clock()
     local cache = locker_index
-    if cache ~= nil and type(count) == "number" and cache.count == count and now >= cache.at
+    if cache ~= nil and cache.count == count and now >= cache.at
         and now - cache.at < HomeLocker.LOCKER_INDEX_SECONDS then
         return cache.containers
     end
     local containers = {}
-    for _, container in ipairs(each(coll)) do
+    for _, container in ipairs(values or each(coll)) do
         local tags = ownership().try(function() return container.Tags end)
         if (type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true))
             or HomeLocker.is_locker(container) then
@@ -163,12 +177,13 @@ function HomeLocker.set_home(suit, locker)
     return true
 end
 
--- The container carrying the suit's home tag, or nil.
+-- The container carrying the suit's home tag, or nil. Searches the locker index: every container with a home tag is
+-- in it (after_find runs this on every container search for an assigned suit).
 function HomeLocker.find_home(suit)
     local token = HomeLocker.get_token(suit)
     if token == nil then return nil end
     local home_tag = HomeLocker.LOCKER_PREFIX .. token
-    for _, container in ipairs(container_items()) do
+    for _, container in ipairs(locker_candidates()) do
         if has_tag(container, home_tag) then return container end
     end
     return nil
@@ -681,6 +696,23 @@ function HomeLocker.perf(runs)
         reserve_cache = nil
         reserved_homes()
     end)
+    local claimed = nil
+    for _, suit in ipairs(suits) do
+        if suit.claim and claimed == nil then claimed = suit.item end
+    end
+    if claimed ~= nil then
+        time("Home lookup for an assigned suit (each container search by a bot holding one)", function()
+            HomeLocker.find_home(claimed)
+        end)
+    else
+        lines[#lines + 1] = "Home lookup for an assigned suit: no assigned suit with a home."
+    end
+    local function way(mode)
+        if mode == nil then return "unknown" end
+        return mode == "Count" and "Count" or "by enumeration"
+    end
+    lines[#lines + 1] = "Item count read: " .. way(own.suit_count_mode()) .. ", container count read: "
+        .. way(locker_count_state.mode) .. "."
     lines[#lines + 1] = "After an F8 dismiss the automatic tidy runs the survey every " .. HomeLocker.AUTO_TIDY_INTERVAL
         .. " seconds for " .. HomeLocker.AUTO_TIDY_WINDOW .. " seconds."
     return lines
