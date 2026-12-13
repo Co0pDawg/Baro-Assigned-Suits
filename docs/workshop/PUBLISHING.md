@@ -47,7 +47,7 @@ The in-game steps for Barotrauma 1.15.38.1. One package:
 | "Title" | `EnglishVanilla.xml:201` | Leave it: `Assigned Suits` |
 | "Description" | `EnglishVanilla.xml:202` | Paste all of `docs/workshop/description.bbcode` |
 | "Mod version" | `EnglishVanilla.xml:283` | Check it reads `1.0.0`, the filelist's `modversion` |
-| "Change note" | `EnglishVanilla.xml:211` | `First release. Assign diving suits to crew members; bots take their own suit first, F8 suits up the crew, and suits go back to their home lockers. Needs Lua For Barotrauma. For Barotrauma 1.15.38.1.` |
+| "Change note" | `EnglishVanilla.xml:211` | `First release. Assign diving suits to crew members; bots take their own suit first, F8 suits up the crew, and suits go back to their home lockers. Needs LuaCsForBarotrauma (Lua For Barotrauma). For Barotrauma 1.15.38.1.` |
 | "Tags" | `EnglishVanilla.xml:9471-9472` | "Gameplay mechanics", "QOL" |
 | "Visibility" | `EnglishVanilla.xml:259`, `263` | "Hidden" |
 
