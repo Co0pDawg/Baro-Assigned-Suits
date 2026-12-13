@@ -606,6 +606,43 @@ function HomeLocker.stow_worn_suit(suit, sub)
     return nil
 end
 
+-- `assignedsuits perf`: how long the mod's whole-sub scans take here, in milliseconds per run (HomeLocker.clock is
+-- wall time in the game). Each scan runs once to warm up and then `runs` times. Changes nothing but the
+-- reserved-home cache, which is rebuilt on its next use anyway.
+function HomeLocker.perf(runs)
+    runs = runs or 5
+    local own = ownership()
+    local lines = {}
+    local function count(list)
+        local ok, n = pcall(function() return #each(list) end)
+        return ok and n or "?"
+    end
+    local function time(label, fn)
+        local ok, err = pcall(fn)
+        if not ok then
+            lines[#lines + 1] = label .. ": failed: " .. tostring(err)
+            return
+        end
+        local start = HomeLocker.clock()
+        for _ = 1, runs do fn() end
+        lines[#lines + 1] = string.format("%s: %.1f ms", label, (HomeLocker.clock() - start) * 1000 / runs)
+    end
+    local lockers, suits = {}, {}
+    pcall(function() lockers, suits = survey() end)
+    lines[#lines + 1] = "Items: " .. tostring(_G.Item ~= nil and count(_G.Item.ItemList) or "?")
+        .. ", containers: " .. tostring(_G.Item ~= nil and count(_G.Item.ContainerItems) or "?")
+        .. ", diving suits: " .. #suits .. ", suit lockers listed: " .. #lockers .. ". Average of " .. runs .. " runs."
+    time("Suit list (reads every item)", function() own.collect_suits() end)
+    time("Locker and suit survey (each tidy, each homes report, each indoor suit put away)", function() survey() end)
+    time("Home reservation rebuild (at most once a second while bots put things away)", function()
+        reserve_cache = nil
+        reserved_homes()
+    end)
+    lines[#lines + 1] = "After an F8 dismiss the automatic tidy runs the survey every " .. HomeLocker.AUTO_TIDY_INTERVAL
+        .. " seconds for " .. HomeLocker.AUTO_TIDY_WINDOW .. " seconds."
+    return lines
+end
+
 -- A report of the suit lockers for `assignedsuits homes`: which suits call each one home, what it holds now, and the
 -- mix-ups that keep suits from going home. Lockers are numbered in item-ID order so two in one room can be told
 -- apart. Server or singleplayer only (the home tags aren't synced to clients).

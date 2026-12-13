@@ -3727,7 +3727,7 @@ test("reset homes keeps the owners; reset assignments keeps the homes; singular 
     assert_eq(owners_left(w), 12)
     assert_eq(home_tags_left(w), 20)
     assert_eq(w.broadcasts, 0)
-    assert_contains(Commands.USAGE, "| tidy | reset [homes|assignments] | watch [stop|report] | reload |")
+    assert_contains(Commands.USAGE, "| tidy | perf | reset [homes|assignments] | watch [stop|report] | reload |")
 
     -- One suit with a home: singular forms.
     local locker = make_locker("Only Locker")
@@ -3862,7 +3862,7 @@ end
 
 test("help: every subcommand in USAGE has a description line; the game's help and tab completion match", function()
     local names = usage_names()
-    assert_eq(#names, 15)
+    assert_eq(#names, 16)
     assert_eq(#Commands.DESCRIPTIONS, #names, "one description per subcommand")
     local AS = make_env({}, {})
     Commands.console({ "help" }, AS)
@@ -4772,6 +4772,32 @@ test("crew list and bot tiers keep to the crew's own team; a server counts both 
     enemy.IsOnPlayerTeam = false
     assert_false(Ownership.on_crew_team(enemy, "Team2"), "not on a player team at all")
     _G.Character, _G.Game = old_character, old_game
+end)
+
+test("perf: times each whole-sub scan without changing anything; server or singleplayer only", function()
+    local w = report_world()
+    local ticks = 0
+    local clock = HomeLocker.clock
+    HomeLocker.clock = function()
+        ticks = ticks + 1
+        return ticks * 0.002
+    end
+    local before = {}
+    for name, suit in pairs(w.suits) do before[name] = suit.Container end
+    Commands.console({ "perf" }, w.AS)
+    HomeLocker.clock = clock
+    local logs = table.concat(w.AS.logs, "\n")
+    assert_contains(logs, "diving suits: 11")
+    assert_contains(logs, "Suit list (reads every item): ")
+    assert_contains(logs, "Locker and suit survey")
+    assert_contains(logs, "Home reservation rebuild")
+    assert_contains(logs, " ms")
+    for name, suit in pairs(w.suits) do assert_eq(suit.Container, before[name], name .. "'s suit did not move") end
+    HomeLocker.authoritative = false
+    w.AS.logs = {}
+    Commands.console({ "perf" }, w.AS)
+    HomeLocker.authoritative = true
+    assert_list(w.AS.logs, { "assignedsuits perf only works on the server or in singleplayer." })
 end)
 
 test("F8 orders only the pressing player's team: an AI submarine's crew (Team2) gets no order", function()

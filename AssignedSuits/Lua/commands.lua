@@ -3,7 +3,7 @@
 local Commands = {}
 
 Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key>"
-    .. " | homelockers <on|off> | indoorsuits <on|off> | homes | tidy | reset [homes|assignments]"
+    .. " | homelockers <on|off> | indoorsuits <on|off> | homes | tidy | perf | reset [homes|assignments]"
     .. " | watch [stop|report] | reload | debug <on|off> | help]"
 
 -- One line per subcommand for `assignedsuits help` and the game's `help assignedsuits`, in USAGE order.
@@ -20,6 +20,7 @@ Commands.DESCRIPTIONS = {
         "turn on or off taking indoor-wearable suits (PUCS and the like) off the bots after an F8 dismiss" },
     { "homes", "list the suit lockers, the suits that call each one home and any mix-ups" },
     { "tidy", "put misplaced suits back in their home lockers at once" },
+    { "perf", "time the mod's whole-sub scans here, in milliseconds (for stutter reports)" },
     { "reset [homes|assignments]",
         "unassign every suit and clear every home on the loaded subs; add homes or assignments to do only that" },
     { "watch [stop|report]",
@@ -450,6 +451,18 @@ function Commands.console(args, AS)
             return
         end
         if sub == "tidy" then AS.Watch.tidy("manual", lines) end
+        for _, line in ipairs(lines) do AS.log(line) end
+        return
+    elseif sub == "perf" then
+        if AS.HomeLocker == nil or not AS.HomeLocker.authoritative then
+            AS.log("assignedsuits perf only works on the server or in singleplayer.")
+            return
+        end
+        local ok, lines = pcall(AS.HomeLocker.perf)
+        if not ok then
+            AS.log("Could not run assignedsuits perf: " .. tostring(lines))
+            return
+        end
         for _, line in ipairs(lines) do AS.log(line) end
         return
     elseif sub == "homelockers" then
