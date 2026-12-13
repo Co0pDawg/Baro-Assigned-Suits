@@ -1,5 +1,6 @@
 -- Client-side hotkey crew-picker UI and diving suit tooltips for AssignedSuits.
 -- Never fires hotkeys while GUI.KeyboardDispatcher.Subscriber ~= nil (typing in chat/console).
+-- The keys come from the Mod Settings page (Config/Settings.xml); with no readable page, from AssignedSuits.json.
 
 local UI = {}
 
@@ -210,7 +211,8 @@ UI.SUIT_SEPARATOR = " — " -- an em dash
 
 -- restrict_to: on a multiplayer client without admin or captain rights, the player's own character name.
 -- The picker then lists only that character, and Unassign is offered only for the player's own suit.
--- The server enforces the same rule (Net.check_permission); this only hides choices it would refuse.
+-- The server enforces the full rule (Net.check_permission, including the one-suit cap); the picker hides only the
+-- choices it would always refuse.
 -- suits_by_owner (from UI.suits_by_owner): when given, each label ends with the member's suits.
 function UI.build_picker_entries(suit, crew_list, ownership, restrict_to, suits_by_owner)
     ownership = ownership or get_ownership()
@@ -304,6 +306,121 @@ function UI.is_input_blocked()
         return true
     end
     return false
+end
+
+-- Mod Settings page ---------------------------------------------------------------------------------------
+
+-- The content package name, as filelist.xml gives it; settings are looked up per package.
+UI.PACKAGE_NAME = "Assigned Suits"
+UI.CHANGE_KEYS_TEXT = "Change the keys in Settings > Mod Settings > Assigned Suits."
+UI.CHANGE_INDOOR_TEXT = "Change this in Settings > Mod Settings > Assigned Suits."
+-- The JSON key each page key replaces, and the words used when the bound key's name can't be read.
+local FALLBACK_FIELDS = { picker = "hotkey", suit_up = "suitUpHotkey" }
+local KEY_WORDS = { picker = "the picker key", suit_up = "the suit-up key" }
+
+-- The setting objects ({ picker, suit_up, indoor }) while the page is in force; nil while the JSON keys are used.
+UI.settings = nil
+
+local function first_line(err)
+    return string.match(tostring(err), "^[^\r\n]*") or ""
+end
+
+local function find_package(AS)
+    -- EnabledPackages.All is a C# collection: pairs() fails on it in game, to_array reads it by generic for.
+    for _, package in ipairs(AS.Ownership.to_array(_G.ContentPackageManager.EnabledPackages.All)) do
+        if package.Name == UI.PACKAGE_NAME then
+            return package
+        end
+    end
+    return nil
+end
+
+-- ConfigService.TryGetConfig<T>(package, internalName, out instance) (ILuaConfigService.cs:10): the generic type
+-- comes first as a static userdata, and the out value is returned after the bool (as Hold Fire reads its page).
+local function get_setting(kind, package, name)
+    local found, setting = _G.ConfigService.TryGetConfig(kind, package, name)
+    if not found or setting == nil then
+        error("setting " .. name .. " not found", 0)
+    end
+    return setting
+end
+
+-- Settings exist before any script runs (PackageManagementService.cs, "Config/Settings are instanced in
+-- LoadPackages()"). SettingControl and SettingBase.Boolean: LuaScriptManagementService.cs:397-420.
+function UI.load_settings(AS)
+    if _G.ConfigService == nil or _G.SettingControl == nil or _G.SettingBase == nil then
+        error("no ConfigService in this LuaCs", 0)
+    end
+    local package = find_package(AS)
+    if package == nil then
+        error("package " .. UI.PACKAGE_NAME .. " not found", 0)
+    end
+    local loaded = {
+        picker = get_setting(_G.SettingControl, package, "PickerKey"),
+        suit_up = get_setting(_G.SettingControl, package, "SuitUpKey"),
+        indoor = get_setting(_G.SettingBase.Boolean, package, "DismissIndoorSuits"),
+    }
+    -- Poll each key once, so an unusable setting switches to the JSON keys now, not at the first press or every
+    -- frame. IsHit only reads the input state (SettingControl.cs:130-154).
+    loaded.picker:IsHit()
+    loaded.suit_up:IsHit()
+    return loaded
+end
+
+-- Back to the JSON keys (and the JSON dismissIndoorSuits), with one line in the log.
+function UI.use_json_keys(AS, why)
+    UI.settings = nil
+    AS.patches["KeySettings"] = "OFF: " .. why
+    AS.log("key settings unavailable (" .. why .. "); using hotkey=" .. tostring(AS.Config.hotkey)
+        .. ", suitUpHotkey=" .. tostring(AS.Config.suitUpHotkey) .. " from AssignedSuits.json")
+end
+
+function UI.install_settings(AS)
+    local ok, loaded = pcall(UI.load_settings, AS)
+    if not ok then
+        UI.use_json_keys(AS, first_line(loaded))
+        return
+    end
+    UI.settings = loaded
+    AS.patches["KeySettings"] = "on"
+end
+
+-- which: "picker" or "suit_up". True on a hit of that key with no input blocked. A throw from the page's key
+-- switches to the JSON keys once; the press is then read from the JSON key.
+function UI.is_key_pressed(AS, which, input_blocked)
+    if UI.settings ~= nil then
+        if input_blocked then return false end
+        local setting = UI.settings[which]
+        local ok, hit = pcall(function() return setting:IsHit() end)
+        if ok then return hit == true end
+        UI.use_json_keys(AS, "IsHit failed: " .. first_line(hit))
+    end
+    return UI.is_hotkey_triggered(AS.Config, key_hit, key_down, input_blocked, FALLBACK_FIELDS[which])
+end
+
+-- The name of the key in use, for the load and status lines.
+function UI.key_label(AS, which)
+    if UI.settings == nil then
+        return tostring(AS.Config[FALLBACK_FIELDS[which]])
+    end
+    local setting = UI.settings[which]
+    local ok, name = pcall(function() return setting:GetStringValue() end)
+    if ok and type(name) == "string" and name ~= "" then
+        return name
+    end
+    return KEY_WORDS[which]
+end
+
+-- The page's "Take indoor suits off after a dismiss" when it decides: the page is in force and this game runs the
+-- dismiss itself (singleplayer). nil otherwise, and on any read failure; the caller then uses the JSON value.
+function UI.indoor_setting(AS)
+    if UI.settings == nil then return nil end
+    if try_call(function() return _G.Game.IsSingleplayer end) ~= true then return nil end
+    local setting = UI.settings.indoor
+    local ok, value = pcall(function() return setting.Value end)
+    if ok and type(value) == "boolean" then return value end
+    AS.log_once("DismissIndoorSuits setting", ok and ("not a boolean: " .. tostring(value)) or value)
+    return nil
 end
 
 function UI.notify(text, is_error)
@@ -437,6 +554,7 @@ end
 function UI.install(AS)
     UI.Ownership = AS.Ownership
     if not _G.CLIENT then return end
+    UI.install_settings(AS)
 
     local patches = AS.patches
 
@@ -559,13 +677,11 @@ function UI.install(AS)
             end
 
             if try_call(function() return _G.Game.RoundStarted end) ~= true then return end
-            if AS.SuitUp ~= nil
-                and UI.is_hotkey_triggered(AS.Config, key_hit, key_down, UI.is_input_blocked(), "suitUpHotkey")
-            then
+            if AS.SuitUp ~= nil and UI.is_key_pressed(AS, "suit_up", UI.is_input_blocked()) then
                 local text = AS.SuitUp.request(AS)
                 if text ~= nil then UI.notify(text) end
             end
-            if UI.is_hotkey_triggered(AS.Config, key_hit, key_down, UI.is_input_blocked()) then
+            if UI.is_key_pressed(AS, "picker", UI.is_input_blocked()) then
                 if UI.picker_frame ~= nil then
                     UI.close_picker()
                     return

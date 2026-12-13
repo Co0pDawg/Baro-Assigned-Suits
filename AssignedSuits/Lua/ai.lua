@@ -218,8 +218,10 @@ function AI.qualifies(objective, config)
     if config ~= nil and config.enableBotAI == false then return false end
     if try_call(function() return objective.ContainTarget end) ~= nil then return false end
     local character = try_call(function() return objective.character end)
-    -- Outpost NPCs, bandits and other teams' bots keep vanilla's choice.
-    if try_call(function() return character.IsOnPlayerTeam end) ~= true then return false end
+    -- Outpost NPCs, bandits and other teams' bots keep vanilla's choice; in singleplayer that includes the crew
+    -- of an AI submarine (Team2 counts as a player team). In multiplayer both player teams are steered.
+    local ownership = get_ownership()
+    if not ownership.on_crew_team(character, ownership.local_team()) then return false end
     if not AI.is_bot(character) then return false end
     if try_call(function() return objective.IsFindDivingGearSubObjective end) == true then return true end
     return AI.searches_suits(objective) -- read last: it walks a collection
@@ -295,6 +297,7 @@ function AI.install(AS, authoritative)
             AS.log("bot " .. tostring(AS.Ownership.character_name(instance.character))
                 .. " found no reachable suit in its tier; now trying " .. result .. " suits")
         end
+        AS.Watch.suit_choice(instance, result)
     end, Hook.HookMethodType.After) then
         setup_failed("OFF: HandlePotentialItems patch failed; bots use vanilla suit choice")
         return

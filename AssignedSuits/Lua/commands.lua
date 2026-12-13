@@ -3,7 +3,54 @@
 local Commands = {}
 
 Commands.USAGE = "assignedsuits [list | assign <name|me> | unassign | suitup | hotkey <key> | suithotkey <key>"
-    .. " | homelockers <on|off> | homes | tidy | reload | debug <on|off> | help]"
+    .. " | homelockers <on|off> | indoorsuits <on|off> | homes | tidy | perf | reset [homes|assignments]"
+    .. " | watch [stop|report] | reload | debug <on|off> | help]"
+
+-- One line per subcommand for `assignedsuits help` and the game's `help assignedsuits`, in USAGE order.
+Commands.DESCRIPTIONS = {
+    { "list", "show the settings, the patch status and every assigned suit with its owner and home" },
+    { "assign <name|me>", "assign the suit you hover, look at or wear to a crew member, or to yourself" },
+    { "unassign", "unassign the suit you hover, look at or wear" },
+    { "suitup", "order every bot to suit up, or dismiss that order (the same as the suit-up hotkey)" },
+    { "hotkey <key>",
+        "set the key that opens the assign picker (default F7) (older LuaCs only; otherwise use Mod Settings)" },
+    { "suithotkey <key>", "set the suit-up key (default F8) (older LuaCs only; otherwise use Mod Settings)" },
+    { "homelockers <on|off>", "turn home lockers on or off: bots put an assigned suit back in its own locker" },
+    { "indoorsuits <on|off>",
+        "turn on or off taking indoor-wearable suits (PUCS and the like) off the bots after an F8 dismiss" },
+    { "homes", "list the suit lockers, the suits that call each one home and any mix-ups" },
+    { "tidy", "put misplaced suits back in their home lockers at once" },
+    { "perf", "time the mod's whole-sub scans here, in milliseconds (for stutter reports)" },
+    { "reset [homes|assignments]",
+        "unassign every suit and clear every home on the loaded subs; add homes or assignments to do only that" },
+    { "watch [stop|report]",
+        "record one F8 suit-up cycle; stop prints the report (abnormal lines first) and saves it; report prints it" },
+    { "reload", "reload the settings from AssignedSuits.json" },
+    { "debug <on|off>", "turn the extra logging on or off" },
+    { "help", "show this list" },
+}
+
+local CHAT_HELP = "Chat commands: !assignsuit <name|me>, !unassignsuit, !suits"
+
+-- The usage line, one "  <subcommand> - <description>" line per subcommand, then the chat commands.
+function Commands.help_lines()
+    local lines = { Commands.USAGE }
+    for _, entry in ipairs(Commands.DESCRIPTIONS) do
+        lines[#lines + 1] = "  " .. entry[1] .. " - " .. entry[2]
+    end
+    lines[#lines + 1] = CHAT_HELP
+    return lines
+end
+
+-- Tab completion for the game console. The game asks with no arguments and completes by position, so the second
+-- word's list is shared by every subcommand that takes one.
+function Commands.valid_args()
+    local subs = {}
+    for _, entry in ipairs(Commands.DESCRIPTIONS) do
+        subs[#subs + 1] = string.match(entry[1], "^%S+")
+    end
+    return { subs, { "on", "off", "homes", "assignments", "stop", "report" } }
+end
 
 local function try_call(fn, ...)
     local ok, a = pcall(fn, ...)
@@ -211,20 +258,129 @@ function Commands.execute_chat(parsed, actor_char, selected_slot, sender_client,
     return false
 end
 
+-- Server or singleplayer: the home lockers' own test, else init.lua's.
+local function is_authoritative(AS)
+    if AS.HomeLocker ~= nil then return AS.HomeLocker.authoritative == true end
+    return _G.SERVER == true or try_call(function() return _G.Game.IsSingleplayer end) == true
+end
+
+local function count_of(n, word)
+    return n .. " " .. word .. (n == 1 and "" or "s")
+end
+
+-- Clears the owner of every assigned suit, worn and carried ones included. Returns the counts cleared and failed.
+local function unassign_all(AS)
+    local cleared, failed = 0, 0
+    for _, suit in ipairs(AS.Ownership.collect_suits()) do
+        if suit.owner ~= nil then
+            if AS.Ownership.clear_suit_owner(suit.item) then
+                cleared = cleared + 1
+                -- As a single unassign does (Net.apply_local_assignment): an open tooltip drops the old owner.
+                if AS.Net ~= nil and AS.Net.invalidate_item_ui ~= nil then AS.Net.invalidate_item_ui(suit.item) end
+            else
+                failed = failed + 1
+            end
+        end
+    end
+    return cleared, failed
+end
+
+Commands.RESET_USAGE = "Usage: assignedsuits reset [homes|assignments]"
+
+-- `assignedsuits reset [homes|assignments]`: unassigns every suit and/or clears every home. Returns the lines to
+-- print. Each part runs in its own pcall, so one failing never stops the other.
+function Commands.reset(AS, what)
+    what = string.lower(trim(tostring(what or "")))
+    if what ~= "" and what ~= "homes" and what ~= "assignments" then return { Commands.RESET_USAGE } end
+    if not is_authoritative(AS) then return { "Reset only works on the server or in singleplayer." } end
+    if what == "homes" and AS.HomeLocker == nil then return { "Home lockers are not loaded." } end
+    local parts, notes, homes_cleared = {}, {}, false
+    if what ~= "homes" then
+        local ok, cleared, failed = pcall(unassign_all, AS)
+        if ok then
+            parts[#parts + 1] = "unassigned " .. count_of(cleared, "suit")
+            if failed > 0 then notes[#notes + 1] = "Could not unassign " .. count_of(failed, "suit") .. "." end
+        else
+            notes[#notes + 1] = "Could not unassign the suits: " .. tostring(cleared)
+        end
+        if AS.Net ~= nil then pcall(AS.Net.broadcast_all, AS) end
+    end
+    if what ~= "assignments" then
+        if AS.HomeLocker == nil then
+            notes[#notes + 1] = "Home lockers are not loaded, so homes were not cleared."
+        else
+            local ok, cleared = pcall(AS.HomeLocker.clear_homes)
+            if ok then
+                parts[#parts + 1] = "cleared " .. count_of(cleared, "home")
+                homes_cleared = true
+            else
+                notes[#notes + 1] = "Could not clear the homes: " .. tostring(cleared)
+            end
+        end
+    end
+    local lines = {}
+    if #parts > 0 then lines[1] = "Reset: " .. table.concat(parts, ", ") .. "." end
+    for _, note in ipairs(notes) do lines[#lines + 1] = note end
+    if homes_cleared then
+        lines[#lines + 1] = "Suits get a home again when you assign them in a locker or put them in one by hand."
+    end
+    return lines
+end
+
+Commands.WATCH_USAGE = "Usage: assignedsuits watch [stop|report]"
+
+-- `assignedsuits watch [stop|report]`: starts (or restarts) a recording, stops it with the report, or prints the
+-- report. Returns the lines to print.
+function Commands.watch(AS, what)
+    what = string.lower(trim(tostring(what or "")))
+    if what ~= "" and what ~= "stop" and what ~= "report" then return { Commands.WATCH_USAGE } end
+    if not is_authoritative(AS) then return { "Watch only works on the server or in singleplayer." } end
+    if what == "stop" then return AS.Watch.stop() end
+    if what == "report" then return AS.Watch.report() end
+    return AS.Watch.start(AS)
+end
+
+-- The key in use ("picker" or "suit_up"): from the Mod Settings page when it is in force, else from the JSON.
+function Commands.key_label(AS, which)
+    if AS.UI ~= nil then return AS.UI.key_label(AS, which) end
+    return tostring(AS.Config[which == "picker" and "hotkey" or "suitUpHotkey"])
+end
+
+local function is_key_page_active(AS)
+    return AS.UI ~= nil and AS.UI.settings ~= nil
+end
+
+-- The dismissIndoorSuits value in force: the Mod Settings checkbox where it decides, else the JSON.
+local function indoor_in_force(AS)
+    if AS.SuitUp ~= nil then return AS.SuitUp.indoor_enabled(AS) end
+    return AS.Config.dismissIndoorSuits ~= false
+end
+
 function Commands.console(args, AS)
     args = AS.Ownership.to_array(args)
     local sub = string.lower(trim(tostring(args[1] or "list")))
 
     if sub == "help" then
-        AS.log(Commands.USAGE)
-        AS.log("Chat commands: !assignsuit <name|me>, !unassignsuit, !suits")
+        for _, line in ipairs(Commands.help_lines()) do AS.log(line) end
+        return
+    elseif sub == "reset" then
+        for _, line in ipairs(Commands.reset(AS, args[2])) do AS.log(line) end
+        return
+    elseif sub == "watch" then
+        local ok, lines = pcall(Commands.watch, AS, args[2])
+        if not ok then
+            AS.log("Could not run assignedsuits watch: " .. tostring(lines))
+            return
+        end
+        for _, line in ipairs(lines) do AS.log(line) end
         return
     elseif sub == "list" or sub == "status" then
-        AS.log("v" .. AS.VERSION .. " | hotkey=" .. tostring(AS.Config.hotkey)
-            .. " | suitUpHotkey=" .. tostring(AS.Config.suitUpHotkey)
+        AS.log("v" .. AS.VERSION .. " | hotkey=" .. Commands.key_label(AS, "picker")
+            .. " | suitUpHotkey=" .. Commands.key_label(AS, "suit_up")
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
             .. " | tooltip=" .. tostring(AS.Config.enableTooltip)
-            .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true))
+            .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true)
+            .. " | dismissIndoorSuits=" .. tostring(indoor_in_force(AS)))
         local patch_list = {}
         for k, v in pairs(AS.patches or {}) do
             patch_list[#patch_list + 1] = k .. "=" .. tostring(v)
@@ -264,6 +420,10 @@ function Commands.console(args, AS)
         AS.log(text or "Suit-up request sent; the server replies in chat.")
         return
     elseif sub == "hotkey" or sub == "suithotkey" then
+        if is_key_page_active(AS) then
+            AS.log(AS.UI.CHANGE_KEYS_TEXT)
+            return
+        end
         local field = sub == "hotkey" and "hotkey" or "suitUpHotkey"
         local example = sub == "hotkey" and "F7" or "F8"
         local spec = trim(tostring(args[2] or ""))
@@ -290,6 +450,19 @@ function Commands.console(args, AS)
             AS.log("Could not run assignedsuits " .. sub .. ": " .. tostring(lines))
             return
         end
+        if sub == "tidy" then AS.Watch.tidy("manual", lines) end
+        for _, line in ipairs(lines) do AS.log(line) end
+        return
+    elseif sub == "perf" then
+        if AS.HomeLocker == nil or not AS.HomeLocker.authoritative then
+            AS.log("assignedsuits perf only works on the server or in singleplayer.")
+            return
+        end
+        local ok, lines = pcall(AS.HomeLocker.perf)
+        if not ok then
+            AS.log("Could not run assignedsuits perf: " .. tostring(lines))
+            return
+        end
         for _, line in ipairs(lines) do AS.log(line) end
         return
     elseif sub == "homelockers" then
@@ -308,8 +481,30 @@ function Commands.console(args, AS)
         AS.save_config()
         AS.log("homeLockers = " .. tostring(value) .. " (saved). In multiplayer the server's config decides.")
         return
+    elseif sub == "indoorsuits" then
+        if AS.UI ~= nil and AS.UI.indoor_setting(AS) ~= nil then
+            AS.log(AS.UI.CHANGE_INDOOR_TEXT)
+            return
+        end
+        local arg = string.lower(trim(tostring(args[2] or "")))
+        local value
+        if arg == "on" or arg == "true" then
+            value = true
+        elseif arg == "off" or arg == "false" then
+            value = false
+        else
+            AS.log("dismissIndoorSuits = " .. tostring(AS.Config.dismissIndoorSuits ~= false)
+                .. " (usage: assignedsuits indoorsuits on|off)")
+            return
+        end
+        AS.Config.dismissIndoorSuits = value
+        AS.save_config()
+        AS.log("dismissIndoorSuits = " .. tostring(value) .. " (saved). In multiplayer the server's config decides.")
+        return
     elseif sub == "reload" then
         AS.load_config()
+        AS.Ownership.invalidate_suit_index()
+        if AS.HomeLocker ~= nil then AS.HomeLocker.invalidate_locker_index() end
         AS.log("Reloaded config from " .. tostring(AS.config_path()))
         return
     elseif sub == "debug" then
@@ -378,11 +573,14 @@ function Commands.install(AS, authoritative, client)
         AS.patches["ClientSendChat"] = ok and "on" or ("FAILED: " .. tostring(err))
     end
 
-    local ok, err = pcall(function()
-        _G.Game.AddCommand("assignedsuits", Commands.USAGE, function(args)
-            Commands.console(args, AS)
-        end)
-    end)
+    local help = table.concat(Commands.help_lines(), "\n")
+    local function run(args) Commands.console(args, AS) end
+    -- LuaCs: AddCommand(name, help, onExecute, getValidArgs); without tab completion if that call fails.
+    local ok, err = pcall(function() _G.Game.AddCommand("assignedsuits", help, run, Commands.valid_args) end)
+    if not ok then
+        AS.log("assignedsuits tab completion is off: " .. tostring(err))
+        ok, err = pcall(function() _G.Game.AddCommand("assignedsuits", help, run) end)
+    end
     if not ok then
         AS.log("could not register assignedsuits console command: " .. tostring(err))
     end

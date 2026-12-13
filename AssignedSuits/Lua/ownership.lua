@@ -39,12 +39,18 @@ function Ownership.trim(s)
     return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
 end
 
+-- Appends keep their own count: MoonSharp's # walks the table, so out[#out + 1] in a loop is quadratic (8000 items:
+-- about 0.5 s against 20 ms).
 function Ownership.to_array(list)
-    local out = {}
+    local out, n = {}, 0
     if list == nil then return out end
     if type(list) == "table" then
         for i = 1, #list do
-            out[#out + 1] = list[i]
+            local value = list[i]
+            if value ~= nil then
+                n = n + 1
+                out[n] = value
+            end
         end
         return out
     end
@@ -53,15 +59,20 @@ function Ownership.to_array(list)
     -- in game (the enumerator type isn't registered), so it is only a fallback.
     local ok = pcall(function()
         for value in list do
-            out[#out + 1] = value
+            n = n + 1
+            out[n] = value
         end
     end)
     if ok then return out end
-    out = {}
+    out, n = {}, 0
     pcall(function()
         local enum = list.GetEnumerator()
         while enum.MoveNext() do
-            out[#out + 1] = enum.Current
+            local value = enum.Current
+            if value ~= nil then
+                n = n + 1
+                out[n] = value
+            end
         end
     end)
     return out
@@ -397,6 +408,7 @@ function Ownership.set_suit_owner(item, owner_or_char)
         end
     end
     if existing_count == 1 and existing_first == name then
+        Ownership.keep_in_suit_index(item)
         return true, name
     end
 
@@ -409,6 +421,7 @@ function Ownership.set_suit_owner(item, owner_or_char)
             return false, "could not write ownership tag"
         end
     end
+    Ownership.keep_in_suit_index(item)
     return true, name
 end
 
@@ -453,13 +466,46 @@ function Ownership.resolve_crew_member(query, crew_list)
     return nil, "not_found"
 end
 
--- Gathers living crew members (players + bots) in the current game session.
+-- A team as text, or nil when it can't be read.
+function Ownership.team_of(owner)
+    if owner == nil then return nil end
+    local team = try_call(function() return owner.TeamID end)
+    if team == nil then return nil end
+    return try_call(function() return tostring(team) end)
+end
+
+-- The crew's own team as text: the team of the character the player controls; with none, Team1 in singleplayer.
+-- nil on a server and when it can't be told: both player teams then count (two player crews in multiplayer).
+-- IsOnPlayerTeam alone is true for Team2 as well, the crew of an AI submarine in a sub-versus-sub mission.
+function Ownership.local_team()
+    local team = Ownership.team_of(try_call(function() return _G.Character.Controlled end))
+    if team ~= nil then return team end
+    if try_call(function() return _G.Game.IsSingleplayer end) == true then return "Team1" end
+    return nil
+end
+
+-- True for a character on a player team and, when `team` is given, on that one. A character whose own team can't be
+-- read counts.
+function Ownership.on_crew_team(character, team)
+    if try_call(function() return character.IsOnPlayerTeam end) ~= true then return false end
+    if team == nil then return true end
+    local own_team = Ownership.team_of(character)
+    return own_team == nil or own_team == team
+end
+
+-- Gathers living crew members (players + bots) in the current game session: the crew's own team only
+-- (local_team), so the picker and the name commands never list another submarine's crew.
 function Ownership.get_crew_list()
     local entries = {}
     local seen = {}
+    local team = Ownership.local_team()
 
     local function add_char(ch)
         if ch == nil then return end
+        if team ~= nil then
+            local own_team = Ownership.team_of(ch)
+            if own_team ~= nil and own_team ~= team then return end
+        end
         if try_call(function() return ch.IsDead end) == true then return end
         if try_call(function() return ch.IsHuman end) == false then return end
         local name = Ownership.character_name(ch)
@@ -491,8 +537,7 @@ function Ownership.get_crew_list()
     local char_list = try_call(function() return _G.Character and _G.Character.CharacterList or nil end)
     if char_list ~= nil then
         for _, ch in ipairs(Ownership.to_array(char_list)) do
-            local on_player_team = try_call(function() return ch.IsOnPlayerTeam end)
-            if on_player_team == true then
+            if Ownership.on_crew_team(ch, team) then
                 add_char(ch)
             end
         end
@@ -538,22 +583,123 @@ function Ownership.suit_location_hint(item)
     return "on floor"
 end
 
+-- How many entries `list` (a C# collection or a table) has, and the array of them when they had to be read. `state`
+-- remembers the way that worked: mode "Count" reads list.Count; mode "enumeration" (Count can't be read) reads the
+-- list once into a table with `enumerate` (default to_array), touching no item. Count is not tried again in that mode.
+-- In enumeration mode the list is read at most once every ENUMERATION_CHECK_SECONDS: find_home asks on every
+-- container search, which the game makes every frame, and reading a few thousand entries each frame is the stutter
+-- this index exists to remove. A change in the list is then seen up to that much later.
+Ownership.ENUMERATION_CHECK_SECONDS = 1
+
+function Ownership.list_size(list, state, enumerate)
+    if state.mode ~= "enumeration" then
+        local count = try_call(function() return list.Count end)
+        if type(count) == "number" then
+            state.mode = "Count"
+            return count, nil
+        end
+    elseif state.count ~= nil then
+        local now = Ownership.clock()
+        if now >= state.at and now - state.at < Ownership.ENUMERATION_CHECK_SECONDS then
+            return state.count, nil
+        end
+    end
+    state.mode = "enumeration"
+    local values = (enumerate or Ownership.to_array)(list)
+    state.count, state.at = #values, Ownership.clock()
+    return state.count, values
+end
+
+-- The diving suits in Item.ItemList, kept between calls (a modded sub has thousands of items). Rebuilt when there is
+-- none, when the item count changed (list_size), when SUIT_INDEX_SECONDS have passed, or after invalidate_suit_index
+-- (round start and end, assignedsuits reload, assigning a suit the index lacks). Seconds come from Ownership.clock
+-- (MoonSharp's os.clock is wall time since load).
+Ownership.SUIT_INDEX_SECONDS = 300
+Ownership.clock = os.clock
+local suit_index_cache = nil
+local suit_count_state = {}
+
+-- The tags is_diving_suit can accept (SUIT_TAGS and "diving").
+local PREFILTER_TAGS = { "deepdiving", "deepdivinglarge", "divingsuit", "diving" }
+
+-- Item.HasTag reads the instance and the prefab tags (Item.cs, HasTag(Identifier)); LuaCs turns the string into an
+-- Identifier, which compares case-insensitively. Raises when HasTag can't be called.
+local function has_prefilter_tag(item)
+    for i = 1, #PREFILTER_TAGS do
+        if item.HasTag(PREFILTER_TAGS[i]) ~= false then return true end
+    end
+    return false
+end
+
+function Ownership.invalidate_suit_index()
+    suit_index_cache = nil
+    suit_count_state = {}
+end
+
+-- "Count" or "enumeration": how the suit index reads the item count (nil before its first read).
+function Ownership.suit_count_mode()
+    return suit_count_state.mode
+end
+
+-- After an assign: a suit the current index lacks (it appeared without the item count changing) drops the index, so
+-- the next read lists it.
+function Ownership.keep_in_suit_index(item)
+    local cache = suit_index_cache
+    if cache == nil then return end
+    local id = try_call(function() return item.ID end)
+    for _, suit in ipairs(cache.suits) do
+        if suit == item or (id ~= nil and try_call(function() return suit.ID end) == id) then return end
+    end
+    Ownership.invalidate_suit_index()
+end
+
+-- The diving-suit items, in Item.ItemList order. Removed items may be in it; callers check. Do not change the list.
+-- Raises when Item.ItemList can't be read.
+function Ownership.suit_index()
+    local list = _G.Item ~= nil and _G.Item.ItemList or nil
+    local count, values = Ownership.list_size(list, suit_count_state)
+    local now = Ownership.clock()
+    local cache = suit_index_cache
+    if cache ~= nil and cache.count == count and now >= cache.at and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
+        return cache.suits
+    end
+    local suits = {}
+    for _, item in ipairs(values or Ownership.to_array(list)) do
+        -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
+        local ok, hit = pcall(has_prefilter_tag, item)
+        if (not ok or hit) and Ownership.is_diving_suit(item) then
+            suits[#suits + 1] = item
+        end
+    end
+    suit_index_cache = { suits = suits, count = count, at = now }
+    return suits
+end
+
+local function suit_row(item)
+    return {
+        item = item,
+        id = try_call(function() return item.ID end),
+        name = Ownership.item_display_name(item),
+        owner = Ownership.get_suit_owner(item),
+        location = Ownership.suit_location_hint(item),
+    }
+end
+
+-- With no list: every diving suit in the world, from suit_index (owner, name and location read fresh each call).
 function Ownership.collect_suits(items)
     local suits = {}
-    local list = items
-    if list == nil and _G.Item ~= nil then
-        list = try_call(function() return _G.Item.ItemList end)
-    end
-    for _, item in ipairs(Ownership.to_array(list)) do
-        local removed = try_call(function() return item.Removed end) == true
-        if not removed and Ownership.is_diving_suit(item) then
-            suits[#suits + 1] = {
-                item = item,
-                id = try_call(function() return item.ID end),
-                name = Ownership.item_display_name(item),
-                owner = Ownership.get_suit_owner(item),
-                location = Ownership.suit_location_hint(item),
-            }
+    if items == nil then
+        for _, item in ipairs(try_call(Ownership.suit_index) or {}) do
+            if try_call(function() return item.Removed end) ~= true then
+                suits[#suits + 1] = suit_row(item)
+            end
+        end
+    else
+        for _, item in ipairs(Ownership.to_array(items)) do
+            local removed = try_call(function() return item.Removed end) == true
+            if not removed and Ownership.is_diving_suit(item) then
+                suits[#suits + 1] = suit_row(item)
+            end
         end
     end
     table.sort(suits, function(a, b)

@@ -37,7 +37,7 @@ Rules for Lua scripts run by the MoonSharp interpreter, including mods loaded th
 - Build a table in one constructor, with a trailing comma on every field, using `key =` syntax for identifier keys and dot access for known fields. [7]
 - Share code between files with `require` and a dotted path, which runs a file once and returns its cached result. [8]
 - Give `require` a unique path such as `"AuthorName.ModName.Script"`; a bare `"Script"` can resolve to a file in a different enabled mod. [8]
-- Put scripts that must run only while the mod is enabled in `Lua/Autorun`; `ForcedAutorun` runs even when the mod is disabled. [8] When the mod has a `ModConfig.xml`, the folder no longer decides: LuaCs runs only the Lua files listed there with `IsAutorun="true"`, so list every new script.
+- Put scripts that must run only while the mod is enabled in `Lua/Autorun`; `ForcedAutorun` runs even when the mod is disabled. [8] When the mod has a `ModConfig.xml`, the folder no longer decides: LuaCs runs only the Lua files listed there with `IsAutorun="true"`, so list every new script that LuaCs itself must run. A module that a listed script loads with `dofile` needs no entry (in this repo only `init.lua` is listed).
 - Expose at most one global table named after the mod, and keep everything else `local`; prefer returning values through `require` over cross-file globals. [8]
 - Write Autorun top-level code so that running it again (`cl_reloadlua` on a client or in single player, `reloadlua` on a server, re-executes every script) does not duplicate hooks or state. [8]
 

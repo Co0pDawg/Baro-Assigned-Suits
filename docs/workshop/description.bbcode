@@ -1,0 +1,49 @@
+[h1]Assigned Suits[/h1]
+Give every diving suit an owner. Bots take [b]their own suit first[/b], one key tells the whole crew to suit up, and with home lockers on each suit goes back to [b]its own locker[/b]. Singleplayer and multiplayer.
+
+[h2]What it does[/h2]
+[list]
+[*][b]Assign suits (F7).[/b] Hover over a suit, look at one, or wear one, and press F7 to pick a crew member. A person can own several suits. Tooltips show "Assigned to: <name>". The key can be changed in Settings > Mod Settings > Assigned Suits.
+[*][b]Bots respect ownership.[/b] A bot looking for a suit takes its own, then an unassigned one, and another crew member's only when nothing else is usable.
+[*][b]Suit up (F8).[/b] Every bot on your crew goes straight for a suit and keeps it on. No detour for spare tanks or a scooter. F8 again dismisses it and they take the suits off once their room is safe. In singleplayer your own character gets the order too, so it suits up when you switch away. The key can be changed in Settings > Mod Settings > Assigned Suits.
+[*][b]Home lockers[/b] (off by default: [code]assignedsuits homelockers on[/code]). The locker a suit is assigned in becomes its home. Bots put it back there, and keep that locker free for it.
+[*][b]Indoor suits.[/b] The game never takes off a suit that can be worn indoors (PUCS and similar). After an F8 dismiss this mod puts it back in its locker. On by default; untick "Take indoor suits off after a dismiss" in Mod Settings to keep them on (in multiplayer the server's AssignedSuits.json decides).
+[*][b]Tidy.[/b] [code]assignedsuits homes[/code] lists every suit locker and any mix-ups. [code]assignedsuits tidy[/code] puts misplaced suits home at once, and runs by itself after an F8 dismiss.
+[*][b]Watch.[/b] [code]assignedsuits watch[/code] records one F8 cycle and reports anything abnormal, for bug reports.
+[/list]
+
+[h2]Requirements[/h2]
+[list]
+[*]Barotrauma 1.15.38.1 or later.
+[*][url=https://steamcommunity.com/sharedfiles/filedetails/?id=2559634234]LuaCsForBarotrauma[/url] (Lua For Barotrauma), on the server and on every client. No C# and no other mods.
+[/list]
+Load order does not matter. The mod adds no items and overrides nothing.
+
+[h2]Commands[/h2]
+Console (F3): [code]assignedsuits help[/code] lists every subcommand, and Tab completes them. Typing [code]assignedsuits[/code] alone shows the settings and the state of each feature. Chat: [code]!assignsuit <name|me>[/code], [code]!unassignsuit[/code], [code]!suits[/code].
+
+[h2]Multiplayer[/h2]
+[list]
+[*]The server decides. Admins and the captain can assign any suit to anyone and use F8.
+[*]Everyone else can claim one unassigned suit for their own character, and release it.
+[*]Other players' characters never get the F8 order.
+[/list]
+
+[h2]Compatibility[/h2]
+[list]
+[*]Works with modded suits that are worn as outer clothes, and with modded suit lockers tagged [code]divingsuitcontainer[/code].
+[*][b]Advanced AI - Smarter Bots (KAIO):[/b] works. With KAIO's "Take diving gear off when safe" on, KAIO takes suits off during an F8 order and stows them itself, so home lockers cannot steer those put-aways; the tidy after a dismiss moves them home. Turn that setting off for F8 to hold and suits to go straight home.
+[*]If a game update breaks one feature, that feature switches itself off and bots behave as in the base game. [code]assignedsuits[/code] shows which.
+[/list]
+
+[h2]Known issues[/h2]
+[list]
+[*]Ownership follows the character's name: a renamed character loses its suits.
+[*]A custom save path stops the settings file from being written; the mod then uses the defaults.
+[*]The F8 order takes one of a bot's three order slots.
+[/list]
+
+[h2]Source and licence[/h2]
+[url=https://github.com/Co0pDawg/Baro-Assigned-Suits]github.com/Co0pDawg/Baro-Assigned-Suits[/url], MIT licensed. The full rules are in the README there.
+
+Maintained for my own play. Report bugs in the comments with your game version and mod list; a report from [code]assignedsuits watch[/code] helps a lot.

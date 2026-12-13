@@ -18,6 +18,7 @@ local Net = load_module("net")
 local Commands = load_module("commands")
 local UI = load_module("ui")
 local HomeLocker = load_module("homelocker")
+local Watch = load_module("watch")
 
 local total, passed, failed = 0, 0, 0
 
@@ -26,10 +27,14 @@ local STUB_GLOBALS = {
     "AssignedSuits", "Character", "Item", "Game", "Hook", "LuaUserData", "Descriptors", "CLIENT", "SERVER", "GUI",
     "Color", "ChatMessage", "ChatMessageType", "Networking", "DeliveryMethod", "ClientPermissions", "Entity",
     "Inventory", "Keys", "PlayerInput", "RichString", "ColoredText", "File", "json", "InvSlotType", "Client",
-    "Submarine",
+    "Submarine", "ConfigService", "SettingControl", "SettingBase", "ContentPackageManager",
 }
 
 local REAL_CLOCK = HomeLocker.clock
+local REAL_WATCH_CLOCK = Watch.clock
+local REAL_SUITUP_CLOCK = SuitUp.clock
+local REAL_OWNERSHIP_CLOCK = Ownership.clock
+local WATCH_LIMITS = { MAX_SECONDS = Watch.MAX_SECONDS, MAX_EVENTS = Watch.MAX_EVENTS }
 
 local function reset_globals()
     for _, name in ipairs(STUB_GLOBALS) do
@@ -40,13 +45,28 @@ local function reset_globals()
     AI.clear_state()
     SuitUp.disabled = false
     SuitUp.strip_broken = false
+    SuitUp.indoor_broken = false
+    SuitUp.cancel_indoor_off()
+    SuitUp.clock = REAL_SUITUP_CLOCK
     HomeLocker.disabled = false
     HomeLocker.authoritative = false
     HomeLocker.path_broken = false
     HomeLocker.reserve_off = false
+    HomeLocker.auto_tidy_broken = false
+    HomeLocker.cancel_tidy()
     HomeLocker.clock = REAL_CLOCK
+    HomeLocker.invalidate_locker_index()
+    Ownership.clock = REAL_OWNERSHIP_CLOCK
+    -- The stub worlds are plain tables (no Count), so they run in enumeration mode; its once-a-second length check
+    -- would hide the in-place edits most tests make. One test turns it back on.
+    Ownership.ENUMERATION_CHECK_SECONDS = 0
+    Ownership.invalidate_suit_index()
+    Watch.clock = REAL_WATCH_CLOCK
+    Watch.MAX_SECONDS, Watch.MAX_EVENTS = WATCH_LIMITS.MAX_SECONDS, WATCH_LIMITS.MAX_EVENTS
+    Watch.install({ patches = {} }, false) -- drops any recording and the broken flag
     UI.picker_frame = nil
     UI.picker_suit = nil
+    UI.settings = nil
 end
 
 local function assert_eq(actual, expected, msg)
@@ -243,6 +263,7 @@ local function make_env(crew_chars, world_items)
         Commands = Commands,
         UI = UI,
         HomeLocker = HomeLocker,
+        Watch = Watch,
         Config = default_config_fn(),
         VERSION = "0.1.0",
         patches = {},
@@ -802,6 +823,10 @@ test("non-qualifying searches are never steered", function()
         { "contain-target search", function(o) o.ContainTarget = {} end },
         { "dead bot", function(o) o.character.IsDead = true end },
         { "outpost NPC or enemy (not on the player team)", function(o) o.character.IsOnPlayerTeam = false end },
+        { "singleplayer: an AI submarine's crew (Team2)", function(o)
+            o.character.TeamID = "Team2"
+            _G.Game = { IsSingleplayer = true }
+        end },
     }
     for _, case in ipairs(cases) do
         local bot = make_bot(BOT_NAME, s.list)
@@ -1003,8 +1028,16 @@ test("server NET_ASSIGN_REQ handler enforces the permission matrix", function()
     assert_eq(Net.handle_assign_request(w.bob, w.artie_suit, false, "Bob", AS), Net.REFUSE_ASSIGN)
     assert_eq(Net.handle_assign_request(w.bob, w.artie_suit, true, "", AS), Net.REFUSE_UNASSIGN)
     assert_eq(Ownership.get_suit_owner(w.artie_suit), BOT_NAME)
+    -- Bob holds one suit: a second unassigned one is refused (the handler counts every item; no items argument)
+    local second_suit = make_suit("Second Suit")
+    _G.Item.ItemList[#_G.Item.ItemList + 1] = second_suit
+    assert_eq(Net.handle_assign_request(w.bob, second_suit, false, "Bob", AS), Net.REFUSE_LIMIT)
+    assert_nil(Ownership.get_suit_owner(second_suit))
     -- Bob may clear his own suit
     assert_contains(Net.handle_assign_request(w.bob, w.free_suit, true, "", AS), "Unassigned Free Suit (was Bob)")
+    -- ... and then claim the second one, and give it back
+    assert_contains(Net.handle_assign_request(w.bob, second_suit, false, "Bob", AS), "Assigned Second Suit to Bob")
+    assert_contains(Net.handle_assign_request(w.bob, second_suit, true, "", AS), "Unassigned Second Suit (was Bob)")
     -- a dead client without rights is refused
     assert_contains(Net.handle_assign_request(w.dead, w.free_suit, false, "Ghost", AS), "living character")
     -- the captain and an admin may assign to anyone and clear anyone's suit
@@ -1049,6 +1082,20 @@ test("server chatMessage hook enforces the permission matrix (no bypass through 
     assert_nil(Ownership.get_suit_owner(w.free_suit))
     chat("!assignsuit me", w.bob)
     assert_eq(Ownership.get_suit_owner(w.free_suit), "Bob")
+
+    -- Bob holds one suit: claiming a second through !assignsuit me is refused, until he unassigns the first
+    local second_suit = make_suit("Second Suit")
+    _G.Item.ItemList[#_G.Item.ItemList + 1] = second_suit
+    w.bob_char.FocusedItem = second_suit
+    chat("!assignsuit me", w.bob)
+    assert_eq(replies[#replies].text, Net.REFUSE_LIMIT)
+    assert_nil(Ownership.get_suit_owner(second_suit))
+    w.bob_char.FocusedItem = w.free_suit
+    chat("!unassignsuit", w.bob)
+    assert_nil(Ownership.get_suit_owner(w.free_suit))
+    w.bob_char.FocusedItem = second_suit
+    chat("!assignsuit me", w.bob)
+    assert_eq(Ownership.get_suit_owner(second_suit), "Bob")
 
     -- an admin may hand Bob's suit to Artie
     local admin_char = w.admin.Character
@@ -1282,6 +1329,13 @@ test("init.lua loads an old config that still holds the removed keys", function(
     assert_false(config.enableTooltip)
     assert_true(config.enableBotAI)
     assert_false(config.homeLockers, "a homeLockers value that isn't a boolean falls back to the default")
+    assert_true(config.dismissIndoorSuits, "a config saved before the setting gets the true default")
+    _G.json.parse = function() return { dismissIndoorSuits = "off" } end
+    assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT)
+    assert_true(_G.AssignedSuits.Config.dismissIndoorSuits, "a value that isn't a boolean falls back to true")
+    _G.json.parse = function() return { dismissIndoorSuits = false } end
+    assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT)
+    assert_false(_G.AssignedSuits.Config.dismissIndoorSuits, "a saved false is kept")
     assert_eq(next(written), nil, "loading must not rewrite the config")
 end)
 
@@ -1920,6 +1974,49 @@ local function run_find(hook, character, suit, ignored, vanilla_pick)
     return writes, values, result
 end
 
+-- Gives a locker a game-like inventory of `capacity` slots holding the Item.ItemList items whose Container it is.
+-- TryPutItem takes an item only into a free slot, and only with no user (tidy must never pass one).
+local function slotted(locker, capacity)
+    local inventory = locker.OwnInventory
+    inventory.Capacity = capacity or 1
+    local function held()
+        local out = {}
+        for _, item in ipairs(Ownership.to_array(_G.Item.ItemList)) do
+            if item.Container == locker then out[#out + 1] = item end
+        end
+        return out
+    end
+    inventory.GetItemAt = function(index) return held()[index + 1] end
+    inventory.TryPutItem = function(item, user)
+        if user ~= nil then error("tidy must put with no user") end
+        if #held() >= inventory.Capacity then return false end
+        item.Container, item.ParentInventory = locker, inventory
+        return true
+    end
+    return locker
+end
+
+-- A suit tidy can take out of a locker: Drop(nil) leaves it on the floor and counts in drops.n.
+local function movable(suit, drops)
+    suit.Drop = function(user)
+        if user ~= nil then error("Drop takes no user here") end
+        drops.n = drops.n + 1
+        suit.Container, suit.ParentInventory = nil, nil
+    end
+    return suit
+end
+
+local function place(suit, locker)
+    suit.Container, suit.ParentInventory = locker, locker and locker.OwnInventory or nil
+end
+
+local function auto_tidy_hook(hook, event)
+    for _, add in ipairs(hook.adds) do
+        if add.event == event then return add.fn end
+    end
+    return nil
+end
+
 test("home token: 8 lowercase hex chars, created once and kept", function()
     make_env({}, {})
     local suit = home_suit("suit", BOT_NAME)
@@ -2173,7 +2270,7 @@ test("status shows homeLockers and the patch state; list and !suits show each as
     _G.Item.ItemList = { suit, homeless }
     HomeLocker.set_home(suit, home)
     Commands.console({ "status" }, AS)
-    assert_contains(AS.logs[1], " | homeLockers=true")
+    assert_contains(AS.logs[1], " | homeLockers=true | dismissIndoorSuits=true")
     assert_contains(AS.logs[2], "HomeLockerContainer=on")
     assert_contains(AS.logs[2], "HomeLockerPutItem=on")
     assert_contains(AS.logs[2], "HomeLockers=on")
@@ -2196,8 +2293,8 @@ test("status shows homeLockers and the patch state; list and !suits show each as
 end)
 
 test("console: assignedsuits homes numbers the lockers and marks shared homes, misplaced and homeless suits", function()
-    local a = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side")
-    local b = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side")
+    local a = slotted(make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side"), 1)
+    local b = slotted(make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Mid aft side"), 1)
     a.ID, b.ID = 10, 20
     local AS = home_world({ b, a }, { home_bot() })
     local first = home_suit("Combat Diving Suit", BOT_NAME)
@@ -2215,7 +2312,7 @@ test("console: assignedsuits homes numbers the lockers and marks shared homes, m
     assert_contains(all, "Locker 2: Diving Suit Locker (Mid aft side), 1 slot\n")
     assert_contains(all, "PROBLEM: 2 assigned suits share 1 slot")
     assert_contains(all, "holds now: Combat Diving Suit -> " .. BOT_NAME .. "  <-- its home is Locker 1")
-    assert_contains(all, "holds now: Spare Suit -> unassigned  <-- no home of its own")
+    assert_contains(all, "holds now: Spare Suit -> unassigned  <-- in the way: this locker's own suits need the slot")
     assert_contains(all, "No home yet: PUCS -> Avril")
     assert_contains(all, "4 things to sort out")
 
@@ -2237,39 +2334,22 @@ test("console: assignedsuits homes numbers the lockers and marks shared homes, m
     assert_contains(Commands.USAGE, "| homes |")
 end)
 
-test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts suits with no claim", function()
-    local a = make_locker("Locker", SUIT_LOCKER_TAGS, "Mid")
-    local b = make_locker("Locker", SUIT_LOCKER_TAGS, "Mid")
-    local c = make_locker("Locker", SUIT_LOCKER_TAGS, "Aft")
+test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts suits in the way", function()
+    local a = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local b = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local c = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
     a.ID, b.ID, c.ID = 10, 20, 30
-    local AS = home_world({ a, b, c }, { home_bot() })
-    local drops = 0
-    local function movable(suit)
-        suit.Submarine = MAIN_SUB
-        suit.Drop = function() drops = drops + 1; suit.Container = nil; suit.ParentInventory = nil end
-        return suit
-    end
-    for _, locker in ipairs({ a, b, c }) do
-        locker.OwnInventory.TryPutItem = function(item)
-            for _, other in ipairs(_G.Item.ItemList) do
-                if other.Container == locker then return false end
-            end
-            item.Container, item.ParentInventory = locker, locker.OwnInventory
-            return true
-        end
-    end
-    local function place(suit, locker)
-        suit.Container, suit.ParentInventory = locker, locker and locker.OwnInventory or nil
-    end
-    local first = movable(home_suit("Suit One", BOT_NAME))
-    local second = movable(home_suit("Suit Two", OTHER_NAME))
-    local spare = movable(home_suit("Spare"))
-    local worn = movable(home_suit("Worn", "Avril"))
+    local AS, hook = home_world({ a, b, c }, { home_bot() })
+    local drops = { n = 0 }
+    local first = movable(home_suit("Suit One", BOT_NAME), drops)
+    local second = movable(home_suit("Suit Two", OTHER_NAME), drops)
+    local spare = movable(home_suit("Spare"), drops)
+    local worn = movable(home_suit("Worn", "Avril"), drops)
     _G.Item.ItemList = { first, second, spare, worn }
     HomeLocker.set_home(first, a)
     HomeLocker.set_home(second, b)
     HomeLocker.set_home(worn, c)
-    -- One and Two sit in each other's homes; Worn is on its owner, and the spare sits in Worn's home.
+    -- One and Two sit in each other's one-slot homes; Worn is on its owner, and the spare fills Worn's home.
     place(first, b)
     place(second, a)
     place(spare, c)
@@ -2279,7 +2359,7 @@ test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts 
     assert_eq(second.Container, b, "swapped home")
     assert_nil(spare.Container, "no locker without a claim is left, so the spare stays on the floor")
     assert_eq(worn.ParentInventory.Owner, "a character", "worn suits are left alone")
-    assert_eq(drops, 3)
+    assert_eq(drops.n, 3)
     local all = table.concat(AS.logs, "\n")
     assert_contains(all, "Suit One -> " .. BOT_NAME .. ": Locker 2 to its home, Locker 1")
     assert_contains(all, "Spare -> unassigned: Locker 3 to the floor")
@@ -2290,23 +2370,378 @@ test("console: assignedsuits tidy sends misplaced suits home, swaps, and evicts 
     place(first, nil)
     Commands.console({ "tidy" }, AS)
     assert_eq(first.Container, a)
+    assert_contains(AS.logs[1], "Suit One -> " .. BOT_NAME .. ": the floor to its home, Locker 1")
     AS.logs = {}
-    spare.Submarine = nil
     Commands.console({ "tidy" }, AS)
     assert_contains(AS.logs[1], "Nothing to tidy")
 
-    -- Two assigned suits sharing a one-slot home: the second can't go home and says why.
+    -- Two assigned suits sharing a one-slot home: the second can't go home, so it is not touched, and says why.
     AS.logs = {}
+    drops.n = 0
     Ownership.add_tag(a, HomeLocker.LOCKER_PREFIX .. HomeLocker.get_token(second))
     Ownership.remove_tag(b, HomeLocker.LOCKER_PREFIX .. HomeLocker.get_token(second))
     Commands.console({ "tidy" }, AS)
-    assert_eq(second.Container, b, "moved to a locker that is nobody's home")
-    assert_contains(table.concat(AS.logs, "\n"), "is full)")
-    assert_contains(table.concat(AS.logs, "\n"), "1 could not go home")
+    assert_eq(drops.n, 0, "a suit that can't go home is not taken out")
+    assert_eq(second.Container, b, "and stays where it is")
+    all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Suit Two -> " .. OTHER_NAME .. ": stays in Locker 2 (its home, Locker 1, is full)")
+    assert_contains(all, "Tidied 0 suits; 1 could not go home (run assignedsuits homes).")
+    assert_true(string.find(all, "Locker 2 to Locker 2", 1, true) == nil, "never a move to where it is")
+    local _, moved = HomeLocker.tidy()
+    assert_eq(moved, 0, "tidy reports no suit moved")
+    -- Auto-tidy on the same mix-up: no print, run after run.
+    local now = 0
+    HomeLocker.clock = function() return now end
+    HomeLocker.schedule_tidy(AS)
+    AS.logs = {}
+    for _ = 1, 2 do
+        now = now + HomeLocker.AUTO_TIDY_INTERVAL
+        auto_tidy_hook(hook, "think")()
+    end
+    assert_eq(#AS.logs, 0, "auto-tidy prints nothing when nothing moved")
+    assert_eq(drops.n, 0)
 
     HomeLocker.authoritative = false
     assert_contains(HomeLocker.tidy()[1], "only works on the server")
     assert_contains(Commands.USAGE, "| tidy |")
+end)
+
+test("tidy plans to a fixed point: a suit whose home won't empty blocks the suit waiting for its locker", function()
+    -- P (home A) sits in B; Q (home C) sits in A; C is a one-slot home shared with R, which is in it. Q can't go,
+    -- so A never empties, so P can't go either: nothing is taken out.
+    local a = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local b = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local c = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    a.ID, b.ID, c.ID = 10, 20, 30
+    local AS = home_world({ a, b, c }, { home_bot() })
+    local drops = { n = 0 }
+    local p = movable(home_suit("Suit P", BOT_NAME), drops)
+    local q = movable(home_suit("Suit Q", OTHER_NAME), drops)
+    local r = movable(home_suit("Suit R", "Avril"), drops)
+    _G.Item.ItemList = { p, q, r }
+    HomeLocker.set_home(p, a)
+    HomeLocker.set_home(q, c)
+    HomeLocker.set_home(r, c)
+    place(p, b)
+    place(q, a)
+    place(r, c)
+    Commands.console({ "tidy" }, AS)
+    assert_eq(drops.n, 0, "no suit is taken out")
+    assert_eq(p.Container, b)
+    assert_eq(q.Container, a)
+    local all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Suit P -> " .. BOT_NAME .. ": stays in Locker 2 (its home, Locker 1, is full)")
+    assert_contains(all, "Suit Q -> " .. OTHER_NAME .. ": stays in Locker 1 (its home, Locker 3, is full)")
+    assert_contains(all, "Tidied 0 suits; 2 could not go home")
+end)
+
+-- A five-slot legacy home (D) of two assigned suits, a one-slot home (E) of an assigned suit that also kept the home
+-- of a since-unassigned suit, a claim-free locker (F), and a locker on another sub with no homes (Far).
+local function mixed_world()
+    local d = slotted(make_locker("Diving Suit Locker", LEGACY_LOCKER_TAGS, "Cargo"), 5)
+    local e = slotted(make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Airlock"), 1)
+    local f = slotted(make_locker("Spare Locker", SUIT_LOCKER_TAGS, "Engine"), 1)
+    local far = slotted(make_locker("Far Locker", SUIT_LOCKER_TAGS, "Shuttle"), 1)
+    far.Submarine = make_sub("Shuttle")
+    far.ID, d.ID, e.ID, f.ID = 20, 30, 40, 50
+    local AS, hook = home_world({ far, d, e, f }, { home_bot() })
+    local w = { AS = AS, hook = hook, d = d, e = e, f = f, far = far, drops = { n = 0 } }
+    w.one = movable(home_suit("Suit One", BOT_NAME), w.drops)
+    w.two = movable(home_suit("Suit Two", OTHER_NAME), w.drops)
+    w.old = movable(home_suit("Old Suit", "Avril"), w.drops)
+    w.three = movable(home_suit("Suit Three", "Avril"), w.drops)
+    w.spares = {}
+    for i = 1, 4 do w.spares[i] = movable(home_suit("Spare " .. i), w.drops) end
+    _G.Item.ItemList = { w.one, w.two, w.old, w.three, w.spares[1], w.spares[2], w.spares[3], w.spares[4] }
+    HomeLocker.set_home(w.one, d)
+    HomeLocker.set_home(w.two, d)
+    HomeLocker.set_home(w.old, e)
+    HomeLocker.set_home(w.three, e)
+    Ownership.clear_suit_owner(w.old) -- unassigned since, but it kept its home tags
+    w.one.ParentInventory = { Owner = "a character" } -- worn: away from D
+    place(w.two, d)
+    for i = 1, 3 do place(w.spares[i], d) end -- D: Two and three spares, one slot free for One
+    place(w.three, e)
+    place(w.old, f) -- the stale-home suit sits outside its old home
+    return w
+end
+
+test("homes: five-slot home, the held-slots rule, the claim rule, and only lockers on a home's sub", function()
+    local w = mixed_world()
+    Commands.console({ "homes" }, w.AS)
+    local all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "Locker 1: Diving Suit Locker (Cargo), 5 slots\n")
+    assert_contains(all, "Locker 2: Diving Suit Locker (Airlock), 1 slot\n")
+    assert_contains(all, "Locker 3: Spare Locker (Engine), 1 slot\n", "a claim-free locker on a home's sub is listed")
+    assert_true(string.find(all, "Far Locker", 1, true) == nil, "a locker on a sub with no home is not listed")
+    assert_true(string.find(all, "PROBLEM", 1, true) == nil, "two assigned suits in five slots are no problem")
+    assert_contains(all, "holds now: Spare 1 -> unassigned\n", "spares in a free slot's presence stay unmarked")
+    assert_contains(all, "holds now: Old Suit -> unassigned\n", "no claim: no 'its home is' mark")
+    assert_contains(all, "No mix-ups found.")
+
+    -- A fourth spare fills D's last slot, which One needs: the lowest-ID spare is in the way, the others aren't.
+    w.AS.logs = {}
+    place(w.spares[4], w.d)
+    Commands.console({ "homes" }, w.AS)
+    all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "holds now: Spare 1 -> unassigned  <-- in the way: this locker's own suits need the slot")
+    assert_contains(all, "holds now: Spare 2 -> unassigned\n")
+    assert_contains(all, "1 things to sort out")
+
+    -- The stale-home suit in its old home, which Three (away) needs: marked like any no-claim suit.
+    w.AS.logs = {}
+    place(w.spares[4], nil)
+    w.three.ParentInventory, w.three.Container = { Owner = "a character" }, nil
+    place(w.old, w.e)
+    Commands.console({ "homes" }, w.AS)
+    all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "holds now: Old Suit -> unassigned  <-- in the way: this locker's own suits need the slot")
+    assert_contains(all, "1 things to sort out")
+end)
+
+test("tidy: spares in a multi-slot home's free slots stay; only the excess, and a stale-home suit in the way, go",
+    function()
+    local w = mixed_world()
+    Commands.console({ "tidy" }, w.AS)
+    assert_contains(w.AS.logs[1], "Nothing to tidy", "one free slot for one suit away: the spares stay")
+    assert_eq(w.old.Container, w.f, "an unassigned suit outside its old home is left alone")
+
+    w.AS.logs = {}
+    place(w.spares[4], w.d)
+    Commands.console({ "tidy" }, w.AS)
+    assert_nil(w.spares[1].Container, "the lowest-ID spare leaves D ...")
+    assert_eq(w.drops.n, 1, "... and only it")
+    assert_eq(w.spares[2].Container, w.d)
+    assert_eq(w.spares[4].Container, w.d)
+    assert_contains(table.concat(w.AS.logs, "\n"), "Spare 1 -> unassigned: Locker 1 to the floor")
+
+    -- The stale-home suit in its old one-slot home while Three, its owner now, is away: evicted to F.
+    w.AS.logs = {}
+    w.three.ParentInventory, w.three.Container = { Owner = "a character" }, nil
+    place(w.old, w.e)
+    Commands.console({ "tidy" }, w.AS)
+    assert_eq(w.old.Container, w.f)
+    local all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "Old Suit -> unassigned: Locker 2 to Locker 3")
+    assert_contains(all, "Tidied 1 suit.")
+end)
+
+test("tidy never moves a suit between subs; an eviction picks a claim-free locker on the same sub only", function()
+    local other_sub = make_sub("Shuttle")
+    local home = slotted(make_locker("Home", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local home2 = slotted(make_locker("Home Two", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local over_there = slotted(make_locker("Free", SUIT_LOCKER_TAGS, "Shuttle bay"), 1)
+    local far_home = slotted(make_locker("Far Home", SUIT_LOCKER_TAGS, "Shuttle bay"), 1)
+    local lone = slotted(make_locker("Lone", SUIT_LOCKER_TAGS, "Wreck"), 1)
+    over_there.Submarine, far_home.Submarine = other_sub, other_sub
+    lone.Submarine = make_sub("Wreck")
+    lone.ID, home.ID, home2.ID, over_there.ID, far_home.ID = 10, 20, 25, 30, 40
+    local containers = { lone, home, home2, over_there, far_home }
+    local AS = home_world(containers, { home_bot() })
+    local drops = { n = 0 }
+    local worn = movable(home_suit("Worn", BOT_NAME), drops)
+    local far_suit = movable(home_suit("Far Suit", "Avril"), drops)
+    local loose_other = movable(home_suit("Loose Other", OTHER_NAME), drops)
+    local loose_nil = movable(home_suit("Loose Nil", OTHER_NAME), drops)
+    local spare = movable(home_suit("Spare"), drops)
+    _G.Item.ItemList = { worn, far_suit, loose_other, loose_nil, spare }
+    HomeLocker.set_home(worn, home)
+    HomeLocker.set_home(far_suit, far_home)
+    HomeLocker.set_home(loose_other, home2)
+    HomeLocker.set_home(loose_nil, home2)
+    worn.ParentInventory = { Owner = "a character" }
+    far_suit.ParentInventory = { Owner = "another character" }
+    loose_other.Submarine = other_sub -- loose, on another sub than its home
+    loose_nil.Submarine = nil -- loose, outside any sub
+    place(spare, home)
+    Commands.console({ "tidy" }, AS)
+    assert_nil(spare.Container, "the claim-free locker is on another sub, so the spare is dropped where it is")
+    assert_nil(loose_other.Container, "a claimed suit on another sub stays put")
+    assert_nil(loose_nil.Container, "a claimed suit with no sub stays put")
+    assert_eq(drops.n, 1)
+    local tidy_lines = table.concat(AS.logs, "\n")
+    assert_contains(tidy_lines, "Spare -> unassigned: Locker 1 to the floor")
+    assert_contains(tidy_lines, "Tidied 1 suit.")
+    -- homes numbers the lockers the same way (Lone, on a sub with no home, is not listed by either).
+    AS.logs = {}
+    Commands.console({ "homes" }, AS)
+    local report = table.concat(AS.logs, "\n")
+    assert_contains(report, "Locker 1: Home (Mid), 1 slot")
+    assert_contains(report, "Locker 3: Free (Shuttle bay), 1 slot")
+    assert_true(string.find(report, "Lone", 1, true) == nil)
+
+    -- A claim-free locker on the home's own sub takes the evicted spare.
+    local spare_locker = slotted(make_locker("Spare Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    spare_locker.ID = 50
+    containers[#containers + 1] = spare_locker
+    place(spare, home)
+    AS.logs = {}
+    Commands.console({ "tidy" }, AS)
+    assert_eq(spare.Container, spare_locker)
+    assert_contains(table.concat(AS.logs, "\n"), "Spare -> unassigned: Locker 1 to Locker 5")
+end)
+
+test("tidy: a failed put never strands the other suits; the suit goes back, or its line says it is on the floor",
+    function()
+    local a = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local b = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local c = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    local d = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    a.ID, b.ID, c.ID, d.ID = 10, 20, 30, 40
+    local AS = home_world({ a, b, c, d }, { home_bot() })
+    local drops = { n = 0 }
+    local first = movable(home_suit("Suit One", BOT_NAME), drops)
+    local second = movable(home_suit("Suit Two", OTHER_NAME), drops)
+    _G.Item.ItemList = { first, second }
+    HomeLocker.set_home(first, a)
+    HomeLocker.set_home(second, b)
+    place(first, c)
+    place(second, d)
+    local function throws_for(locker, item)
+        local real = locker.OwnInventory.TryPutItem
+        locker.OwnInventory.TryPutItem = function(put_item, user)
+            if put_item == item then error("put exploded") end
+            return real(put_item, user)
+        end
+    end
+    throws_for(b, second)
+    Commands.console({ "tidy" }, AS)
+    assert_eq(first.Container, a, "the first suit still goes home")
+    assert_eq(second.Container, d, "the second is back in the locker it came from")
+    local all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Suit One -> " .. BOT_NAME .. ": Locker 3 to its home, Locker 1")
+    assert_contains(all, "Suit Two -> " .. OTHER_NAME .. ": could not go to its home, Locker 2 (")
+    assert_contains(all, "put exploded")
+    assert_contains(all, "; put back in Locker 4")
+    assert_contains(all, "Tidied 1 suit.")
+
+    -- When it can't go back either, it stays on the floor and its line says so.
+    AS.logs = {}
+    place(first, c)
+    throws_for(d, second)
+    local lines, moved = HomeLocker.tidy()
+    all = table.concat(lines, "\n")
+    assert_eq(first.Container, a)
+    assert_nil(second.Container)
+    assert_contains(all, "Suit One -> " .. BOT_NAME .. ": Locker 3 to its home, Locker 1")
+    assert_contains(all, "Suit Two -> " .. OTHER_NAME .. ": could not go to its home, Locker 2 (")
+    assert_contains(all, "; left on the floor (it did not go back in Locker 4)")
+    assert_contains(all, "Tidied 1 suit; 1 left on the floor.")
+    assert_eq(moved, 2, "both suits changed place")
+end)
+
+test("tidy: a claimed suit in a locker on another sub stays, says so and counts; loose ones there stay silent",
+    function()
+    local h = slotted(make_locker("Home", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local o = slotted(make_locker("Outpost", SUIT_LOCKER_TAGS, "Outpost"), 1)
+    o.Submarine = make_sub("Outpost")
+    h.ID, o.ID = 10, 20
+    local AS, hook = home_world({ h, o }, { home_bot() })
+    local drops = { n = 0 }
+    local x = movable(home_suit("Suit X", BOT_NAME), drops)
+    local y = movable(home_suit("Suit Y", OTHER_NAME), drops)
+    _G.Item.ItemList = { x, y }
+    HomeLocker.set_home(x, h)
+    HomeLocker.set_home(y, o) -- O is listed: it is Y's home
+    y.ParentInventory = { Owner = "a character" }
+    place(x, o)
+    Commands.console({ "homes" }, AS)
+    assert_contains(table.concat(AS.logs, "\n"), "<-- its home is Locker 1")
+    AS.logs = {}
+    Commands.console({ "tidy" }, AS)
+    local all = table.concat(AS.logs, "\n")
+    assert_eq(drops.n, 0, "nothing crosses subs")
+    assert_eq(x.Container, o)
+    assert_contains(all, "Suit X -> " .. BOT_NAME .. ": stays in Locker 2 (its home, Locker 1, is on another sub)")
+    assert_contains(all, "Tidied 0 suits; 1 could not go home (run assignedsuits homes).")
+    local _, moved = HomeLocker.tidy()
+    assert_eq(moved, 0)
+    -- Auto-tidy prints nothing for it.
+    local now = 0
+    HomeLocker.clock = function() return now end
+    HomeLocker.schedule_tidy(AS)
+    AS.logs = {}
+    now = HomeLocker.AUTO_TIDY_INTERVAL
+    auto_tidy_hook(hook, "think")()
+    assert_eq(#AS.logs, 0, "auto-tidy prints only moves")
+    -- Loose on another sub, or on none: no line, as before.
+    place(x, nil)
+    x.Submarine = o.Submarine
+    assert_contains(HomeLocker.tidy()[1], "Nothing to tidy")
+    x.Submarine = nil
+    assert_contains(HomeLocker.tidy()[1], "Nothing to tidy")
+end)
+
+test("tidy: an eviction frees a one-slot home for its loose suit in the same run", function()
+    local a = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local d = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    a.ID, d.ID = 10, 40
+    local AS = home_world({ a, d }, { home_bot() })
+    local drops = { n = 0 }
+    local one = movable(home_suit("Suit One", BOT_NAME), drops)
+    local spare = movable(home_suit("Spare"), drops)
+    _G.Item.ItemList = { one, spare }
+    HomeLocker.set_home(one, a)
+    place(spare, a)
+    Commands.console({ "tidy" }, AS)
+    assert_eq(one.Container, a, "the loose suit goes home into the slot the spare left")
+    assert_eq(spare.Container, d, "the spare goes to the claim-free locker")
+    assert_contains(table.concat(AS.logs, "\n"), "Tidied 2 suits.")
+end)
+
+test("tidy: a spare is in the way of a home whose suit sits in another locker, and both move", function()
+    local h = slotted(make_locker("Home", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local f = slotted(make_locker("Free", SUIT_LOCKER_TAGS, "Aft"), 1)
+    h.ID, f.ID = 10, 20
+    local AS = home_world({ h, f }, { home_bot() })
+    local drops = { n = 0 }
+    local x = movable(home_suit("Suit X", BOT_NAME), drops)
+    local spare = movable(home_suit("Spare"), drops)
+    _G.Item.ItemList = { x, spare }
+    HomeLocker.set_home(x, h)
+    place(x, f)
+    place(spare, h)
+    Commands.console({ "tidy" }, AS)
+    assert_eq(x.Container, h)
+    assert_eq(spare.Container, f)
+    assert_contains(table.concat(AS.logs, "\n"), "Tidied 2 suits.")
+end)
+
+test("tidy: a Drop that throws leaves that suit where it is, with one line and no other move or claim", function()
+    local a = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local b = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Mid"), 1)
+    local c = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    local f = slotted(make_locker("Locker", SUIT_LOCKER_TAGS, "Aft"), 1)
+    a.ID, b.ID, c.ID, f.ID = 10, 20, 30, 40
+    local AS = home_world({ a, b, c, f }, { home_bot() })
+    local drops = { n = 0 }
+    local x = movable(home_suit("Suit X", BOT_NAME), drops)
+    local worn = movable(home_suit("Worn", OTHER_NAME), drops)
+    local spare = movable(home_suit("Spare"), drops)
+    _G.Item.ItemList = { x, worn, spare }
+    HomeLocker.set_home(x, a)
+    HomeLocker.set_home(worn, c)
+    worn.ParentInventory = { Owner = "a character" }
+    place(x, b) -- X belongs in the empty A
+    place(spare, c) -- the spare is in Worn's home
+    x.Drop = function() error("drop exploded") end
+    spare.Drop = function() error("drop exploded") end
+    Commands.console({ "tidy" }, AS)
+    assert_eq(x.Container, b, "X stays in B")
+    assert_eq(spare.Container, c, "the spare stays in C")
+    local all = table.concat(AS.logs, "\n")
+    assert_contains(all, "Suit X -> " .. BOT_NAME .. ": could not take it out of Locker 2 (")
+    assert_contains(all, "Spare -> unassigned: could not take it out of Locker 3 (")
+    assert_true(string.find(all, "is full", 1, true) == nil, "no 'its home is full' line for a failed drop")
+    assert_true(string.find(all, "Locker 3 to", 1, true) == nil, "no eviction of a suit still in its locker")
+    assert_contains(all, "Tidied 0 suits.")
+end)
+
+test("status: disabling home lockers also marks HomeLockerAutoTidy OFF", function()
+    local AS = home_world({}, { home_bot() })
+    assert_eq(AS.patches["HomeLockerAutoTidy"], "on")
+    HomeLocker.disable(AS, "HomeLockerContainer", "boom")
+    assert_contains(AS.patches["HomeLockerAutoTidy"], "OFF: disabled after an error in HomeLockerContainer")
 end)
 
 test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the window, a suit-up cancels it", function()
@@ -2349,6 +2784,7 @@ test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the windo
         if add.id == "AssignedSuits.AutoTidy" then think = add.fn end
     end
     assert_true(think ~= nil, "the think hook is installed")
+    assert_eq(world.patches["HomeLockerAutoTidy"], "on")
 
     misplace()
     world.Config.homeLockers = false
@@ -2384,8 +2820,29 @@ test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the windo
     assert_eq(suit.Container, a, "the last run at the end of the window")
     assert_false(HomeLocker.tidy_pending(), "then it stops")
 
-    -- An error stops only the automatic tidy.
+    -- Turning the setting off ends a pending tidy at its next tick, without a run.
     misplace()
+    HomeLocker.schedule_tidy(world)
+    world.Config.homeLockers = false
+    now = now + HomeLocker.AUTO_TIDY_INTERVAL
+    think()
+    assert_eq(suit.Container, b, "nothing moved with the setting off")
+    assert_false(HomeLocker.tidy_pending(), "and nothing is pending")
+    world.Config.homeLockers = true
+
+    -- A round end cancels a pending tidy.
+    HomeLocker.schedule_tidy(world)
+    assert_true(HomeLocker.tidy_pending())
+    local round_end = nil
+    for _, add in ipairs(hook.adds) do
+        if add.id == "AssignedSuits.AutoTidyRoundEnd" then round_end = add end
+    end
+    assert_eq(round_end.event, "roundEnd")
+    round_end.fn()
+    assert_false(HomeLocker.tidy_pending(), "cancelled at round end")
+
+    -- An error stops only the automatic tidy, until the next install: its status says OFF, and a second dismiss
+    -- schedules nothing.
     HomeLocker.schedule_tidy(world)
     local real_tidy = HomeLocker.tidy
     HomeLocker.tidy = function() error("tidy exploded") end
@@ -2395,7 +2852,59 @@ test("auto-tidy: an F8 dismiss schedules it, it runs each interval for the windo
     assert_false(HomeLocker.tidy_pending())
     assert_false(HomeLocker.disabled)
     assert_eq(world.patches["HomeLockers"], "on")
+    assert_contains(world.patches["HomeLockerAutoTidy"], "OFF: ")
+    assert_contains(world.patches["HomeLockerAutoTidy"], "tidy exploded")
+    assert_contains(world.once[#world.once], "AutoTidy: ")
+    HomeLocker.schedule_tidy(world)
+    assert_false(HomeLocker.tidy_pending(), "a second dismiss after the error schedules nothing")
+    now = now + HomeLocker.AUTO_TIDY_INTERVAL
+    think()
+    assert_eq(suit.Container, b, "and tidy does not run")
+    HomeLocker.install(world, true)
+    assert_eq(world.patches["HomeLockerAutoTidy"], "on", "the next install switches it back on")
+    HomeLocker.schedule_tidy(world)
+    assert_true(HomeLocker.tidy_pending())
     HomeLocker.clock = os.clock
+end)
+
+test("auto-tidy: a failed hook install shows FAILED, logs it, and leaves the rest of home lockers on", function()
+    local AS = make_env({}, {})
+    AS.Config.homeLockers = true
+    clr_property(_G.Item, "ContainerItems", function() return {} end)
+    _G.Hook = make_hook()
+    local add = _G.Hook.Add
+    _G.Hook.Add = function(event, id, fn)
+        if event == "think" then error("no think") end
+        return add(event, id, fn)
+    end
+    HomeLocker.install(AS, true)
+    assert_contains(AS.patches["HomeLockerAutoTidy"], "FAILED: ")
+    assert_contains(AS.patches["HomeLockerAutoTidy"], "no think")
+    assert_contains(AS.logs[#AS.logs], "automatic tidy is off")
+    assert_eq(AS.patches["HomeLockers"], "on")
+    assert_eq(AS.patches["HomeLockerReserve"], "on")
+    assert_false(HomeLocker.disabled)
+    HomeLocker.schedule_tidy(AS)
+    assert_false(HomeLocker.tidy_pending(), "nothing is scheduled without its hook")
+end)
+
+test("console: homes and tidy say when home lockers are not loaded, or when the run fails", function()
+    local AS = make_env({}, {})
+    AS.HomeLocker = nil
+    Commands.console({ "homes" }, AS)
+    Commands.console({ "tidy" }, AS)
+    assert_eq(AS.logs[1], "Home lockers are not loaded.")
+    assert_eq(AS.logs[2], "Home lockers are not loaded.")
+    AS.HomeLocker = {
+        tidy = function() error("tidy broke") end,
+        report = function() error("report broke") end,
+    }
+    Commands.console({ "tidy" }, AS)
+    assert_contains(AS.logs[3], "Could not run assignedsuits tidy: ")
+    assert_contains(AS.logs[3], "tidy broke")
+    Commands.console({ "homes" }, AS)
+    assert_contains(AS.logs[4], "Could not run assignedsuits homes: ")
+    assert_contains(AS.logs[4], "report broke")
 end)
 
 test("console: assignedsuits homelockers on|off saves the config; anything else only reports it", function()
@@ -2414,6 +2923,21 @@ test("console: assignedsuits homelockers on|off saves the config; anything else 
     assert_false(AS.Config.homeLockers)
     assert_eq(saves, 2)
     assert_contains(Commands.USAGE, "homelockers <on|off>")
+
+    -- indoorsuits: the same for dismissIndoorSuits (on unless the config says false).
+    AS.logs = {}
+    Commands.console({ "indoorsuits" }, AS)
+    assert_eq(AS.logs[1], "dismissIndoorSuits = true (usage: assignedsuits indoorsuits on|off)")
+    Commands.console({ "indoorsuits", "off" }, AS)
+    assert_false(AS.Config.dismissIndoorSuits)
+    assert_eq(saves, 3)
+    assert_eq(AS.logs[2], "dismissIndoorSuits = false (saved). In multiplayer the server's config decides.")
+    Commands.console({ "status" }, AS)
+    assert_contains(AS.logs[3], " | dismissIndoorSuits=false")
+    Commands.console({ "indoorsuits", "ON" }, AS)
+    assert_true(AS.Config.dismissIndoorSuits)
+    assert_eq(saves, 4)
+    assert_contains(Commands.USAGE, "indoorsuits <on|off>")
 end)
 
 test("homes are recorded while the setting is off and used once it's on (assign in A, player moves to C)", function()
@@ -2879,6 +3403,45 @@ test("reserved home: the home's own suit is exempt and still goes home through t
     assert_true(chain.result)
 end)
 
+test("reserved home: an assigned suit that can't use its home gets vanilla's pick, even another suit's home",
+    function()
+    local function setup()
+        local w = reserved_world()
+        local other_suit = home_suit("other", OTHER_NAME)
+        HomeLocker.set_home(other_suit, w.b)
+        w.items[#w.items + 1] = other_suit
+        return w
+    end
+    local function assert_vanilla(w, label)
+        local chain = run_chain(w, w.mechanic_suit, clr_enumerable({}), w.b)
+        assert_eq(#chain.before, 0, label .. ": the Before patch writes nothing")
+        assert_false(chain.prevented, label .. ": vanilla runs")
+        assert_eq(chain.slot, w.b, label .. ": vanilla's pick, B, stands")
+        assert_true(chain.result)
+        assert_false(HomeLocker.disabled)
+    end
+    local w = setup()
+    w.a.can_put = false
+    assert_vanilla(w, "home full")
+    w = setup()
+    Ownership.remove_tag(w.a, home_tag_of(w.mechanic_suit))
+    assert_vanilla(w, "home gone")
+    w = setup()
+    w.a.WorldPosition = { X = HomeLocker.MAX_ITEM_DISTANCE + 1, Y = 0 }
+    assert_vanilla(w, "home too far")
+    -- Unchanged: an assigned suit with no home yet, and an unassigned suit, are still kept out of B.
+    w = setup()
+    w.a.can_put = false
+    assert_true(run_chain(w, home_suit("new", "Avril"), nil, w.b).prevented, "no home yet: B stays reserved")
+    assert_true(run_chain(w, w.spare, nil, w.b).prevented, "unassigned: B stays reserved")
+    -- An unassigned suit that kept a home token whose locker is gone is still kept out of B.
+    local stale = home_suit("stale")
+    HomeLocker.ensure_token(stale)
+    assert_true(HomeLocker.get_token(stale) ~= nil)
+    assert_nil(HomeLocker.find_home(stale))
+    assert_true(run_chain(w, stale, nil, w.b).prevented, "stale-home unassigned: B stays reserved")
+end)
+
 test("reserved home: stale tags, the setting off and untagged containers leave vanilla alone", function()
     local w = reserved_world()
     w.mechanic_suit.Removed = true
@@ -3031,6 +3594,2602 @@ test("reserved home: a failed Before patch install switches off only the reserva
     assert_false(HomeLocker.disabled)
     assert_true(_G.Hook.patches["AssignedSuits.HomeLockerContainer"] ~= nil, "the After hook is installed")
     assert_contains(AS.logs[#AS.logs], "home locker reservation is off")
+end)
+
+-- Tests: H. reset and help ---------------------------------------------------------------------------------------
+
+local RESET_HINT = "Suits get a home again when you assign them in a locker or put them in one by hand."
+
+-- A campaign sub for reset: ten assigned suits with homes (one worn, one carried, one whose home is a plain cabinet),
+-- two assigned suits with no home, two unassigned spares, two suits unassigned since that kept their homes, and a
+-- cabinet carrying a stale suithome tag that no suit has.
+local function reset_world()
+    local lockers = {}
+    for i = 1, 6 do lockers[i] = make_locker("Locker " .. i) end
+    local cabinet = make_locker("Cabinet", CABINET_TAGS)
+    local stale = make_locker("Toolbox Cabinet", CABINET_TAGS)
+    Ownership.add_tag(stale, HomeLocker.LOCKER_PREFIX .. "0badf00d")
+    local containers = { cabinet, stale }
+    for i = 1, 6 do containers[#containers + 1] = lockers[i] end
+    local AS, hook = home_world(containers, { home_bot() })
+    local w = { AS = AS, hook = hook, lockers = lockers, cabinet = cabinet, stale = stale, containers = containers,
+        homed = {}, homeless = {}, spares = {}, kept = {}, all = {}, broadcasts = 0 }
+    for i = 1, 10 do
+        w.homed[i] = home_suit("Homed " .. i, "Crew " .. i)
+        HomeLocker.set_home(w.homed[i], i == 10 and cabinet or lockers[(i - 1) % 6 + 1])
+        place(w.homed[i], i > 2 and lockers[(i - 1) % 6 + 1] or nil)
+    end
+    w.homed[1].ParentInventory = { Owner = make_char({ name = "Crew 1" }) } -- worn by its owner
+    w.homed[2].ParentInventory = { Owner = make_char({ name = "Crew 5", is_bot = false }) } -- carried by another
+    for i = 1, 2 do
+        w.homeless[i] = home_suit("Homeless " .. i, "Crew " .. (10 + i))
+        w.spares[i] = home_suit("Spare " .. i)
+        w.kept[i] = home_suit("Kept " .. i, "Old " .. i)
+        HomeLocker.set_home(w.kept[i], lockers[i])
+        Ownership.clear_suit_owner(w.kept[i])
+    end
+    -- Tags as a save or another tool may spell them: the game matches tags case-insensitively.
+    local token = HomeLocker.get_token(w.kept[2])
+    Ownership.remove_tag(w.kept[2], HomeLocker.SUIT_PREFIX .. token)
+    Ownership.add_tag(w.kept[2], "SUITHOMEID:" .. string.upper(token))
+    Ownership.remove_tag(stale, HomeLocker.LOCKER_PREFIX .. "0badf00d")
+    Ownership.add_tag(stale, "SuitHome:0BADF00D")
+    for _, list in ipairs({ w.homed, w.homeless, w.spares, w.kept }) do
+        for _, suit in ipairs(list) do w.all[#w.all + 1] = suit end
+    end
+    _G.Item.ItemList = w.all
+    w.refreshed = {}
+    AS.Net = {
+        broadcast_all = function(env)
+            assert_eq(env, AS, "broadcast with the mod's table")
+            w.broadcasts = w.broadcasts + 1
+        end,
+        invalidate_item_ui = function(item) w.refreshed[#w.refreshed + 1] = item end,
+    }
+    return w
+end
+
+local function home_tags_left(w)
+    local n = 0
+    for _, item in ipairs(w.containers) do
+        if string.find(string.lower(item.Tags), "suithome", 1, true) then n = n + 1 end
+    end
+    for _, item in ipairs(w.all) do
+        if string.find(string.lower(item.Tags), "suithome", 1, true) then n = n + 1 end
+    end
+    return n
+end
+
+local function owners_left(w)
+    local n = 0
+    for _, suit in ipairs(w.all) do
+        if Ownership.get_suit_owner(suit) ~= nil then n = n + 1 end
+    end
+    return n
+end
+
+test("reset: unassigns every suit (worn and carried too) and clears every home, the cabinet's and stale ones too",
+    function()
+    local w = reset_world()
+    assert_eq(owners_left(w), 12, "control: twelve assigned suits")
+    assert_eq(home_tags_left(w), 20, "control: twelve suits, six lockers and two cabinets carry home tags")
+    assert_eq(HomeLocker.find_home(w.homed[10]), w.cabinet, "control: a plain cabinet is a home")
+    local held = {}
+    for _, entry in ipairs(Ownership.collect_suits()) do
+        if entry.item == w.homed[1] or entry.item == w.homed[2] then held[#held + 1] = entry.location end
+    end
+    table.sort(held)
+    assert_list(held, { "carried by Crew 1", "carried by Crew 5" }, "control: one suit worn, one carried")
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits, cleared 12 homes.", RESET_HINT })
+    assert_eq(owners_left(w), 0, "no owner left, worn and carried suits included")
+    assert_nil(Ownership.get_suit_owner(w.homed[1]), "the worn suit")
+    assert_nil(Ownership.get_suit_owner(w.homed[2]), "the carried suit")
+    assert_eq(#w.refreshed, 12, "each unassigned suit's tooltip is refreshed, as a single unassign does")
+    assert_eq(home_tags_left(w), 0, "no suithome or suithomeid tag left on any container or item")
+    assert_nil(HomeLocker.get_token(w.kept[1]), "an unassigned suit that kept a home loses it")
+    assert_eq(w.broadcasts, 1, "clients get the new list once")
+    assert_eq(w.AS.Config.homeLockers, true, "the setting is untouched")
+    assert_eq(w.AS.patches["HomeLockers"], "on", "the status is untouched")
+
+    w.AS.logs = {}
+    Commands.console({}, w.AS)
+    local all = table.concat(w.AS.logs, "\n")
+    assert_contains(all, "No assigned diving suits.")
+    assert_contains(all, "Unassigned diving suits: 16")
+    assert_true(string.find(all, "home:", 1, true) == nil, "no home listed")
+    w.AS.logs = {}
+    Commands.console({ "homes" }, w.AS)
+    assert_list(w.AS.logs, { "No mix-ups found." }, "homes lists no home")
+
+    -- Assigning a suit while it is in a locker gives it a home again.
+    place(w.spares[1], w.lockers[4])
+    assert_true(Net.assign_suit(w.spares[1], "Crew 1", w.AS))
+    assert_eq(HomeLocker.find_home(w.spares[1]), w.lockers[4])
+end)
+
+test("reset homes keeps the owners; reset assignments keeps the homes; singular counts; a bad argument does nothing",
+    function()
+    local w = reset_world()
+    Commands.console({ "reset", "assignments" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits." })
+    assert_eq(owners_left(w), 0)
+    assert_eq(home_tags_left(w), 20, "every home kept")
+    assert_eq(w.broadcasts, 1)
+
+    w = reset_world()
+    Commands.console({ "reset", "HOMES" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: cleared 12 homes.", RESET_HINT })
+    assert_eq(home_tags_left(w), 0)
+    assert_eq(owners_left(w), 12, "every owner kept")
+    assert_eq(Ownership.get_suit_owner(w.homed[1]), "Crew 1")
+    assert_eq(w.broadcasts, 0, "no owner changed: nothing to send")
+
+    w = reset_world()
+    for _, arg in ipairs({ "everything", "home", "assignment" }) do
+        w.AS.logs = {}
+        Commands.console({ "reset", arg }, w.AS)
+        assert_list(w.AS.logs, { Commands.RESET_USAGE }, arg)
+    end
+    assert_eq(owners_left(w), 12)
+    assert_eq(home_tags_left(w), 20)
+    assert_eq(w.broadcasts, 0)
+    assert_contains(Commands.USAGE, "| tidy | perf | reset [homes|assignments] | watch [stop|report] | reload |")
+
+    -- One suit with a home: singular forms.
+    local locker = make_locker("Only Locker")
+    local AS = home_world({ locker }, {})
+    local suit = home_suit("Only Suit", BOT_NAME)
+    HomeLocker.set_home(suit, locker)
+    _G.Item.ItemList = { suit }
+    Commands.console({ "reset" }, AS)
+    assert_eq(AS.logs[1], "Reset: unassigned 1 suit, cleared 1 home.")
+    -- Nothing to clear: zero counts still read as plural.
+    AS.logs = {}
+    Commands.console({ "reset" }, AS)
+    assert_eq(AS.logs[1], "Reset: unassigned 0 suits, cleared 0 homes.")
+end)
+
+test("reset: refused off the server and singleplayer; without home lockers only the assignments go", function()
+    local w = reset_world()
+    HomeLocker.authoritative = false
+    for _, arg in ipairs({ "", "homes", "assignments" }) do
+        w.AS.logs = {}
+        Commands.console({ "reset", arg }, w.AS)
+        assert_list(w.AS.logs, { "Reset only works on the server or in singleplayer." }, arg)
+    end
+    assert_eq(owners_left(w), 12, "nothing changed")
+    assert_eq(home_tags_left(w), 20, "nothing changed")
+    assert_eq(w.broadcasts, 0)
+
+    -- No home lockers module: init.lua's test (singleplayer or server) decides.
+    w = reset_world()
+    w.AS.HomeLocker = nil
+    _G.Game.IsSingleplayer = false
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs, { "Reset only works on the server or in singleplayer." }, "an MP client")
+    assert_eq(owners_left(w), 12)
+    _G.Game.IsSingleplayer = true
+    w.AS.logs = {}
+    Commands.console({ "reset", "homes" }, w.AS)
+    assert_list(w.AS.logs, { "Home lockers are not loaded." })
+    assert_eq(owners_left(w), 12)
+    w.AS.logs = {}
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits.", "Home lockers are not loaded, so homes were not cleared." })
+    assert_eq(owners_left(w), 0)
+    assert_eq(home_tags_left(w), 20, "homes stay")
+    assert_eq(w.broadcasts, 1)
+    w = reset_world()
+    w.AS.HomeLocker = nil
+    _G.SERVER = true
+    Commands.console({ "reset", "assignments" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits." }, "a server")
+end)
+
+test("reset: a failing part is reported on its own line and the other part still runs", function()
+    local w = reset_world()
+    local real_clear = HomeLocker.clear_homes
+    HomeLocker.clear_homes = function() error("clear exploded") end
+    local ok, err = pcall(Commands.console, { "reset" }, w.AS)
+    HomeLocker.clear_homes = real_clear
+    assert_true(ok, tostring(err))
+    assert_eq(#w.AS.logs, 2)
+    assert_eq(w.AS.logs[1], "Reset: unassigned 12 suits.")
+    assert_contains(w.AS.logs[2], "Could not clear the homes: ")
+    assert_contains(w.AS.logs[2], "clear exploded")
+    assert_eq(owners_left(w), 0)
+    assert_eq(home_tags_left(w), 20)
+
+    w = reset_world()
+    w.AS.Ownership = setmetatable({ collect_suits = function() error("list exploded") end }, { __index = Ownership })
+    Commands.console({ "reset" }, w.AS)
+    assert_eq(#w.AS.logs, 3)
+    assert_eq(w.AS.logs[1], "Reset: cleared 12 homes.")
+    assert_contains(w.AS.logs[2], "Could not unassign the suits: ")
+    assert_contains(w.AS.logs[2], "list exploded")
+    assert_eq(w.AS.logs[3], RESET_HINT)
+    assert_eq(owners_left(w), 12)
+    assert_eq(home_tags_left(w), 0)
+
+    -- A broadcast that throws changes nothing else.
+    w = reset_world()
+    w.AS.Net = { broadcast_all = function() error("no network") end }
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 12 suits, cleared 12 homes.", RESET_HINT })
+end)
+
+test("reset: suits whose owner could not be cleared are counted on their own line, not as unassigned", function()
+    -- A world where clear_suit_owner fails for the suits pick(w) names.
+    local function stuck_world(pick)
+        local w = reset_world()
+        local stuck = {}
+        for _, suit in ipairs(pick(w)) do stuck[suit] = true end
+        w.AS.Ownership = setmetatable({ clear_suit_owner = function(item)
+            if stuck[item] then return false, "could not remove ownership tag" end
+            return Ownership.clear_suit_owner(item)
+        end }, { __index = Ownership })
+        return w
+    end
+    local w = stuck_world(function(world) return { world.homed[3] } end)
+    Commands.console({ "reset" }, w.AS)
+    assert_list(w.AS.logs,
+        { "Reset: unassigned 11 suits, cleared 12 homes.", "Could not unassign 1 suit.", RESET_HINT })
+    assert_eq(owners_left(w), 1)
+    assert_eq(Ownership.get_suit_owner(w.homed[3]), "Crew 3")
+    assert_eq(#w.refreshed, 11, "only the cleared suits are refreshed")
+    assert_eq(w.broadcasts, 1)
+
+    w = stuck_world(function(world) return { world.homed[4], world.homeless[1] } end)
+    Commands.console({ "reset", "assignments" }, w.AS)
+    assert_list(w.AS.logs, { "Reset: unassigned 10 suits.", "Could not unassign 2 suits." })
+    assert_eq(owners_left(w), 2)
+end)
+
+test("reset homes: the reserved-home cache and a pending auto-tidy are dropped at once", function()
+    local w = reserved_world()
+    assert_eq(#run_before(w, w.spare), 3, "control: A is reserved for the mechanic's suit")
+    HomeLocker.schedule_tidy(w.AS)
+    assert_true(HomeLocker.tidy_pending(), "control: an auto-tidy is pending")
+    Commands.console({ "reset", "homes" }, w.AS)
+    assert_eq(w.AS.logs[1], "Reset: cleared 1 home.")
+    assert_false(HomeLocker.tidy_pending(), "the pending auto-tidy is cancelled")
+    assert_eq(#run_before(w, w.spare), 0, "no tick: A is not reserved any more")
+    assert_eq(Ownership.get_suit_owner(w.mechanic_suit), BOT_NAME)
+    assert_false(HomeLocker.disabled)
+end)
+
+-- The subcommand names in USAGE, read from the text itself ("[homes|assignments]" has a bare | inside).
+local function usage_names()
+    local body = string.match(Commands.USAGE, "^assignedsuits %[(.*)%]$")
+    local names = {}
+    for part in string.gmatch(body .. " | ", "(.-) | ") do names[#names + 1] = string.match(part, "^%S+") end
+    return names
+end
+
+test("help: every subcommand in USAGE has a description line; the game's help and tab completion match", function()
+    local names = usage_names()
+    assert_eq(#names, 16)
+    assert_eq(#Commands.DESCRIPTIONS, #names, "one description per subcommand")
+    local AS = make_env({}, {})
+    Commands.console({ "help" }, AS)
+    assert_eq(AS.logs[1], Commands.USAGE)
+    for i, name in ipairs(names) do
+        local line = AS.logs[i + 1]
+        assert_eq(string.match(line or "", "^  (%S+)"), name, "help line " .. i)
+        assert_true(string.match(line, "^  .- %- %S") ~= nil, "a description after ' - ' for " .. name)
+    end
+    assert_contains(table.concat(AS.logs, "\n"), "  reset [homes|assignments] - ")
+    assert_contains(table.concat(AS.logs, "\n"), "  watch [stop|report] - ")
+    assert_eq(AS.logs[#names + 2], "Chat commands: !assignsuit <name|me>, !unassignsuit, !suits")
+    assert_eq(#AS.logs, #names + 2)
+
+    -- The game's own `help assignedsuits` text, and the tab-completion lists.
+    local calls = {}
+    _G.Game.AddCommand = function(...) calls[#calls + 1] = { n = select("#", ...), ... } end
+    Commands.install(AS, false, false)
+    assert_eq(#calls, 1)
+    assert_eq(calls[1][1], "assignedsuits")
+    assert_eq(calls[1][2], table.concat(AS.logs, "\n"), "the same text as assignedsuits help")
+    local valid = calls[1][4]()
+    assert_list(valid[1], names, "first word: every subcommand")
+    assert_list(valid[2], { "on", "off", "homes", "assignments", "stop", "report" })
+    assert_eq(#valid, 2)
+    AS.logs = {}
+    calls[1][3]({ "reset", "bogus" })
+    assert_list(AS.logs, { Commands.RESET_USAGE }, "the registered callback runs the console command")
+
+    -- A LuaCs without the getValidArgs parameter: registered without tab completion, logged once.
+    calls, AS.logs = {}, {}
+    _G.Game.AddCommand = function(...)
+        if select("#", ...) > 3 then error("no overload takes 4 arguments") end
+        calls[#calls + 1] = { ... }
+    end
+    Commands.install(AS, false, false)
+    assert_eq(#calls, 1, "registered once, with three arguments")
+    assert_eq(#AS.logs, 1)
+    assert_contains(AS.logs[1], "tab completion is off")
+end)
+
+-- Tests: I. watch ------------------------------------------------------------------------------------------------
+
+local function hook_by_id(hook, id)
+    for _, add in ipairs(hook.adds) do
+        if add.id == id then return add.fn end
+    end
+    return nil
+end
+
+-- One game frame: every think hook once (the watch's sampler, the automatic tidy).
+local function frame(hook)
+    for _, add in ipairs(hook.adds) do
+        if add.event == "think" then add.fn() end
+    end
+end
+
+-- The lines of a report section, from the line after its title to the next title.
+local function section(lines, title)
+    local out, inside = {}, false
+    for _, line in ipairs(lines) do
+        if line == "Abnormal:" or line == "Timeline:" then
+            inside = line == title
+        elseif inside then
+            out[#out + 1] = line
+        end
+    end
+    return out
+end
+
+local function has_line(lines, fragment)
+    for _, line in ipairs(lines) do
+        if string.find(line, fragment, 1, true) then return true end
+    end
+    return false
+end
+
+-- A crew bot the watch can sample: game-like orders (make_order_bot), an outer-clothes slot it wears `worn` in, and
+-- the reads the home-locker filters make. Its sub's GetItems(true) is Item.ItemList.
+local function crew_bot(name, opts)
+    local bot = make_order_bot(name, opts)
+    bot.IsPlayer = false
+    bot.Submarine = { GetItems = function() return Ownership.to_array(_G.Item.ItemList) end }
+    bot.WorldPosition = { X = 50000, Y = 0 }
+    bot.SimPosition = { X = 500, Y = 0 }
+    bot.CurrentHull = { DisplayName = "Engine" }
+    bot.IsAllowedToInteractWithItemsOnSub = function() return true end
+    bot.IsItemTakenBySomeoneElse = function() return false end
+    -- The worn slot holds the suit only while the suit's inventory is the bot's: a put elsewhere empties it.
+    bot.Inventory = {
+        GetItemInLimbSlot = function(slot)
+            local worn = bot.worn
+            if tostring(slot) == "OuterClothes" and worn ~= nil and worn.ParentInventory ~= nil
+                and worn.ParentInventory.Owner == bot then
+                return worn
+            end
+            return nil
+        end,
+    }
+    return bot
+end
+
+local function wear(bot, suit)
+    bot.worn = suit
+    suit.Container, suit.ParentInventory = nil, { Owner = bot }
+end
+
+local function take_off(bot)
+    local suit = bot.worn
+    bot.worn = nil
+    suit.ParentInventory = nil
+    return suit
+end
+
+-- A one-slot suit locker whose CanBePut follows what it holds (slotted), as the vanilla suit locker's does.
+local function one_slot(locker)
+    slotted(locker, 1)
+    locker.OwnInventory.CanBePut = function(item)
+        return locker.OwnInventory.GetItemAt(0) == nil and item.HasTag("deepdiving")
+            and not item.HasTag("deepdivinglarge")
+    end
+    return locker
+end
+
+-- One FindSuitableContainer call through both home-locker patches, as Harmony runs them (run_chain for any bot).
+-- Returns the container the caller gets.
+local function find_call(hook, character, item, vanilla_pick)
+    local before_pt, _, before = find_ptable(character, item, nil, nil)
+    hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, before_pt)
+    local slot = vanilla_pick
+    if before.PreventExecution == true then slot = before.suitableContainer end
+    local after_pt, _, values = find_ptable(character, item, nil, slot)
+    hook.patches["AssignedSuits.HomeLockerContainer"].fn(nil, after_pt)
+    return values.suitableContainer
+end
+
+-- A campaign crew for the watch: the player-controlled captain, ten bots (Bot 10 holds a Prepare order the captain
+-- gave by hand) and a dead one; ten one-slot suit lockers, each the home of its bot's suit, and an eleventh that is
+-- nobody's home; two assigned suits with no home and two unassigned spares on the floor; a toolbox. Home lockers on;
+-- home lockers, suit-up and the watch installed on one hook recorder; every clock reads w.now. w.run_to(t) runs one
+-- frame per second up to t.
+local function watch_world()
+    local w = { now = 0, lockers = {}, bots = {}, suits = {}, files = {} }
+    for i = 1, 11 do
+        local locker = one_slot(make_locker(i <= 10 and ("Locker " .. i) or "Spare Locker"))
+        locker.ID = 1000 + i
+        w.lockers[i] = locker
+    end
+    w.captain = make_player("Captain")
+    local crew = { w.captain }
+    for i = 1, 10 do
+        w.bots[i] = crew_bot("Bot " .. i)
+        crew[#crew + 1] = w.bots[i]
+    end
+    w.bots[10].orders = { make_order("prepareforexpedition", w.captain) }
+    w.dead = crew_bot("Dead Bot", { is_dead = true })
+    crew[#crew + 1] = w.dead
+    local AS, hook = home_world(w.lockers, crew)
+    w.AS, w.hook = AS, hook
+    HomeLocker.clock = function() return w.now end
+    Watch.clock = function() return w.now end
+    local all = {}
+    for i = 1, 10 do
+        local suit = home_suit("Suit " .. i, "Bot " .. i)
+        suit.ID = 2000 + i
+        HomeLocker.set_home(suit, w.lockers[i])
+        place(suit, w.lockers[i])
+        w.suits[i] = suit
+        all[#all + 1] = suit
+    end
+    w.homeless = { home_suit("Homeless A", "Bot 1"), home_suit("Homeless B", "Captain") }
+    w.spares = { home_suit("Spare A"), home_suit("Spare B") }
+    for i, suit in ipairs({ w.homeless[1], w.homeless[2], w.spares[1], w.spares[2] }) do
+        suit.ID = 2010 + i
+        all[#all + 1] = suit
+    end
+    w.junk = make_item({ name = "Toolbox", tags = "mechanical" })
+    w.junk.ID = 3001
+    all[#all + 1] = w.junk
+    _G.Item.ItemList = all
+    local prefab = { Identifier = identifier("prepareforexpedition") }
+    prefab.CreateInstance = function() return make_order("prepareforexpedition", nil, 0) end
+    _G.OrderPrefab = clr_property({}, "Prefabs", function() return { prefab } end)
+    SuitUp.install(AS, true)
+    Watch.install(AS, true)
+    _G.Game.SaveFolder = "C:/Saves"
+    _G.File = { Write = function(path, text) w.files[path] = text end }
+    w.put = put_hook(hook)
+    w.console = function(...)
+        AS.logs = {}
+        Commands.console({ ... }, AS)
+        return AS.logs
+    end
+    w.run_to = function(t)
+        while w.now < t do
+            w.now = w.now + 1
+            frame(hook)
+        end
+    end
+    return w
+end
+
+local WATCH_FILE = "C:/Saves/AssignedSuits-watch.txt"
+
+test("watch: an F8 cycle over a campaign crew; abnormal lines first, then the timeline, and the file", function()
+    local w = watch_world()
+    local AS, bots, suits, lockers = w.AS, w.bots, w.suits, w.lockers
+    assert_eq(AS.patches["Watch"], "on")
+    assert_eq(w.console("watch")[1], "Watch started.")
+    w.run_to(1)
+    assert_eq(SuitUp.toggle(AS), "9 bots suiting up.")
+    w.run_to(12)
+    for i = 1, 8 do wear(bots[i], suits[i]) end -- Bot 9 never suits up; Bot 10 keeps its hand-given order
+    w.run_to(50)
+    w.junk.Container = lockers[2] -- a toolbox fills Bot 2's home while its suit is out
+    w.run_to(80)
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 9 bots.")
+    w.run_to(88)
+    for i = 2, 8 do take_off(bots[i]) end -- Bot 1 keeps its suit on
+    for t = 88, 90 do
+        w.run_to(t)
+        for i = 2, 8 do
+            local target = find_call(w.hook, bots[i], suits[i], lockers[11]) -- asked every frame while walking
+            if t == 90 then
+                assert_eq(target, i == 2 and lockers[11] or lockers[i], "the features decide as before: " .. i)
+                place(suits[i], target)
+                w.put(target.OwnInventory, suits[i], bots[i])
+            end
+        end
+    end
+    w.run_to(100)
+    assert_nil(find_call(w.hook, bots[3], w.spares[1], lockers[1]), "control: nowhere else, so the spare stays out")
+    w.run_to(210)
+    local lines = w.console("watch", "stop")
+
+    assert_eq(lines[1], "Assigned Suits watch: 03:30 recorded, " .. string.match(lines[1], "(%d+) events")
+        .. " events.")
+    assert_eq(lines[2], "Stopped with assignedsuits watch stop.")
+    assert_eq(lines[3], "homeLockers=true")
+    assert_eq(lines[4], "Every feature is on.")
+    assert_eq(lines[5], "Container search hooks: before 22, after 22, for suits 22.")
+    assert_eq(lines[6], "Abnormal:", "every bot put went through the container search: no bypass line")
+    assert_list(section(lines, "Abnormal:"), {
+        "Bot 9 got the suit-up order at [00:01] and was not wearing a suit 60 seconds later.",
+        "Bot 1 still suited: lost the suit-up order at [01:20] and still wore Suit 1 #2001 120 seconds later"
+            .. " (it may be in a wet or unsafe room).",
+        "Suit 2 #2002 went to Spare Locker #1011 (Airlock), not its home Locker 2 #1002 (Airlock) (put by Bot 2 at"
+            .. " [01:30]); last decision: vanilla pick: home unusable (full).",
+        "auto tidy at [01:35]: Suit 2 -> Bot 2: stays in Locker 11 (its home, Locker 2, is full) (x8)",
+        "auto tidy at [01:35]: Tidied 0 suits; 1 could not go home (run assignedsuits homes). (x8)",
+        "Spare A #2013 was dropped by a reservation at [01:40] (Bot 3).",
+        "Mix-up now: holds now: Suit 2 -> Bot 2  <-- its home is Locker 2",
+        "Mix-up now: No home yet: Homeless A -> Bot 1 (put it in its locker by hand once)",
+        "Mix-up now: No home yet: Homeless B -> Captain (put it in its locker by hand once)",
+    })
+    local timeline = section(lines, "Timeline:")
+    for _, expected in ipairs({
+        "[00:01] F8: issue: 9 bots suiting up.",
+        "[00:01] Bot 1: got the suit-up order",
+        "[00:01] Bot 9: got the suit-up order",
+        "[00:01] Bot 10: skipped: has a hand-given order",
+        "[00:01] Captain: skipped: player-controlled",
+        "[00:01] Dead Bot: skipped: not eligible: dead",
+        "[00:15] Bot 4: now wears Suit 4 #2004 (Bot 4's)",
+        "[01:20] F8: dismiss: Suit-up dismissed for 9 bots.",
+        "[01:20] Bot 1: lost the suit-up order",
+        "[01:28] Bot 2: Suit 2 #2002: vanilla pick: home unusable (full) (x3)",
+        "[01:28] Bot 3: Suit 3 #2003: home: Locker 3 #1003 (Airlock) (x3)",
+        "[01:30] Bot 3: took its suit off",
+        "[01:30] Bot 3: put Suit 3 #2003 (Bot 3's) in Locker 3 #1003 (Airlock), its home",
+        "[01:30] Bot 2: put Suit 2 #2002 (Bot 2's) in Spare Locker #1011 (Airlock), not its home"
+            .. " (Locker 2 #1002 (Airlock))",
+        "[01:35] auto tidy: Suit 2 -> Bot 2: stays in Locker 11 (its home, Locker 2, is full)",
+        "[01:40] Bot 3: Spare A #2013: no container: left out of a reserved home",
+    }) do
+        assert_true(has_line(timeline, expected), "timeline: " .. expected)
+    end
+    assert_false(has_line(timeline, "Bot 10: got"), "a hand-given order is never the mod's")
+    assert_false(has_line(timeline, "Bot 1: took its suit off"))
+    assert_eq(lines[#lines], "Watch report written to " .. WATCH_FILE)
+    local report = {}
+    for i = 1, #lines - 1 do report[i] = lines[i] end
+    assert_eq(w.files[WATCH_FILE], table.concat(report, "\n") .. "\n", "the file holds the printed report")
+
+    -- With the recording stopped the mod runs as before and nothing more is recorded.
+    assert_eq(SuitUp.toggle(AS), "9 bots suiting up.")
+    w.run_to(230)
+    assert_eq(w.console("watch", "report")[1], lines[1])
+end)
+
+-- The crew of the first in-game watch report (AssignedSuits-watch.txt, 2026-12-12): the player-controlled captain
+-- and ten bots; eleven assigned suits with homes in nine lockers (the Large locker, five slots, is the home of three);
+-- a tenth locker in Storage that is nobody's home; Avril Gould and Marcellus Craig wear suits the game lets them keep
+-- on indoors (a PUCS and a mod hardsuit). Every suit can be dropped (tidy). Home lockers on; every clock reads w.now;
+-- w.run_to(t) runs one frame per second up to t.
+local REPORT_BOTS = {
+    "Avril Gould", "Marcellus Craig", "Williams Tate", "Artie Dolittle", "Pamela Carey", "Aunt Doris", "Ignatius May",
+    "Reed Baumgardner", "Cuck Jack", "Rosina Little",
+}
+local INDOOR_TAGS = "diving,deepdiving,divinggear_wearableindoors,human"
+
+-- opts.singleplayer: a singleplayer game whose controlled captain can take orders (a crew_bot that is no bot).
+local function report_world(opts)
+    opts = opts or {}
+    local w = { now = 0, bots = {}, by_name = {}, suits = {}, lockers = {}, drops = { n = 0 } }
+    local function locker(id, hull, capacity)
+        local name = capacity == 5 and "Large Diving Suit Locker (Descendants)" or "Diving Suit Locker (Descendants)"
+        local l = make_locker(name, SUIT_LOCKER_TAGS, hull)
+        l.ID = id
+        if capacity == 5 then
+            slotted(l, 5)
+            l.OwnInventory.CanBePut = function() return l.OwnInventory.GetItemAt(4) == nil end
+        else
+            one_slot(l)
+        end
+        w.lockers[id] = l
+        return l
+    end
+    local list = {
+        locker(1870, "Forward access shaft"), locker(1873, "Airlock Access"), locker(1875, "Airlock Access"),
+        locker(1877, "Airlock Access"), locker(2536, "Airlock Access"), locker(2640, "Armory"),
+        locker(2649, "Armory"), locker(3092, "Cargo", 5), locker(3101, "Storage"), locker(3095, "Storage"),
+    }
+    if opts.singleplayer then
+        w.captain = crew_bot("Captain Hognose", { is_bot = false })
+        w.captain.IsPlayer = true
+    else
+        w.captain = make_player("Captain Hognose")
+    end
+    local crew = { w.captain }
+    for _, name in ipairs(REPORT_BOTS) do
+        local bot = crew_bot(name)
+        w.bots[#w.bots + 1] = bot
+        w.by_name[name] = bot
+        crew[#crew + 1] = bot
+    end
+    local AS, hook = home_world(list, crew)
+    w.AS, w.hook = AS, hook
+    HomeLocker.clock = function() return w.now end
+    Watch.clock = function() return w.now end
+    SuitUp.clock = function() return w.now end
+    local items = {}
+    local function suit(owner, name, id, home, tags)
+        local s = movable(home_suit(name, owner, tags), w.drops)
+        s.ID = id
+        HomeLocker.set_home(s, w.lockers[home])
+        place(s, w.lockers[home])
+        w.suits[owner] = s
+        items[#items + 1] = s
+        return s
+    end
+    suit("Avril Gould", "PUCS", 2701, 3092, INDOOR_TAGS)
+    suit("Marcellus Craig", "Military Mk-II Hardsuit", 2702, 3092, INDOOR_TAGS)
+    suit("Williams Tate", "Military Mk-I Hardsuit", 610, 2649)
+    suit("Artie Dolittle", "Combat Diving Suit", 180, 2536)
+    suit("Pamela Carey", "Military Mk-I Hardsuit", 84, 1870)
+    suit("Aunt Doris", "Combat Diving Suit", 69, 1873)
+    suit("Ignatius May", "Military Mk-I Hardsuit", 136, 2640)
+    suit("Reed Baumgardner", "Combat Diving Suit", 2643, 1875)
+    suit("Cuck Jack", "Combat Diving Suit", 2650, 3092)
+    suit("Rosina Little", "Combat Diving Suit", 143, 1877)
+    suit("Captain Hognose", "Combat Diving Suit", 488, 3101)
+    wear(w.by_name["Avril Gould"], w.suits["Avril Gould"])
+    wear(w.by_name["Marcellus Craig"], w.suits["Marcellus Craig"])
+    w.junk = make_item({ name = "Toolbox", tags = "mechanical" })
+    w.junk.ID = 3001
+    items[#items + 1] = w.junk
+    _G.Item.ItemList = items
+    local prefab = { Identifier = identifier("prepareforexpedition") }
+    prefab.CreateInstance = function() return make_order("prepareforexpedition", nil, 0) end
+    _G.OrderPrefab = clr_property({}, "Prefabs", function() return { prefab } end)
+    SuitUp.install(AS, true)
+    Watch.install(AS, true)
+    _G.Game.SaveFolder = "C:/Saves"
+    _G.Game.IsSingleplayer = opts.singleplayer == true
+    _G.File = { Write = function() end }
+    w.put = put_hook(hook)
+    w.console = function(...)
+        AS.logs = {}
+        Commands.console({ ... }, AS)
+        return AS.logs
+    end
+    w.run_to = function(t)
+        while w.now < t do
+            w.now = w.now + 1
+            frame(hook)
+        end
+    end
+    -- A bot takes its suit off and puts it in `locker` its own way (another AI mod: no container search).
+    w.stow = function(name, locker_id)
+        w.run_to(w.now)
+        local bot = w.by_name[name]
+        local s = take_off(bot)
+        place(s, w.lockers[locker_id])
+        w.put(w.lockers[locker_id].OwnInventory, s, bot)
+    end
+    return w
+end
+
+test("watch: the first in-game report's run; suits taken off under the order, puts that bypass the search, hooks",
+    function()
+    local w = report_world()
+    local AS, by_name, suits = w.AS, w.by_name, w.suits
+    assert_eq(w.console("watch")[1], "Watch started.")
+    w.run_to(12)
+    assert_eq(SuitUp.toggle(AS), "10 bots suiting up.")
+    w.run_to(19)
+    for _, name in ipairs(REPORT_BOTS) do
+        if not string.find(name, "Avril") and not string.find(name, "Marcellus") and name ~= "Pamela Carey" then
+            wear(by_name[name], suits[name])
+        end
+    end
+    w.run_to(24)
+    wear(by_name["Pamela Carey"], suits["Pamela Carey"])
+    for _, put in ipairs({
+        { 38, "Cuck Jack", 3092 }, { 39, "Ignatius May", 1870 }, { 48, "Williams Tate", 1873 },
+        { 54, "Reed Baumgardner", 1875 }, { 63, "Rosina Little", 3095 }, { 72, "Pamela Carey", 1877 },
+    }) do
+        w.run_to(put[1])
+        w.stow(put[2], put[3])
+    end
+    w.run_to(76)
+    -- The two indoor suits go on the list; the crew stubs have no hull or team, so neither is ever safe here.
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 10 bots; 2 indoor suits will come off.")
+    w.run_to(77)
+    w.stow("Artie Dolittle", 2536)
+    w.stow("Aunt Doris", 2640)
+    w.run_to(100)
+    -- Container searches: one for a suit, two for a toolbox, and a Before hook whose After never came.
+    find_call(w.hook, by_name["Artie Dolittle"], suits["Captain Hognose"], nil)
+    find_call(w.hook, by_name["Artie Dolittle"], w.junk, nil)
+    find_call(w.hook, by_name["Artie Dolittle"], w.junk, nil)
+    w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, find_ptable(by_name["Artie Dolittle"], w.junk))
+    w.run_to(162)
+    local lines = w.console("watch", "stop")
+
+    assert_eq(lines[1], "Assigned Suits watch: 02:42 recorded, " .. string.match(lines[1], "(%d+) events")
+        .. " events.")
+    assert_eq(lines[4], "Every feature is on.")
+    assert_eq(lines[5], "Container search hooks: before 4, after 3, for suits 1.")
+    assert_eq(lines[6], "8 put-aways bypassed the game's container search, so home lockers and reservations could"
+        .. " not act on them.")
+    assert_eq(lines[7], "Abnormal:")
+    local placed = "; placed by another mod, not through the game's container search."
+    local still = " while it still had the suit-up order (another mod or the game removed it)."
+    assert_list(section(lines, "Abnormal:"), {
+        "Williams Tate took its suit off at [00:50]" .. still,
+        "Pamela Carey took its suit off at [01:15]" .. still,
+        "Ignatius May took its suit off at [00:40]" .. still,
+        "Reed Baumgardner took its suit off at [00:55]" .. still,
+        "Cuck Jack took its suit off at [00:40]" .. still,
+        "Rosina Little took its suit off at [01:05]" .. still,
+        "Military Mk-I Hardsuit #136 went to Diving Suit Locker (Descendants) #1870 (Forward access shaft), not its"
+            .. " home Diving Suit Locker (Descendants) #2640 (Armory) (put by Ignatius May at [00:39])" .. placed,
+        "Military Mk-I Hardsuit #610 went to Diving Suit Locker (Descendants) #1873 (Airlock Access), not its home"
+            .. " Diving Suit Locker (Descendants) #2649 (Armory) (put by Williams Tate at [00:48])" .. placed,
+        "Combat Diving Suit #143 went to Diving Suit Locker (Descendants) #3095 (Storage), not its home Diving Suit"
+            .. " Locker (Descendants) #1877 (Airlock Access) (put by Rosina Little at [01:03])" .. placed,
+        "Military Mk-I Hardsuit #84 went to Diving Suit Locker (Descendants) #1877 (Airlock Access), not its home"
+            .. " Diving Suit Locker (Descendants) #1870 (Forward access shaft) (put by Pamela Carey at [01:12])"
+            .. placed,
+        "Combat Diving Suit #69 went to Diving Suit Locker (Descendants) #2640 (Armory), not its home Diving Suit"
+            .. " Locker (Descendants) #1873 (Airlock Access) (put by Aunt Doris at [01:17])" .. placed,
+    })
+    local timeline = section(lines, "Timeline:")
+    for _, expected in ipairs({
+        "[00:00] Avril Gould: already wears PUCS #2701 (Avril Gould's); wearable indoors",
+        "[00:00] Marcellus Craig: already wears Military Mk-II Hardsuit #2702 (Marcellus Craig's); wearable indoors",
+        "[00:12] Avril Gould: got the suit-up order",
+        "[00:12] Captain Hognose: skipped: player-controlled",
+        "[00:20] Williams Tate: now wears Military Mk-I Hardsuit #610 (Williams Tate's)",
+        "[00:38] Cuck Jack: put Combat Diving Suit #2650 (Cuck Jack's) in Large Diving Suit Locker (Descendants)"
+            .. " #3092 (Cargo), its home; not through the game's container search (another mod placed it)",
+        "[00:40] Cuck Jack: took its suit off",
+        "[01:16] F8: dismiss: Suit-up dismissed for 10 bots; 2 indoor suits will come off.",
+        "[01:31] auto tidy: Tidied 5 suits.",
+        "[01:40] Artie Dolittle: Combat Diving Suit #488: vanilla pick: home unusable (full)",
+    }) do
+        assert_true(has_line(timeline, expected), "timeline: " .. expected)
+    end
+    -- The tidy event prints six lines, and the last line says where the file went.
+    assert_eq(#timeline, tonumber(string.match(lines[1], "(%d+) events")) + 6, "one line per event otherwise")
+    for _, name in ipairs({ "Williams Tate", "Pamela Carey", "Aunt Doris", "Ignatius May", "Rosina Little" }) do
+        assert_eq(suits[name].Container, HomeLocker.find_home(suits[name]), "the automatic tidy put it home: " .. name)
+    end
+end)
+
+test("watch: a suit taken off under the order is reported once, as taken off, even inside the first 60 seconds",
+    function()
+    local w = report_world()
+    w.console("watch")
+    w.run_to(1)
+    SuitUp.toggle(w.AS)
+    w.run_to(9)
+    wear(w.by_name["Reed Baumgardner"], w.suits["Reed Baumgardner"])
+    w.run_to(14)
+    take_off(w.by_name["Reed Baumgardner"]) -- inside the first 60 seconds
+    w.run_to(90)
+    local abnormal = section(w.console("watch", "stop"), "Abnormal:")
+    assert_true(has_line(abnormal, "Reed Baumgardner took its suit off at [00:15] while it still had the suit-up"
+        .. " order (another mod or the game removed it)."))
+    assert_false(has_line(abnormal, "Reed Baumgardner got the suit-up order"), "not also as never suited")
+    assert_true(has_line(abnormal, "Williams Tate got the suit-up order at [00:01] and was not wearing a suit 60"
+        .. " seconds later."), "a bot that never had a suit on keeps the 60-second line")
+    assert_false(has_line(abnormal, "Avril Gould"), "an already suited bot counts as suited")
+end)
+
+-- Tests: J. indoor suits after a dismiss, K. the controlled character in singleplayer -----------------------------
+
+-- Makes every character of a report_world safe to undress: alive and awake, dry, on the main sub of its own team, in a
+-- dry hull with full oxygen. Each test then breaks one thing.
+local function make_safe(w)
+    MAIN_SUB.TeamID = "Team1"
+    MAIN_SUB.Info = { IsPlayer = true }
+    _G.Submarine = { MainSubs = { MAIN_SUB } }
+    local crew = { w.captain }
+    for _, bot in ipairs(w.bots) do crew[#crew + 1] = bot end
+    for _, character in ipairs(crew) do
+        character.IsDead = false
+        character.IsUnconscious = false
+        character.TeamID = "Team1"
+        character.AnimController = { InWater = false, HeadInWater = false }
+        character.Submarine = MAIN_SUB
+        character.CurrentHull = { DisplayName = "Crew Quarters", OxygenPercentage = 100, IsWetRoom = false,
+            LethalPressure = 0, WaterPercentage = 0, ConnectedGaps = {} }
+        character.IsClimbing = false
+    end
+    for _, name in ipairs({ "Avril Gould", "Marcellus Craig" }) do
+        w.suits[name].Drop = function() error("an indoor suit is never dropped") end
+    end
+end
+
+-- Report world, made safe, with the bots ordered at 00:01 and dismissed at 00:10. Returns the world and F8's text.
+local function dismissed_world(opts)
+    local w = report_world(opts)
+    make_safe(w)
+    w.run_to(1)
+    SuitUp.toggle(w.AS)
+    w.run_to(10)
+    return w, SuitUp.toggle(w.AS)
+end
+
+local function worn_by(bot)
+    return bot.Inventory.GetItemInLimbSlot("OuterClothes")
+end
+
+test("indoor suits: a dismiss lists the bots in suits wearable indoors; 5 seconds later each goes in its home",
+    function()
+    local w = report_world()
+    make_safe(w)
+    assert_eq(w.AS.patches["SuitUpIndoorOff"], "on")
+    w.console("watch")
+    w.run_to(1)
+    assert_eq(SuitUp.toggle(w.AS), "10 bots suiting up.")
+    w.run_to(10)
+    assert_eq(SuitUp.toggle(w.AS), "Suit-up dismissed for 10 bots; 2 indoor suits will come off.")
+    assert_eq(SuitUp.indoor_pending(), 2)
+    local avril, marcellus = w.by_name["Avril Gould"], w.by_name["Marcellus Craig"]
+    w.AS.logs = {}
+    w.run_to(14)
+    assert_eq(worn_by(avril), w.suits["Avril Gould"], "not before the interval")
+    w.run_to(15)
+    local large = w.lockers[3092]
+    assert_nil(worn_by(avril), "taken off")
+    assert_nil(worn_by(marcellus))
+    assert_eq(w.suits["Avril Gould"].Container, large, "its home: the Large locker, Marcellus's slot still held")
+    assert_eq(w.suits["Marcellus Craig"].Container, large)
+    assert_eq(HomeLocker.find_home(w.suits["Avril Gould"]), large, "no user on the put: the home stays")
+    assert_eq(SuitUp.indoor_pending(), 0, "both left the list")
+    assert_list(w.AS.logs, {
+        "Avril Gould's PUCS put in Large Diving Suit Locker (Descendants) after the dismiss.",
+        "Marcellus Craig's Military Mk-II Hardsuit put in Large Diving Suit Locker (Descendants) after the dismiss.",
+    })
+    assert_eq(w.drops.n, 0, "nothing dropped")
+    local lines = w.console("watch", "stop")
+    assert_true(has_line(section(lines, "Timeline:"), "[00:15] Avril Gould: indoor suit PUCS #2701 put in Large Diving"
+        .. " Suit Locker (Descendants) #3092 (Cargo) after the dismiss"))
+    assert_true(has_line(section(lines, "Timeline:"),
+        "[00:10] F8: dismiss: Suit-up dismissed for 10 bots; 2 indoor suits will come off."))
+end)
+
+test("indoor suits: each safe condition blocks the removal on its own, and an unreadable value means not safe",
+    function()
+    local w = report_world()
+    make_safe(w)
+    local bot = w.by_name["Avril Gould"]
+    local hull = bot.CurrentHull
+    assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "the safe baseline")
+    local broken = setmetatable({}, { __index = function() error("cannot read") end })
+    local cases = {
+        { "dead", function() bot.IsDead = true end, function() bot.IsDead = false end },
+        { "dead unreadable", function() bot.IsDead = nil end, function() bot.IsDead = false end },
+        { "unconscious", function() bot.IsUnconscious = true end, function() bot.IsUnconscious = false end },
+        { "in water", function() bot.AnimController.InWater = true end,
+            function() bot.AnimController.InWater = false end },
+        { "head in water", function() bot.AnimController.HeadInWater = true end,
+            function() bot.AnimController.HeadInWater = false end },
+        { "water unreadable", function() bot.AnimController = broken end,
+            function() bot.AnimController = { InWater = false, HeadInWater = false } end },
+        { "no sub", function() bot.Submarine = nil end, function() bot.Submarine = MAIN_SUB end },
+        { "another team's sub", function() bot.TeamID = "Team2" end, function() bot.TeamID = "Team1" end },
+        { "outpost, wreck or ruin", function() MAIN_SUB.Info = { IsPlayer = false } end,
+            function() MAIN_SUB.Info = { IsPlayer = true } end },
+        { "shuttle (no main sub)", function() _G.Submarine = { MainSubs = {} } end,
+            function() _G.Submarine = { MainSubs = { MAIN_SUB } } end },
+        { "no hull", function() bot.CurrentHull = nil end,
+            function() bot.CurrentHull = hull end },
+        { "lethal pressure", function() hull.LethalPressure = 1 end, function() hull.LethalPressure = 0 end },
+        { "pressure unreadable", function() hull.LethalPressure = nil end, function() hull.LethalPressure = 0 end },
+        { "over 60 percent flooded", function() hull.WaterPercentage = 61 end,
+            function() hull.WaterPercentage = 0 end },
+        { "water level unreadable", function() hull.WaterPercentage = nil end,
+            function() hull.WaterPercentage = 0 end },
+        { "an open breach to the outside", function() hull.ConnectedGaps = { { IsRoomToRoom = false, Open = 1 } } end,
+            function() hull.ConnectedGaps = {} end },
+        { "a gap that can't be read", function() hull.ConnectedGaps = { {} } end,
+            function() hull.ConnectedGaps = {} end },
+        { "gaps unreadable", function() hull.ConnectedGaps = nil end, function() hull.ConnectedGaps = {} end },
+        { "climbing", function() bot.IsClimbing = true end, function() bot.IsClimbing = false end },
+        { "team unreadable on both", function() bot.TeamID = nil; MAIN_SUB.TeamID = nil end,
+            function() bot.TeamID = "Team1"; MAIN_SUB.TeamID = "Team1" end },
+        { "oxygen 39", function() bot.CurrentHull.OxygenPercentage = 39 end,
+            function() bot.CurrentHull.OxygenPercentage = 100 end },
+        { "oxygen unreadable", function() bot.CurrentHull.OxygenPercentage = nil end,
+            function() bot.CurrentHull.OxygenPercentage = 100 end },
+        { "wet room", function() bot.CurrentHull.IsWetRoom = true end,
+            function() bot.CurrentHull.IsWetRoom = false end },
+        { "the mod's order again", function() bot.orders = { make_order("prepareforexpedition", nil) } end,
+            function() bot.orders = {} end },
+    }
+    for _, case in ipairs(cases) do
+        case[2]()
+        assert_false(SuitUp.is_safe_to_undress(bot, Ownership), case[1])
+        case[3]()
+        assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "allowed again after " .. case[1])
+    end
+    bot.CurrentHull.OxygenPercentage = 40
+    assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "40 percent is enough")
+    _G.Submarine = { MainSub = MAIN_SUB }
+    assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "Submarine.MainSub when MainSubs can't be read")
+    bot.orders = { make_order("prepareforexpedition", w.captain) }
+    assert_false(SuitUp.is_safe_to_undress(bot, Ownership), "a hand-given Prepare order keeps the suit on too")
+    hull.ConnectedGaps = { { IsRoomToRoom = true, Open = 1 }, { IsRoomToRoom = false, Open = 0.9 } }
+    bot.orders = {}
+    assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "an open door and a sealed outer gap are fine")
+    hull.WaterPercentage = 60
+    assert_true(SuitUp.is_safe_to_undress(bot, Ownership), "60 percent water is the limit")
+
+    -- Through the checks: a flooded room keeps the suit on until the room is safe.
+    bot.orders = {}
+    w = dismissed_world()
+    bot = w.by_name["Avril Gould"]
+    bot.CurrentHull.IsWetRoom = true
+    w.run_to(30)
+    assert_eq(worn_by(bot), w.suits["Avril Gould"], "kept on in the wet room")
+    assert_nil(worn_by(w.by_name["Marcellus Craig"]), "the other one came off")
+    assert_eq(SuitUp.indoor_pending(), 1)
+    bot.CurrentHull.IsWetRoom = false
+    w.run_to(35)
+    assert_nil(worn_by(bot), "taken off at the first check once the room is dry")
+    assert_eq(SuitUp.indoor_pending(), 0)
+end)
+
+test("indoor suits: home with a slot, the held-slots rule, home full or on another sub, no free locker (stays on)",
+    function()
+    local w = report_world()
+    make_safe(w)
+    local large, storage = w.lockers[3092], w.lockers[3095]
+    local avril = w.suits["Avril Gould"]
+    local function spare(id, locker)
+        local s = home_suit("Spare", nil)
+        s.ID = id
+        place(s, locker)
+        local list = Ownership.to_array(_G.Item.ItemList)
+        list[#list + 1] = s
+        _G.Item.ItemList = list
+        return s
+    end
+    -- The Large locker holds Cuck Jack's suit and two spares: two free slots, one held for Marcellus's suit.
+    local s1, s2 = spare(2801, large), spare(2802, large)
+    assert_eq(HomeLocker.stow_worn_suit(avril, MAIN_SUB), large, "a slot beyond the held one: home")
+    wear(w.by_name["Avril Gould"], avril)
+    local s3 = spare(2803, large)
+    assert_eq(HomeLocker.stow_worn_suit(avril, MAIN_SUB), storage,
+        "the last free slot is held for Marcellus's suit: a locker that is nobody's home")
+    wear(w.by_name["Avril Gould"], avril)
+    place(s3, nil)
+    large.Submarine = make_sub("Shuttle")
+    assert_eq(HomeLocker.stow_worn_suit(avril, MAIN_SUB), storage, "its home on another sub")
+    wear(w.by_name["Avril Gould"], avril)
+    large.Submarine = MAIN_SUB
+    place(s1, nil)
+    place(s2, nil)
+    spare(2804, storage)
+    for i = 1, 4 do spare(2810 + i, large) end
+    assert_nil(HomeLocker.stow_worn_suit(avril, MAIN_SUB), "no locker takes it")
+    assert_eq(avril.ParentInventory.Owner, w.by_name["Avril Gould"], "still worn")
+
+    -- Through the checks: it stays on and pending until the window ends, and is never dropped.
+    local w2 = dismissed_world()
+    for i = 1, 4 do spare(2820 + i, w2.lockers[3092]) end
+    spare(2830, w2.lockers[3095])
+    w2.run_to(10 + SuitUp.INDOOR_OFF_WINDOW - 1)
+    assert_eq(SuitUp.indoor_pending(), 2, "pending while nothing takes them")
+    w2.run_to(10 + SuitUp.INDOOR_OFF_WINDOW)
+    assert_eq(SuitUp.indoor_pending(), 0, "the window ended")
+    assert_eq(worn_by(w2.by_name["Avril Gould"]), w2.suits["Avril Gould"], "still on")
+    assert_eq(w2.drops.n, 0)
+end)
+
+test("indoor suits: only bots that held the mod's order; the setting; issue, round end, window end, death clear",
+    function()
+    local w = report_world()
+    make_safe(w)
+    local marcellus = w.by_name["Marcellus Craig"]
+    marcellus.orders = { make_order("prepareforexpedition", w.captain) } -- given by hand: F8 leaves it alone
+    w.run_to(1)
+    assert_eq(SuitUp.toggle(w.AS), "9 bots suiting up.")
+    w.run_to(10)
+    assert_eq(SuitUp.toggle(w.AS), "Suit-up dismissed for 9 bots; 1 indoor suit will come off.")
+    w.run_to(30)
+    assert_nil(worn_by(w.by_name["Avril Gould"]))
+    assert_eq(worn_by(marcellus), w.suits["Marcellus Craig"], "a bot without the mod's order keeps its suit")
+
+    w = dismissed_world()
+    assert_eq(SuitUp.indoor_pending(), 2)
+    assert_eq(SuitUp.toggle(w.AS), "10 bots suiting up.")
+    assert_eq(SuitUp.indoor_pending(), 0, "a new suit-up clears the list")
+    w.run_to(20)
+    assert_eq(worn_by(w.by_name["Avril Gould"]), w.suits["Avril Gould"])
+    SuitUp.toggle(w.AS)
+    assert_eq(SuitUp.indoor_pending(), 2)
+    hook_by_id(w.hook, "AssignedSuits.SuitUpIndoorOffRoundEnd")()
+    assert_eq(SuitUp.indoor_pending(), 0, "round end clears it")
+
+    w = dismissed_world()
+    w.AS.Config.dismissIndoorSuits = false
+    SuitUp.toggle(w.AS)
+    assert_eq(SuitUp.toggle(w.AS), "Suit-up dismissed for 10 bots.", "setting off: no list, no text")
+    assert_eq(SuitUp.indoor_pending(), 0)
+    w.run_to(40)
+    assert_eq(worn_by(w.by_name["Avril Gould"]), w.suits["Avril Gould"])
+
+    w = dismissed_world()
+    for _, bot in ipairs(w.bots) do bot.CurrentHull.IsWetRoom = true end
+    w.by_name["Avril Gould"].IsDead = true
+    take_off(w.by_name["Marcellus Craig"])
+    w.run_to(15)
+    assert_eq(SuitUp.indoor_pending(), 0, "a dead bot and a bot no longer wearing the suit leave the list")
+    w = dismissed_world()
+    for _, bot in ipairs(w.bots) do bot.CurrentHull.IsWetRoom = true end
+    w.run_to(10 + SuitUp.INDOOR_OFF_WINDOW - 1)
+    assert_eq(SuitUp.indoor_pending(), 2)
+    w.run_to(10 + SuitUp.INDOOR_OFF_WINDOW)
+    assert_eq(SuitUp.indoor_pending(), 0, "the window ends")
+    for _, bot in ipairs(w.bots) do bot.CurrentHull.IsWetRoom = false end
+    w.run_to(150)
+    assert_eq(worn_by(w.by_name["Avril Gould"]), w.suits["Avril Gould"], "nothing after the window")
+end)
+
+test("indoor suits: one bot's failure leaves the others; a throw switches only this off; idle frames read no clock",
+    function()
+    local w = report_world()
+    make_safe(w)
+    local reads = 0
+    SuitUp.clock = function() reads = reads + 1 return w.now end
+    w.run_to(9)
+    assert_eq(reads, 0, "nothing pending: one comparison per frame, no clock read")
+    reads = 0
+    SuitUp.toggle(w.AS)
+    w.run_to(10)
+    SuitUp.toggle(w.AS)
+    w.by_name["Avril Gould"].AnimController = setmetatable({}, { __index = function() error("anim broke") end })
+    w.lockers[3092].OwnInventory.TryPutItem = function() error("put broke") end
+    w.run_to(15)
+    assert_eq(worn_by(w.by_name["Avril Gould"]), w.suits["Avril Gould"], "unreadable: stays on")
+    assert_eq(w.suits["Marcellus Craig"].Container, w.lockers[3095], "its home's put threw: the next locker")
+    assert_eq(SuitUp.indoor_pending(), 1)
+    assert_eq(w.AS.patches["SuitUpIndoorOff"], "on", "per-bot failures switch nothing off")
+
+    -- A throw while listing: the toggle's result and suit-up are unchanged; the feature is OFF and logs once.
+    w = dismissed_world()
+    SuitUp.toggle(w.AS)
+    SuitUp.clock = function() error("clock broke") end
+    assert_eq(SuitUp.toggle(w.AS), "Suit-up dismissed for 10 bots.")
+    assert_contains(w.AS.patches["SuitUpIndoorOff"], "OFF: ")
+    assert_contains(w.AS.patches["SuitUpIndoorOff"], "clock broke")
+    assert_eq(w.AS.patches["SuitUp"], "on")
+    assert_false(SuitUp.disabled)
+    assert_eq(#w.AS.once, 1)
+    assert_contains(w.AS.once[1], "SuitUpIndoorOff: ")
+    SuitUp.clock = function() return w.now end
+    SuitUp.toggle(w.AS)
+    assert_eq(SuitUp.toggle(w.AS), "Suit-up dismissed for 10 bots.", "off until the next install")
+    assert_eq(#w.AS.once, 1, "logged once")
+
+    -- A throw during a check: the list is cleared; F8 goes on working.
+    w = dismissed_world()
+    local stow = HomeLocker.stow_worn_suit
+    HomeLocker.stow_worn_suit = function() error("stow broke") end
+    w.run_to(15)
+    HomeLocker.stow_worn_suit = stow
+    assert_eq(SuitUp.indoor_pending(), 0)
+    assert_contains(w.AS.patches["SuitUpIndoorOff"], "stow broke")
+    assert_eq(SuitUp.toggle(w.AS), "10 bots suiting up.")
+    SuitUp.install(w.AS, true)
+    assert_eq(w.AS.patches["SuitUpIndoorOff"], "on", "the next install switches it back on")
+
+    -- Without home lockers (not loaded, or failed): any suit locker on the sub that takes it, homes or not.
+    w = dismissed_world()
+    place(w.suits["Rosina Little"], nil) -- Rosina's home is free now
+    w.AS.HomeLocker = nil
+    w.run_to(15)
+    assert_eq(w.suits["Avril Gould"].Container, w.lockers[1877], "the first suit locker with room")
+    local w2 = dismissed_world()
+    HomeLocker.disabled = true
+    place(w2.suits["Rosina Little"], nil)
+    w2.run_to(15)
+    assert_eq(w2.suits["Avril Gould"].Container, w2.lockers[1877])
+
+    -- A failed hook install: FAILED, logged, and nothing is listed.
+    local AS = make_env({}, {})
+    _G.Hook = make_hook()
+    local add = _G.Hook.Add
+    _G.Hook.Add = function(event, id, fn)
+        if id == "AssignedSuits.SuitUpIndoorOff" then error("no think") end
+        return add(event, id, fn)
+    end
+    SuitUp.install(AS, true)
+    assert_contains(AS.patches["SuitUpIndoorOff"], "FAILED: ")
+    assert_eq(AS.patches["SuitUp"], "on")
+    assert_true(SuitUp.indoor_broken)
+end)
+
+test("singleplayer F8: the controlled character gets the same order and dismissal; multiplayer skips it", function()
+    local me = make_order_bot("Me", { is_bot = false })
+    local bots = { make_order_bot("A"), make_order_bot("B") }
+    local AS = suitup_world({ me, bots[1], bots[2] }, me)
+    _G.Game = { IsSingleplayer = true }
+    assert_eq(SuitUp.toggle(AS), "2 bots and your character suiting up.")
+    assert_eq(#me.set_order_calls, 1)
+    assert_nil(me.set_order_calls[1].order.OrderGiver, "the same giver-less order")
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 2 bots and your character.")
+    assert_true(me.set_order_calls[2].order.dismissal_of ~= nil)
+    assert_eq(#me.orders, 0)
+
+    _G.Game = { IsSingleplayer = false }
+    assert_eq(SuitUp.toggle(AS), "2 bots suiting up.", "multiplayer: a player's character is skipped")
+    assert_eq(#me.set_order_calls, 2)
+    SuitUp.toggle(AS)
+    _G.Game = setmetatable({}, { __index = function() error("no game") end })
+    assert_eq(SuitUp.toggle(AS), "2 bots suiting up.", "singleplayer unreadable: skipped")
+    SuitUp.toggle(AS)
+    _G.Game = { IsSingleplayer = true }
+    me.IsDead = true
+    assert_eq(SuitUp.toggle(AS), "2 bots suiting up.", "a dead controlled character is skipped")
+    me.IsDead = false
+    SuitUp.toggle(AS)
+    local alone = make_order_bot("Alone", { is_bot = false })
+    AS = suitup_world({ alone }, alone)
+    _G.Game = { IsSingleplayer = true }
+    assert_eq(SuitUp.toggle(AS), "Your character suiting up.")
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for your character.")
+    assert_eq(SuitUp.result_text("dismiss", 1, true), "Suit-up dismissed for 1 bot and your character.")
+    assert_eq(SuitUp.result_text("issue", 0, false), "No bots to suit up.")
+end)
+
+test("indoor suits: a bot a remote player took over inside the window keeps its suit on", function()
+    local w = dismissed_world()
+    local bot = w.by_name["Avril Gould"]
+    bot.IsBot = false
+    w.run_to(30)
+    assert_eq(worn_by(bot), w.suits["Avril Gould"], "never off a player's character")
+    assert_nil(worn_by(w.by_name["Marcellus Craig"]), "the other bot's came off")
+    bot.IsBot = true
+    w.run_to(40)
+    assert_nil(worn_by(bot), "handled like a bot again once the player left it")
+end)
+
+test("crew list and bot tiers keep to the crew's own team; a server counts both player teams", function()
+    local me = make_char({ name = "Me", is_bot = false })
+    local mate = make_char({ name = "Mate" })
+    local enemy = make_char({ name = "Enemy" })
+    local unknown = make_char({ name = "NoTeam" })
+    me.TeamID, mate.TeamID, enemy.TeamID = "Team1", "Team1", "Team2"
+    local old_character, old_game = _G.Character, _G.Game
+    _G.Character = { Controlled = me, CharacterList = { me, mate, enemy, unknown } }
+    _G.Game = { IsSingleplayer = true }
+    local function names()
+        local out = {}
+        for _, entry in ipairs(Ownership.get_crew_list()) do out[#out + 1] = entry.name end
+        table.sort(out)
+        return table.concat(out, ",")
+    end
+    assert_eq(names(), "Mate,Me,NoTeam", "the other submarine's crew is not listed")
+    assert_eq(Ownership.local_team(), "Team1")
+    _G.Character.Controlled = nil
+    assert_eq(Ownership.local_team(), "Team1", "singleplayer with no character: Team1")
+    assert_eq(names(), "Mate,Me,NoTeam")
+    _G.Game = { IsSingleplayer = false }
+    assert_nil(Ownership.local_team(), "a server: no single team")
+    assert_eq(names(), "Enemy,Mate,Me,NoTeam", "both player teams count on a server")
+    _G.Character.Controlled = enemy
+    assert_eq(names(), "Enemy,NoTeam", "a client sees its own team")
+    assert_true(Ownership.on_crew_team(enemy, nil))
+    assert_false(Ownership.on_crew_team(enemy, "Team1"))
+    enemy.IsOnPlayerTeam = false
+    assert_false(Ownership.on_crew_team(enemy, "Team2"), "not on a player team at all")
+    _G.Character, _G.Game = old_character, old_game
+end)
+
+test("perf: times each whole-sub scan without changing anything; server or singleplayer only", function()
+    local w = report_world()
+    local ticks = 0
+    local clock = HomeLocker.clock
+    HomeLocker.clock = function()
+        ticks = ticks + 1
+        return ticks * 0.002
+    end
+    local before = {}
+    for name, suit in pairs(w.suits) do before[name] = suit.Container end
+    Commands.console({ "perf" }, w.AS)
+    HomeLocker.clock = clock
+    local logs = table.concat(w.AS.logs, "\n")
+    assert_contains(logs, "diving suits: 11")
+    assert_contains(logs, "Suit list (reads every item): ")
+    assert_contains(logs, "Locker and suit survey")
+    assert_contains(logs, "Home reservation rebuild")
+    assert_contains(logs, " ms")
+    for name, suit in pairs(w.suits) do assert_eq(suit.Container, before[name], name .. "'s suit did not move") end
+    HomeLocker.authoritative = false
+    w.AS.logs = {}
+    Commands.console({ "perf" }, w.AS)
+    HomeLocker.authoritative = true
+    assert_list(w.AS.logs, { "assignedsuits perf only works on the server or in singleplayer." })
+end)
+
+test("F8 orders only the pressing player's team: an AI submarine's crew (Team2) gets no order", function()
+    local me = make_order_bot("Me", { is_bot = false })
+    local mine = { make_order_bot("A"), make_order_bot("B") }
+    local enemy = { make_order_bot("E1"), make_order_bot("E2"), make_order_bot("E3") }
+    me.TeamID = "Team1"
+    for _, bot in ipairs(mine) do bot.TeamID = "Team1" end
+    for _, bot in ipairs(enemy) do bot.TeamID = "Team2" end
+    local unknown = make_order_bot("NoTeam") -- team unreadable: kept, as before
+    local AS = suitup_world({ me, mine[1], enemy[1], mine[2], enemy[2], enemy[3], unknown }, me)
+    _G.Game = { IsSingleplayer = true }
+    assert_eq(SuitUp.toggle(AS), "3 bots and your character suiting up.")
+    for _, bot in ipairs(enemy) do assert_eq(#bot.set_order_calls, 0, "the other sub's crew gets no order") end
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 3 bots and your character.")
+
+    -- Multiplayer: the requesting client's character decides the team; with no sender it is Team1.
+    _G.Game = { IsSingleplayer = false }
+    assert_eq(SuitUp.crew_team({ Character = { TeamID = "Team2" } }), "Team2")
+    assert_eq(SuitUp.crew_team({ TeamID = "Team2" }), "Team2", "a client with no character: its own team")
+    _G.Character.Controlled = nil
+    assert_eq(SuitUp.crew_team(nil), "Team1")
+    assert_eq(SuitUp.toggle(AS, { Character = { TeamID = "Team2" } }), "4 bots suiting up.")
+    for _, bot in ipairs(mine) do assert_eq(#bot.set_order_calls, 2, "Team1 bots untouched by a Team2 press") end
+    assert_eq(#enemy[1].set_order_calls, 1)
+    assert_eq(#SuitUp.eligible_bots(AS), 6, "no team given: every player-team bot, for dismiss_all")
+end)
+
+test("singleplayer watch: the controlled character's order lines, and the three rules skip it while controlled",
+    function()
+    local w = report_world({ singleplayer = true })
+    local captain = w.captain
+    w.console("watch")
+    w.run_to(1)
+    assert_eq(SuitUp.toggle(w.AS), "10 bots and your character suiting up.")
+    w.run_to(80)
+    local lines = w.console("watch", "stop")
+    local abnormal = section(lines, "Abnormal:")
+    assert_true(has_line(section(lines, "Timeline:"),
+        "[00:01] Captain Hognose: got the suit-up order (player-controlled)"))
+    assert_false(has_line(section(lines, "Timeline:"), "Captain Hognose: skipped"))
+    assert_false(has_line(abnormal, "Captain Hognose"), "never suited while controlled: no 60-second line")
+    assert_true(has_line(abnormal, "Williams Tate got the suit-up order at [00:01]"), "a bot still gets it")
+
+    w.console("watch")
+    w.run_to(81)
+    SuitUp.toggle(w.AS) -- dismiss
+    w.run_to(82)
+    SuitUp.toggle(w.AS) -- the order again, inside this recording
+    w.run_to(84)
+    wear(captain, w.suits["Captain Hognose"])
+    w.run_to(89)
+    take_off(captain) -- while controlled: sampled at [00:10]
+    wear(w.by_name["Williams Tate"], w.suits["Williams Tate"])
+    w.run_to(91)
+    _G.Character.Controlled = w.by_name["Artie Dolittle"] -- the player switches away; the captain is a bot now
+    captain.IsBot = true
+    w.run_to(92)
+    wear(captain, w.suits["Captain Hognose"])
+    w.run_to(94)
+    take_off(w.by_name["Williams Tate"])
+    w.run_to(96)
+    take_off(captain) -- as a bot, still holding the order: sampled at [00:20]
+    w.run_to(100)
+    lines = w.console("watch", "stop")
+    abnormal = section(lines, "Abnormal:")
+    assert_false(has_line(abnormal, "Captain Hognose took its suit off at [00:10]"), "taken off while controlled")
+    assert_true(has_line(abnormal, "Captain Hognose took its suit off at [00:20]"), "taken off as a bot")
+    assert_true(has_line(abnormal, "Williams Tate took its suit off at [00:15]"), "control: a bot is reported")
+    _G.Character.Controlled = captain
+    captain.IsBot = false
+
+    w.console("watch")
+    wear(captain, w.suits["Captain Hognose"])
+    w.run_to(105)
+    assert_eq(SuitUp.toggle(w.AS), "Suit-up dismissed for 10 bots and your character; 2 indoor suits will come off.")
+    w.run_to(230)
+    lines = w.console("watch", "stop")
+    abnormal = section(lines, "Abnormal:")
+    assert_true(has_line(section(lines, "Timeline:"), "Captain Hognose: lost the suit-up order (player-controlled)"))
+    assert_false(has_line(abnormal, "Captain Hognose still suited"), "still suited while controlled")
+    assert_true(has_line(abnormal, "Avril Gould still suited"), "control: an unsafe indoor-suited bot is reported")
+end)
+
+test("indoor suits: never off a character the player controls; once the player switches away it is handled", function()
+    local w = report_world({ singleplayer = true })
+    make_safe(w)
+    local captain = w.captain
+    local pucs = home_suit("PUCS", "Captain Hognose", INDOOR_TAGS)
+    pucs.ID = 2703
+    HomeLocker.set_home(pucs, w.lockers[3092])
+    local list = Ownership.to_array(_G.Item.ItemList)
+    list[#list + 1] = pucs
+    _G.Item.ItemList = list
+    wear(captain, pucs)
+    w.run_to(1)
+    SuitUp.toggle(w.AS)
+    w.run_to(10)
+    assert_eq(SuitUp.toggle(w.AS), "Suit-up dismissed for 10 bots and your character; 3 indoor suits will come off.")
+    w.run_to(20)
+    assert_eq(worn_by(captain), pucs, "the player's own character keeps it")
+    assert_eq(SuitUp.indoor_pending(), 1)
+    captain.IsBot = true
+    _G.Character.Controlled = w.by_name["Williams Tate"] -- the player switches away
+    w.run_to(25)
+    assert_eq(pucs.Container, w.lockers[3092], "handled like any bot")
+    assert_eq(SuitUp.indoor_pending(), 0)
+end)
+
+test("watch commands: start, restart, report, stop, usage, server only; the status key", function()
+    local AS = make_env({}, {})
+    Commands.console({ "watch" }, AS)
+    Commands.console({ "watch", "bogus" }, AS)
+    assert_list(AS.logs, { "Watch only works on the server or in singleplayer.", Commands.WATCH_USAGE })
+    _G.Hook = make_hook()
+    Watch.install(AS, false)
+    assert_nil(AS.patches["Watch"], "a client has no watch")
+    assert_eq(#_G.Hook.adds, 0)
+
+    local w = watch_world()
+    assert_true(hook_by_id(w.hook, "AssignedSuits.WatchSample") ~= nil, "the sampler is a think hook")
+    assert_list(w.console("watch", "report"), { Watch.NO_RECORDING })
+    assert_list(w.console("watch", "stop"), { Watch.NO_RECORDING })
+    assert_nil(next(w.files), "no recording, no file")
+    local started = w.console("watch")
+    assert_eq(#started, 2)
+    assert_contains(started[2], "then type assignedsuits watch stop. It stops by itself after 10 minutes, 2000 events")
+    w.run_to(3)
+    SuitUp.toggle(w.AS)
+    assert_eq(w.console("watch")[1], "Watch restarted; the earlier recording is dropped.")
+    w.run_to(4)
+    local report = w.console("watch", "REPORT")
+    assert_eq(report[2], "Still recording.")
+    assert_false(has_line(report, "issue: 9 bots"), "the restart dropped the earlier recording")
+    assert_nil(next(w.files), "watch report writes nothing")
+    assert_true(Watch.active, "and does not stop the recording")
+    SuitUp.toggle(w.AS)
+    local stopped = w.console("watch", " Stop ")
+    assert_true(has_line(stopped, "[00:01] F8: dismiss: Suit-up dismissed for 9 bots."))
+    assert_eq(stopped[#stopped], "Watch report written to " .. WATCH_FILE)
+    assert_false(Watch.active)
+    assert_list(w.console("watch", "start"), { Commands.WATCH_USAGE })
+end)
+
+test("watch report: zero events, and a file that cannot be written", function()
+    local AS = home_world({}, {})
+    Watch.install(AS, true)
+    _G.Game.SaveFolder = "C:/Saves"
+    _G.File = { Write = function() error("disk full", 0) end }
+    Commands.console({ "watch" }, AS)
+    AS.logs = {}
+    Commands.console({ "watch", "stop" }, AS)
+    assert_list(AS.logs, {
+        "Assigned Suits watch: 00:00 recorded, 0 events.", "Stopped with assignedsuits watch stop.", "homeLockers=true",
+        "Every feature is on.", "Container search hooks: before 0, after 0, for suits 0.", "Abnormal:",
+        "Nothing abnormal.", "Timeline:", "No events.",
+        "Could not write the watch report: disk full",
+    })
+    _G.Game.SaveFolder = nil
+    AS.logs = {}
+    Commands.console({ "watch", "stop" }, AS)
+    assert_contains(AS.logs[#AS.logs], "Could not write the watch report: ")
+end)
+
+test("watch off: each recording call returns after one comparison, reading no argument and no clock", function()
+    local AS = make_env({}, {})
+    _G.Hook = make_hook()
+    Watch.install(AS, true)
+    local reads, clock_reads = 0, 0
+    -- Lazy details: these functions run only if the watch looks at its arguments.
+    local probe = setmetatable({}, {
+        __index = function() reads = reads + 1 end,
+        __len = function() reads = reads + 1 return 0 end,
+        __tostring = function() reads = reads + 1 return "probe" end,
+    })
+    Watch.clock = function() clock_reads = clock_reads + 1 return 0 end
+    Watch.f8("issue", probe, probe)
+    Watch.f8_text(probe, probe)
+    Watch.suit_choice(probe, "own")
+    Watch.find_before(probe)
+    Watch.find_after(probe)
+    Watch.put(probe, probe, probe)
+    Watch.tidy("auto", probe)
+    Watch.error(probe, probe)
+    Watch.indoor_off(probe, probe, probe)
+    Watch.round_end()
+    assert_eq(reads, 0, "no argument read")
+    assert_eq(clock_reads, 0, "no clock read")
+    AS.SuitUp = probe
+    hook_by_id(_G.Hook, "AssignedSuits.WatchSample")()
+    assert_eq(clock_reads, 0, "the idle sampler does not even read the clock")
+    assert_eq(reads, 0, "and samples nothing")
+    AS.log_once("Ctx", "err")
+    assert_list(AS.once, { "Ctx: err" }, "log_once still logs")
+    assert_list(Watch.report(), { Watch.NO_RECORDING })
+end)
+
+test("watch limits: it stops itself at MAX_SECONDS, at MAX_EVENTS and at round end, logs one line, says why",
+    function()
+    local w = watch_world()
+    w.console("watch")
+    w.run_to(Watch.MAX_SECONDS - 1)
+    assert_true(Watch.active)
+    w.AS.logs = {}
+    w.run_to(Watch.MAX_SECONDS)
+    assert_false(Watch.active, "the sampler stops it at the time limit")
+    assert_list(w.AS.logs, {
+        "watch stopped at the time limit (600 seconds); type assignedsuits watch stop for the report.",
+    })
+    SuitUp.toggle(w.AS)
+    local lines = w.console("watch", "report")
+    assert_eq(lines[1], "Assigned Suits watch: 10:00 recorded, 0 events.")
+    assert_eq(lines[2], "Stopped at the time limit (600 seconds).")
+
+    -- An event past the limit is not added, even before the sampler's next turn.
+    w.console("watch")
+    w.now = w.now + Watch.MAX_SECONDS
+    w.AS.logs = {}
+    SuitUp.toggle(w.AS)
+    assert_false(Watch.active)
+    assert_eq(#w.AS.logs, 1)
+    assert_eq(w.console("watch", "report")[1], "Assigned Suits watch: 10:00 recorded, 0 events.")
+
+    Watch.MAX_EVENTS = 5
+    w.console("watch")
+    w.AS.logs = {}
+    SuitUp.toggle(w.AS)
+    assert_false(Watch.active, "stopped at the event limit")
+    assert_list(w.AS.logs, {
+        "watch stopped at the event limit (5 events); type assignedsuits watch stop for the report.",
+    })
+    lines = w.console("watch", "stop")
+    assert_eq(lines[1], "Assigned Suits watch: 00:00 recorded, 5 events.")
+    assert_eq(lines[2], "Stopped at the event limit (5 events).")
+    Watch.MAX_EVENTS = WATCH_LIMITS.MAX_EVENTS
+
+    w.console("watch")
+    local round_end = nil
+    for _, add in ipairs(w.hook.adds) do
+        if add.id == "AssignedSuits.WatchRoundEnd" then round_end = add end
+    end
+    assert_eq(round_end.event, "roundEnd")
+    w.AS.logs = {}
+    round_end.fn()
+    assert_false(Watch.active)
+    assert_list(w.AS.logs, { "watch stopped at round end; type assignedsuits watch stop for the report." })
+    assert_eq(w.console("watch", "report")[2], "Stopped at round end.")
+    round_end.fn()
+    assert_eq(#w.AS.logs, #w.console("watch", "report"), "a second round end logs nothing")
+end)
+
+test("watch: identical put-away decisions within 5 seconds of the first count on it; from 5 seconds a new event",
+    function()
+    local w = watch_world()
+    w.console("watch")
+    local bot, suit = w.bots[3], w.suits[3]
+    place(suit, nil)
+    for _, t in ipairs({ 10, 14.9, 15, 19.5 }) do
+        w.now = t
+        find_call(w.hook, bot, suit, w.lockers[11])
+    end
+    find_call(w.hook, w.bots[4], suit, w.lockers[11]) -- another bot asking: its own event
+    local timeline = section(w.console("watch", "report"), "Timeline:")
+    assert_list(timeline, {
+        "[00:10] Bot 3: Suit 3 #2003: home: Locker 3 #1003 (Airlock) (x2)",
+        "[00:15] Bot 3: Suit 3 #2003: home: Locker 3 #1003 (Airlock) (x2)",
+        "[00:19] Bot 4: Suit 3 #2003: home: Locker 3 #1003 (Airlock)",
+    })
+end)
+
+test("watch: every put-away outcome and the first filter an unusable home fails, without a second path check",
+    function()
+    local AS, hook, bot, suit, home = path_world()
+    local other = make_locker("Other")
+    local now = 0
+    Watch.clock = function() return now end
+    Watch.install(AS, true)
+    Watch.start(AS)
+    local function ask(pick, ignored)
+        now = now + 10
+        return run_find(hook, bot, suit, ignored, pick)
+    end
+    ask(other)
+    home.interactable = false
+    ask(other)
+    home.interactable = true
+    home.can_put = false
+    ask(other)
+    home.can_put = true
+    home.WorldPosition = { X = 20000, Y = 0 }
+    ask(other)
+    home.WorldPosition = { X = 500, Y = 0 }
+    home.Submarine = make_sub("Shuttle")
+    ask(other)
+    home.Submarine = MAIN_SUB
+    home.should = false
+    ask(other)
+    home.should = true
+    ask(other, { home })
+    bot.AIController = path_ai({ unreachable = true })
+    _G.LuaUserData.IsTargetType = function(obj) return obj.is_human == true end
+    ask(other)
+    assert_eq(#bot.AIController.calls, 1, "the After hook's path check only; the watch runs none")
+    HomeLocker.path_broken = true
+    home.access = false
+    ask(other)
+    home.access = true
+    home.Removed = true
+    ask(other)
+    home.Removed = false
+    local homeless = home_suit("homeless", BOT_NAME)
+    now = now + 10
+    run_find(hook, bot, homeless, nil, other)
+    local spare = home_suit("spare")
+    run_find(hook, bot, spare, nil, other)
+    run_find(hook, bot, make_item({ name = "tank", tags = TANK_TAGS }), nil, other)
+    AS.Config.homeLockers = false
+    now = now + 10
+    run_find(hook, bot, suit, nil, other)
+    local id = "#" .. suit.ID
+    assert_list(section(Watch.report(), "Timeline:"), {
+        "[00:10] " .. BOT_NAME .. ": suit " .. id .. ": home: Home #" .. home.ID .. " (Airlock)",
+        "[00:20] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (not interactable)",
+        "[00:30] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (full)",
+        "[00:40] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (too far)",
+        "[00:50] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (not on this sub)",
+        "[01:00] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (priority 0)",
+        "[01:10] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (unknown)",
+        "[01:20] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (no path)",
+        "[01:30] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (not interactable)",
+        "[01:40] " .. BOT_NAME .. ": suit " .. id .. ": vanilla pick: home unusable (gone)",
+        "[01:50] " .. BOT_NAME .. ": homeless #" .. homeless.ID .. ": no home yet",
+        "[01:50] " .. BOT_NAME .. ": spare #" .. spare.ID .. ": vanilla pick: unassigned",
+        "[02:00] " .. BOT_NAME .. ": suit " .. id .. ": setting off",
+    })
+
+    -- The reservation: a spare diverted to another locker, or left out with nowhere to go (only that is abnormal).
+    local w = reserved_world()
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    run_chain(w, w.spare, nil, w.a)
+    w.b.can_put = false
+    w.now = 2
+    run_chain(w, w.spare, nil, w.a)
+    run_chain(w, make_item({ name = "tank", tags = TANK_TAGS }), nil, w.a)
+    local lines = Watch.report()
+    assert_list(section(lines, "Timeline:"), {
+        "[00:00] " .. BOT_NAME .. ": spare #" .. w.spare.ID .. ": diverted from a reserved home to Locker B #"
+            .. w.b.ID .. " (Airlock)",
+        "[00:00] " .. BOT_NAME .. ": spare #" .. w.spare.ID .. ": no container: left out of a reserved home",
+    })
+    assert_true(has_line(section(lines, "Abnormal:"), "spare #" .. w.spare.ID .. " was dropped by a reservation"))
+    assert_false(has_line(section(lines, "Abnormal:"), "diverted"))
+end)
+
+test("watch: each suit put in a container, who put it there, and whether it is the suit's home", function()
+    local w = watch_world()
+    local bots, suits, lockers = w.bots, w.suits, w.lockers
+    w.console("watch")
+    w.now = 7
+    place(suits[4], nil)
+    w.put(lockers[4].OwnInventory, suits[4], bots[4])
+    w.put(lockers[11].OwnInventory, suits[5], nil)
+    w.put(lockers[11].OwnInventory, suits[6], w.captain)
+    w.put(lockers[1].OwnInventory, w.spares[2], bots[1])
+    w.put(lockers[9].OwnInventory, w.homeless[1], bots[1])
+    w.put({ Owner = bots[7] }, suits[7], bots[7]) -- picked up or worn: not a container
+    w.put(lockers[1].OwnInventory, w.junk, bots[1]) -- not a suit
+    local lines = w.console("watch", "report")
+    local bypass = "; not through the game's container search (another mod placed it)"
+    assert_list(section(lines, "Timeline:"), {
+        "[00:07] Bot 4: put Suit 4 #2004 (Bot 4's) in Locker 4 #1004 (Airlock), its home" .. bypass,
+        "[00:07] tidy: put Suit 5 #2005 (Bot 5's) in Spare Locker #1011 (Airlock), not its home"
+            .. " (Locker 5 #1005 (Airlock))",
+        "[00:07] player: put Suit 6 #2006 (Bot 6's) in Spare Locker #1011 (Airlock), its home",
+        "[00:07] Bot 1: put Spare B #2014 (unassigned) in Locker 1 #1001 (Airlock); it has no home" .. bypass,
+        "[00:07] Bot 1: put Homeless A #2011 (Bot 1's) in Locker 9 #1009 (Airlock); it has no home" .. bypass,
+    })
+    assert_eq(lines[6], "3 put-aways bypassed the game's container search, so home lockers and reservations could"
+        .. " not act on them.", "bot puts only: tidy and player puts never count")
+    local abnormal = section(lines, "Abnormal:")
+    assert_true(has_line(abnormal, "Suit 5 #2005 went to Spare Locker #1011 (Airlock), not its home Locker 5 #1005"
+        .. " (Airlock) (put by tidy at [00:07]); last decision: no put-away decision recorded."))
+    assert_false(has_line(abnormal, " went to Locker"), "a suit put in its home, or one with no home, is fine")
+    assert_false(has_line(abnormal, "Suit 6 #2006 went"), "a player's put moves the home first")
+end)
+
+test("watch: the bot suit preference's choice (suit, owner, tier) and each tier escalation", function()
+    local AS, hook = install_ai()
+    Watch.install(AS, true)
+    Watch.start(AS)
+    local s = tier_items()
+    local obj = make_objective(make_bot(BOT_NAME, s.list))
+    finish_empty(hook, obj) -- own suit unreachable: escalates to unassigned
+    obj.targetItem = s.free
+    run_patch(hook, "HandlePotentialItems", obj, { deltaTime = 0.1 })
+    run_patch(hook, "HandlePotentialItems", obj, { deltaTime = 0.1 })
+    local other_bot = make_objective(make_bot(OTHER_NAME, s.list))
+    run_patch(hook, "FindTargetItemBefore", other_bot)
+    other_bot.targetItem = s.other
+    run_patch(hook, "HandlePotentialItems", other_bot, { deltaTime = 0.1 })
+    local third = make_objective(make_bot("Third Bot", { s.other })) -- only another's suit on its sub
+    run_patch(hook, "FindTargetItemBefore", third)
+    third.targetItem = s.other
+    run_patch(hook, "HandlePotentialItems", third, { deltaTime = 0.1 })
+    local unsteered = make_objective(make_bot("Mask Seeker", s.list))
+    unsteered.targetItem = s.own
+    run_patch(hook, "HandlePotentialItems", unsteered, { deltaTime = 0.1 }) -- not a search the mod steers
+    local timeline = section(Watch.report(), "Timeline:")
+    assert_list(timeline, {
+        "[00:00] " .. BOT_NAME .. ": found no reachable suit in its tier; now trying unassigned suits",
+        "[00:00] " .. BOT_NAME .. ": chose free #" .. s.free.ID .. " (unassigned, tier unassigned) (x2)",
+        "[00:00] " .. OTHER_NAME .. ": chose other #" .. s.other.ID .. " (" .. OTHER_NAME .. "'s, tier own)",
+        "[00:00] Third Bot: chose other #" .. s.other.ID .. " (" .. OTHER_NAME .. "'s, tier another's)",
+    })
+    assert_eq(obj.targetItem, s.free, "the choice is untouched")
+end)
+
+test("watch: a bot in another crew member's suit is abnormal only while its own or an unassigned one was usable",
+    function()
+    local w = watch_world()
+    local bots, suits = w.bots, w.suits
+    w.console("watch")
+    w.run_to(4)
+    wear(bots[9], suits[10]) -- its own suit sits in Locker 9
+    suits[6].Removed = true
+    wear(bots[6], suits[5]) -- its own is gone, the spares are on the floor
+    w.run_to(9)
+    w.spares[1].Removed, w.spares[2].Removed = true, true
+    suits[8].Removed = true
+    wear(bots[8], suits[7]) -- no own suit and no unassigned one left
+    w.run_to(10)
+    local lines = w.console("watch", "stop")
+    local abnormal = section(lines, "Abnormal:")
+    assert_true(has_line(abnormal, "Bot 9 took another crew member's suit at [00:05]: now wears Suit 10 #2010"
+        .. " (Bot 10's); its own suit was on the sub."))
+    assert_true(has_line(abnormal, "Bot 6 took another crew member's suit at [00:05]: now wears Suit 5 #2005"
+        .. " (Bot 5's); an unassigned suit was on the sub."))
+    assert_false(has_line(abnormal, "Bot 8 took"))
+    assert_true(has_line(section(lines, "Timeline:"), "[00:10] Bot 8: now wears Suit 7 #2007 (Bot 7's)"))
+end)
+
+test("watch: not flagged when the recording ends first, the order is dismissed first, or the suit comes off",
+    function()
+    local w = watch_world()
+    local AS, bots, suits = w.AS, w.bots, w.suits
+    w.console("watch")
+    w.run_to(1)
+    SuitUp.toggle(AS)
+    w.run_to(30)
+    local abnormal = section(w.console("watch", "stop"), "Abnormal:")
+    assert_false(has_line(abnormal, "got the suit-up order"), "stopped before 60 seconds")
+
+    w.console("watch")
+    w.run_to(31)
+    wear(bots[1], suits[1])
+    w.run_to(40)
+    SuitUp.toggle(AS) -- dismiss, Bot 1 suited
+    w.run_to(150)
+    abnormal = section(w.console("watch", "stop"), "Abnormal:")
+    assert_false(has_line(abnormal, "still suited"), "stopped before 120 seconds")
+
+    w.console("watch")
+    w.run_to(151)
+    SuitUp.toggle(AS) -- issue
+    w.run_to(180)
+    SuitUp.toggle(AS) -- dismissed before 60 seconds
+    w.run_to(190)
+    take_off(bots[1])
+    w.run_to(400)
+    local lines = w.console("watch", "stop")
+    abnormal = section(lines, "Abnormal:")
+    assert_false(has_line(abnormal, "got the suit-up order"), "dismissed before 60 seconds")
+    assert_false(has_line(abnormal, "still suited"), "took its suit off")
+    assert_true(has_line(section(lines, "Timeline:"), "Bot 1: took its suit off"))
+end)
+
+test("watch: tidy runs that moved or could not move something, F8 presses refused or failed, and errors", function()
+    stub_permissions()
+    local w = watch_world()
+    local AS, suits, lockers = w.AS, w.suits, w.lockers
+    w.console("watch")
+    w.console("tidy") -- nothing to tidy: no event
+    movable(suits[3], { n = 0 })
+    place(suits[3], lockers[11])
+    w.console("tidy")
+    w.junk.Container = lockers[2]
+    place(suits[2], lockers[11])
+    w.now = 3
+    w.console("tidy")
+    w.now = 4
+    local crewmate = make_client(make_char({ name = "Bob", is_bot = false }))
+    assert_eq(SuitUp.handle_request(crewmate, AS), SuitUp.REFUSE)
+    _G.OrderPrefab = clr_property({}, "Prefabs", function() return {} end)
+    assert_eq(SuitUp.toggle(AS), SuitUp.OFF_TEXT)
+    assert_eq(SuitUp.toggle(AS), SuitUp.OFF_TEXT)
+    HomeLocker.disable(AS, "HomeLockerContainer", "boom\nstack line")
+    HomeLocker.disable(AS, "HomeLockerContainer", "boom\nstack line")
+    local lines = w.console("watch", "report")
+    assert_contains(lines[4], "HomeLockers=OFF: disabled after an error in HomeLockerContainer")
+    assert_contains(lines[4], "SuitUp=OFF: disabled after an error in SuitUp")
+    local timeline = section(lines, "Timeline:")
+    -- The prefab error carries the file position Lua adds; compare up to it.
+    assert_true(string.find(timeline[6], "^%[00:04%] error: SuitUp: .*order prefab prepareforexpedition not found$")
+        ~= nil, timeline[6])
+    timeline[6] = "error: SuitUp"
+    assert_list(timeline, {
+        "[00:00] manual tidy: Suit 3 -> Bot 3: Locker 11 to its home, Locker 3",
+        "[00:00] manual tidy: Tidied 1 suit.",
+        "[00:03] manual tidy: Suit 2 -> Bot 2: stays in Locker 11 (its home, Locker 2, is full)",
+        "[00:03] manual tidy: Tidied 0 suits; 1 could not go home (run assignedsuits homes).",
+        "[00:04] F8 by Bob: " .. SuitUp.REFUSE,
+        "error: SuitUp",
+        "[00:04] F8: " .. SuitUp.OFF_TEXT,
+        "[00:04] F8: " .. SuitUp.OFF_TEXT,
+        "[00:04] error: HomeLockerContainer: boom",
+    })
+    local abnormal = section(lines, "Abnormal:")
+    assert_eq(#abnormal, 4, "home lockers are off now, so no mix-up lines")
+    assert_eq(abnormal[1], "manual tidy at [00:03]: Suit 2 -> Bot 2: stays in Locker 11 (its home, Locker 2, is full)")
+    assert_eq(abnormal[2], "manual tidy at [00:03]: Tidied 0 suits; 1 could not go home (run assignedsuits homes).")
+    assert_contains(abnormal[3], "Error at [00:04]: SuitUp: ")
+    assert_eq(abnormal[4], "Error at [00:04]: HomeLockerContainer: boom")
+    assert_eq(#AS.once, 3, "each log_once still logs")
+end)
+
+test("watch fail-safe: a throw inside the watch never reaches F8; it stops, logs once, OFF until the next install",
+    function()
+    local player = make_char({ name = "Cooper", is_bot = false })
+    local controlled_bot = make_order_bot("Controlled")
+    local bots = {
+        make_order_bot("A"), make_order_bot("B"),
+        make_order_bot("Vanilla", { orders = { make_order("prepareforexpedition", player) } }),
+        controlled_bot,
+    }
+    local AS, prefab = suitup_world({ player, table.unpack(bots) }, controlled_bot)
+    _G.Hook = make_hook()
+    AS.patches["SuitUp"] = "on"
+    Watch.install(AS, true)
+    Watch.start(AS)
+    Watch.clock = function() error("clock broke") end
+    assert_eq(SuitUp.toggle(AS), "2 bots suiting up.")
+    assert_list(prefab.create_calls, { 0, 0 })
+    for i = 1, 2 do
+        assert_eq(#bots[i].set_order_calls, 1)
+        assert_eq(bots[i].set_order_calls[1].order.ManualPriority, 3)
+    end
+    assert_eq(#bots[3].set_order_calls, 0)
+    assert_false(SuitUp.disabled)
+    assert_eq(AS.patches["SuitUp"], "on")
+    assert_false(Watch.active)
+    assert_contains(AS.patches["Watch"], "OFF: ")
+    assert_contains(AS.patches["Watch"], "clock broke")
+    assert_eq(#AS.once, 1)
+    assert_contains(AS.once[1], "Watch: ")
+    assert_eq(SuitUp.toggle(AS), "Suit-up dismissed for 2 bots.")
+    assert_eq(#AS.once, 1, "logged once")
+    assert_list(Watch.start(AS), { Watch.BROKEN_TEXT })
+    Watch.clock = function() return 0 end
+    assert_contains(Watch.report()[2], "Stopped after an error: ")
+
+    -- The sampler and the report: the same.
+    Watch.install(AS, true)
+    assert_eq(AS.patches["Watch"], "on", "the next install switches it back on")
+    assert_false(Watch.broken)
+    Watch.start(AS)
+    AS.SuitUp = { eligible_bots = function() error("crew list broke") end }
+    Watch.clock = function() return 5 end
+    hook_by_id(_G.Hook, "AssignedSuits.WatchSample")()
+    assert_false(Watch.active)
+    assert_contains(AS.patches["Watch"], "crew list broke")
+    AS.SuitUp = SuitUp
+    Watch.install(AS, true)
+    Watch.start(AS)
+    local config = AS.Config
+    AS.Config = setmetatable({}, { __index = function() error("config broke") end })
+    local lines = Watch.report()
+    AS.Config = config
+    assert_eq(#lines, 1)
+    assert_contains(lines[1], "Could not build the watch report: ")
+    assert_contains(AS.patches["Watch"], "config broke")
+    assert_false(Watch.active)
+end)
+
+test("watch fail-safe: a throw while the reservation and the home override run changes none of their writes",
+    function()
+    -- The reservation scenario: C would outscore B but is on vanilla's ignored list.
+    local c = make_locker("Locker C", CABINET_TAGS)
+    c.restricted = true
+    local w = reserved_world({ c })
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    local broken = setmetatable({}, { __index = function(_, key) error("ownership broke: " .. tostring(key)) end })
+    w.AS.Ownership = broken -- the watch's view only; home lockers keep their own
+    local writes, values = run_before(w, w.spare, clr_enumerable({ c }))
+    assert_list(writes, { "suitableContainer", "ReturnValue", "PreventExecution" })
+    assert_eq(values.suitableContainer, w.b)
+    assert_true(values.ReturnValue)
+    assert_true(values.PreventExecution)
+    assert_eq(values.itemIndex, 0)
+    assert_false(HomeLocker.reserve_off)
+    assert_eq(w.AS.patches["HomeLockerReserve"], "on")
+    assert_contains(w.AS.patches["Watch"], "ownership broke")
+    assert_false(Watch.active)
+
+    w.AS.Ownership = Ownership
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    w.AS.Ownership = broken
+    local chain = run_chain(w, w.mechanic_suit, nil, w.b)
+    assert_eq(chain.slot, w.a, "the home override still wins")
+    assert_true(chain.result)
+    assert_list(chain.after, { "suitableContainer", "ReturnValue" })
+    assert_eq(w.AS.patches["HomeLockerContainer"], "on")
+    assert_false(HomeLocker.disabled)
+    assert_contains(w.AS.patches["Watch"], "ownership broke")
+    assert_false(Watch.active)
+    w.AS.Ownership = Ownership
+end)
+
+test("init.lua loads the watch and installs it on the server", function()
+    _G.SERVER = true
+    _G.CLIENT = false
+    _G.Game = { SaveFolder = "C:/Saves", IsSingleplayer = false, AddCommand = function() end }
+    _G.File = { Exists = function() return false end, Write = function() end }
+    _G.json = { serialize = function() return "{}" end }
+    _G.Hook = make_hook()
+    _G.LuaUserData = { RegisterType = function() return {} end, MakeFieldAccessible = function() end }
+    _G.Descriptors = { ["Barotrauma.AIObjectiveGetItem"] = {} }
+    _G.Networking = { Receive = function() end }
+    local real_print = print
+    _G.print = function() end
+    local ok, err = pcall(function() assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT) end)
+    _G.print = real_print
+    assert_true(ok, tostring(err))
+    local AS = _G.AssignedSuits
+    assert_eq(AS.patches["Watch"], "on")
+    assert_eq(AS.patches["SuitUpIndoorOff"], "on")
+    assert_true(AS.Config.dismissIndoorSuits, "a new config: on")
+    assert_true(hook_by_id(_G.Hook, "AssignedSuits.WatchSample") ~= nil)
+    assert_true(AS.log_once_unwatched ~= nil, "log_once records while watching")
+end)
+
+-- Tests: K. the Mod Settings page (the two keys and the indoor-suits checkbox) -------------------------------------
+
+-- A LuaCs SettingControl. IsHit and GetStringValue are called with a colon, so they get the setting as self.
+local function key_setting(name)
+    local setting = { name = name, hit = false, polls = 0, throws = nil, no_name = false }
+    function setting:IsHit()
+        self.polls = self.polls + 1
+        if self.throws ~= nil then error(self.throws, 0) end
+        return self.hit
+    end
+    function setting:GetStringValue()
+        if self.no_name then error("no member GetStringValue", 0) end
+        return self.name
+    end
+    return setting
+end
+
+-- The page as LuaCs serves it: the package among the enabled ones (found by name), the kind tables LuaCs puts in
+-- the globals, and ConfigService.TryGetConfig(kind, package, name) returning found, setting.
+local function stub_settings_page()
+    local package = { Name = "Assigned Suits" }
+    local page = {
+        settings = {
+            PickerKey = key_setting("F6"),
+            SuitUpKey = key_setting("F9"),
+            DismissIndoorSuits = { Value = true },
+        },
+        lookups = {},
+    }
+    _G.SettingControl = { kind = "control" }
+    _G.SettingBase = { Boolean = { kind = "bool" } }
+    local kinds = { PickerKey = _G.SettingControl, SuitUpKey = _G.SettingControl,
+        DismissIndoorSuits = _G.SettingBase.Boolean }
+    _G.ContentPackageManager = { EnabledPackages = { All = { { Name = "LuaCsForBarotrauma" }, package } } }
+    _G.ConfigService = {
+        TryGetConfig = function(kind, pkg, name)
+            page.lookups[#page.lookups + 1] = name
+            local setting = page.settings[name]
+            if pkg ~= package or setting == nil or kind ~= kinds[name] then return false, nil end
+            return true, setting
+        end,
+    }
+    return page
+end
+
+-- PlayerInput for the JSON keys: `hit` is the key hit this frame, `held` the keys held down.
+local function stub_json_input(hit, held)
+    held = held or {}
+    _G.Keys = setmetatable({}, { __index = function(_, key) return key end })
+    _G.PlayerInput = {
+        KeyHit = function(key) return key == hit end,
+        KeyDown = function(key) return held[key] == true end,
+    }
+end
+
+local function install_ui(AS)
+    _G.CLIENT = true
+    _G.Hook = make_hook()
+    _G.LuaUserData = { RegisterType = function() end, CreateStatic = function() return function() return {} end end }
+    UI.install(AS)
+    return _G.Hook
+end
+
+local function fallback_line(why, hotkey)
+    return "key settings unavailable (" .. why .. "); using hotkey=" .. (hotkey or "F7")
+        .. ", suitUpHotkey=F8 from AssignedSuits.json"
+end
+
+test("key settings: both keys and the checkbox read once at install by package name; the think hook polls the keys",
+    function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    stub_json_input("F7") -- the JSON picker key is hit every frame: it does nothing while the page is in force
+    local hook = install_ui(AS)
+    assert_list(page.lookups, { "PickerKey", "SuitUpKey", "DismissIndoorSuits" })
+    assert_eq(AS.patches["KeySettings"], "on")
+    assert_eq(#AS.logs, 0, "no fallback line")
+    assert_eq(page.settings.PickerKey.polls, 1, "probed once at install")
+    assert_eq(page.settings.SuitUpKey.polls, 1, "probed once at install")
+    local requests, notes = 0, {}
+    AS.SuitUp = { request = function() requests = requests + 1 return "suiting up" end }
+    _G.Game.RoundStarted = true
+    _G.GUI = { KeyboardDispatcher = {}, AddMessage = function(text) notes[#notes + 1] = text end }
+    _G.Color = function() return {} end
+    local think = hook_by_id(hook, "AssignedSuits.UIThink")
+    think()
+    assert_eq(requests, 0, "the JSON key does nothing while the page is in force")
+    assert_eq(#notes, 0)
+    page.settings.SuitUpKey.hit = true
+    think()
+    assert_eq(requests, 1, "the page's suit-up key")
+    assert_eq(notes[1], "suiting up")
+    page.settings.SuitUpKey.hit = false
+    page.settings.PickerKey.hit = true
+    think()
+    assert_eq(requests, 1)
+    assert_eq(notes[2], "Hover a diving suit slot, focus a suit, or wear one to assign it.", "the picker path")
+    assert_eq(page.settings.PickerKey.polls, 4, "the probe, then once per frame")
+end)
+
+test("key settings: no press while typing in chat or with an input-blocking menu open", function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    local hook = install_ui(AS)
+    local requests = 0
+    AS.SuitUp = { request = function() requests = requests + 1 end }
+    _G.Game.RoundStarted = true
+    page.settings.SuitUpKey.hit = true
+    local think = hook_by_id(hook, "AssignedSuits.UIThink")
+    _G.GUI = { KeyboardDispatcher = { Subscriber = {} } }
+    think()
+    assert_eq(requests, 0, "typing in chat")
+    _G.GUI = { KeyboardDispatcher = {}, InputBlockingMenuOpen = true }
+    think()
+    assert_eq(requests, 0, "an input-blocking menu")
+    _G.GUI.InputBlockingMenuOpen = false
+    think()
+    assert_eq(requests, 1, "the same press with nothing blocking")
+end)
+
+test("key settings fallback: each cause gives one log line, KeySettings=OFF and the JSON keys, modifiers included",
+    function()
+    local cases = {
+        { why = "no ConfigService in this LuaCs", setup = function() _G.ConfigService = nil end },
+        { why = "package Assigned Suits not found",
+            setup = function() _G.ContentPackageManager.EnabledPackages.All = { { Name = "Other" } } end },
+        { why = "setting SuitUpKey not found", setup = function(page) page.settings.SuitUpKey = nil end },
+        { why = "boom", setup = function(page) page.settings.PickerKey.throws = "boom\nstack line" end },
+    }
+    for _, case in ipairs(cases) do
+        UI.settings = nil
+        local AS = make_env({}, {})
+        AS.Config.hotkey = "Ctrl+U"
+        local page = stub_settings_page()
+        case.setup(page)
+        install_ui(AS)
+        assert_list(AS.logs, { fallback_line(case.why, "Ctrl+U") }, case.why)
+        assert_eq(AS.patches["KeySettings"], "OFF: " .. case.why)
+        assert_nil(UI.settings, case.why)
+        stub_json_input("U", { LeftControl = true })
+        assert_true(UI.is_key_pressed(AS, "picker", false), case.why .. ": Ctrl+U")
+        assert_false(UI.is_key_pressed(AS, "picker", true), case.why .. ": not while typing")
+        stub_json_input("U")
+        assert_false(UI.is_key_pressed(AS, "picker", false), case.why .. ": U without Ctrl")
+        stub_json_input("F8")
+        assert_true(UI.is_key_pressed(AS, "suit_up", false), case.why .. ": F8")
+        assert_eq(#AS.logs, 1, case.why .. ": still one line")
+    end
+end)
+
+test("key settings: a throw from IsHit at run time switches to the JSON keys once, never per frame", function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    install_ui(AS)
+    assert_eq(AS.patches["KeySettings"], "on")
+    page.settings.PickerKey.throws = "input gone"
+    stub_json_input("F7")
+    assert_true(UI.is_key_pressed(AS, "picker", false), "frame 1: the JSON key answers at once")
+    assert_list(AS.logs, { fallback_line("IsHit failed: input gone") })
+    assert_eq(AS.patches["KeySettings"], "OFF: IsHit failed: input gone")
+    local polls = page.settings.PickerKey.polls
+    assert_true(UI.is_key_pressed(AS, "picker", false), "frame 2: the JSON key")
+    assert_false(UI.is_key_pressed(AS, "suit_up", false), "F8 is not hit")
+    stub_json_input("F8")
+    assert_true(UI.is_key_pressed(AS, "suit_up", false), "the JSON suit-up key")
+    assert_eq(page.settings.PickerKey.polls, polls, "the page's key is not polled again")
+    assert_eq(page.settings.SuitUpKey.polls, 1, "nor the other one")
+    assert_eq(#AS.logs, 1, "one line, not one per frame")
+end)
+
+test("hotkey and suithotkey: with the page in force they change nothing; in the fallback they save as before",
+    function()
+    local AS = make_env({}, {})
+    local saves = 0
+    AS.save_config = function() saves = saves + 1 end
+    stub_settings_page()
+    install_ui(AS)
+    AS.logs = {}
+    Commands.console({ "hotkey", "F5" }, AS)
+    Commands.console({ "suithotkey", "F6" }, AS)
+    Commands.console({ "hotkey" }, AS)
+    for i = 1, 3 do
+        assert_eq(AS.logs[i], "Change the keys in Settings > Mod Settings > Assigned Suits.")
+    end
+    assert_eq(AS.Config.hotkey, "F7")
+    assert_eq(AS.Config.suitUpHotkey, "F8")
+    assert_eq(saves, 0)
+    UI.use_json_keys(AS, "test")
+    AS.logs = {}
+    Commands.console({ "hotkey", "F5" }, AS)
+    Commands.console({ "suithotkey", "Ctrl+F6" }, AS)
+    assert_eq(AS.Config.hotkey, "F5")
+    assert_eq(AS.Config.suitUpHotkey, "Ctrl+F6")
+    assert_eq(saves, 2)
+    assert_list(AS.logs, { "Hotkey set to F5 and saved.", "Suit-up hotkey set to Ctrl+F6 and saved." })
+    local described = 0
+    for _, entry in ipairs(Commands.DESCRIPTIONS) do
+        if entry[1] == "hotkey <key>" or entry[1] == "suithotkey <key>" then
+            assert_contains(entry[2], "(older LuaCs only; otherwise use Mod Settings)")
+            described = described + 1
+        end
+    end
+    assert_eq(described, 2)
+    assert_contains(Commands.USAGE, "hotkey <key> | suithotkey <key>")
+end)
+
+test("status line: the keys in use, from the page (words when unreadable) or from the JSON", function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    install_ui(AS)
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(AS.logs[1], "v0.1.0 | hotkey=F6 | suitUpHotkey=F9 | ")
+    assert_true(has_line(AS.logs, "KeySettings=on"))
+    page.settings.PickerKey.no_name = true
+    page.settings.SuitUpKey.name = 42
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(AS.logs[1], " | hotkey=the picker key | suitUpHotkey=the suit-up key | ")
+    UI.use_json_keys(AS, "test")
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(AS.logs[1], " | hotkey=F7 | suitUpHotkey=F8 | ")
+    assert_true(has_line(AS.logs, "KeySettings=OFF: test"))
+end)
+
+-- Runs init.lua as a singleplayer client, or as a dedicated server. Returns the mod table and the printed lines.
+local function run_init(is_server)
+    _G.SERVER = is_server
+    _G.CLIENT = not is_server
+    _G.Game = { SaveFolder = "C:/Saves", IsSingleplayer = not is_server, AddCommand = function() end }
+    _G.File = { Exists = function() return false end, Write = function() end }
+    _G.json = { serialize = function() return "{}" end }
+    _G.Hook = make_hook()
+    _G.LuaUserData = { RegisterType = function() return {} end, MakeFieldAccessible = function() end,
+        CreateStatic = function() return function() return {} end end }
+    _G.Descriptors = { ["Barotrauma.AIObjectiveGetItem"] = {} }
+    _G.Networking = { Receive = function() end }
+    local printed = {}
+    local real_print = print
+    _G.print = function(line) printed[#printed + 1] = tostring(line) end
+    local ok, err = pcall(function() assert(loadfile(ROOT .. "/Lua/Autorun/init.lua"))(ROOT) end)
+    _G.print = real_print
+    assert_true(ok, tostring(err))
+    return _G.AssignedSuits, printed
+end
+
+test("load line: the page's keys in singleplayer, the JSON keys without it; a dedicated server reads no settings",
+    function()
+    stub_settings_page()
+    local AS, printed = run_init(false)
+    assert_eq(AS.patches["KeySettings"], "on")
+    assert_true(has_line(printed, "loaded (v1.0.0, singleplayer). Type assignedsuits in console or press F6; F9 suits"
+        .. " up the bots."), table.concat(printed, " / "))
+
+    _G.ConfigService = nil
+    AS, printed = run_init(false)
+    assert_eq(AS.patches["KeySettings"], "OFF: no ConfigService in this LuaCs")
+    assert_true(has_line(printed, fallback_line("no ConfigService in this LuaCs")))
+    assert_true(has_line(printed, "or press F7; F8 suits up the bots."), table.concat(printed, " / "))
+
+    stub_settings_page()
+    _G.ConfigService = { TryGetConfig = function() error("a dedicated server must not read the settings") end }
+    _G.ContentPackageManager = nil
+    AS, printed = run_init(true)
+    assert_nil(AS.UI, "no UI on a dedicated server")
+    assert_nil(AS.patches["KeySettings"])
+    assert_true(has_line(printed, "loaded (v1.0.0, server). Type assignedsuits in console or press F7; F8 suits up"),
+        table.concat(printed, " / "))
+    assert_false(has_line(printed, "key settings"))
+    assert_false(has_line(printed, "error"), table.concat(printed, " / "))
+    assert_true(SuitUp.indoor_enabled(AS), "a dedicated server: the JSON decides")
+end)
+
+test("indoor suits checkbox: decides each dismiss in singleplayer; a change between two dismisses counts", function()
+    local w = report_world({ singleplayer = true })
+    make_safe(w)
+    local page = stub_settings_page()
+    UI.settings = UI.load_settings(w.AS)
+    w.AS.Config.dismissIndoorSuits = true
+    page.settings.DismissIndoorSuits.Value = false
+    w.run_to(1)
+    SuitUp.toggle(w.AS)
+    w.run_to(10)
+    local text = SuitUp.toggle(w.AS)
+    assert_nil(string.find(text, "indoor", 1, true), "checkbox off beats the JSON's true: " .. text)
+    assert_eq(SuitUp.indoor_pending(), 0)
+    page.settings.DismissIndoorSuits.Value = true
+    w.AS.Config.dismissIndoorSuits = false
+    SuitUp.toggle(w.AS)
+    text = SuitUp.toggle(w.AS)
+    assert_contains(text, "; 2 indoor suits will come off.", "checkbox on since the last dismiss")
+    assert_eq(SuitUp.indoor_pending(), 2)
+    w.AS.logs = {}
+    Commands.console({ "status" }, w.AS)
+    assert_contains(w.AS.logs[1], " | dismissIndoorSuits=true", "the status shows the checkbox")
+    local saves = 0
+    w.AS.save_config = function() saves = saves + 1 end
+    Commands.console({ "indoorsuits", "on" }, w.AS)
+    Commands.console({ "indoorsuits" }, w.AS)
+    assert_eq(w.AS.logs[#w.AS.logs - 1], "Change this in Settings > Mod Settings > Assigned Suits.")
+    assert_eq(w.AS.logs[#w.AS.logs], "Change this in Settings > Mod Settings > Assigned Suits.")
+    assert_false(w.AS.Config.dismissIndoorSuits, "the JSON is not written")
+    assert_eq(saves, 0)
+end)
+
+test("indoor suits checkbox fallback: older LuaCs, multiplayer, a dedicated server or a failed read use the JSON",
+    function()
+    local AS = make_env({}, {})
+    local page = stub_settings_page()
+    _G.Game.IsSingleplayer = true
+    UI.settings = UI.load_settings(AS)
+    page.settings.DismissIndoorSuits.Value = false
+    AS.Config.dismissIndoorSuits = true
+    assert_false(SuitUp.indoor_enabled(AS), "singleplayer with the page: the checkbox")
+    UI.settings = nil
+    assert_true(SuitUp.indoor_enabled(AS), "no page (older LuaCs, or the fallback): the JSON")
+    AS.Config.dismissIndoorSuits = false
+    assert_false(SuitUp.indoor_enabled(AS), "no page: the JSON's false")
+    AS.Config.dismissIndoorSuits = true
+    UI.settings = UI.load_settings(AS)
+    _G.Game.IsSingleplayer = false
+    assert_true(SuitUp.indoor_enabled(AS), "multiplayer: the server's JSON")
+    _G.Game.IsSingleplayer = true
+    AS.UI = nil
+    assert_true(SuitUp.indoor_enabled(AS), "a dedicated server (no UI): the JSON")
+    AS.UI = UI
+    UI.settings.indoor = setmetatable({}, { __index = function() error("setting disposed", 0) end })
+    assert_true(SuitUp.indoor_enabled(AS), "a failed read: the JSON")
+    assert_eq(AS.once[1], "DismissIndoorSuits setting: setting disposed")
+    UI.settings.indoor = { Value = "yes" }
+    assert_true(SuitUp.indoor_enabled(AS), "not a boolean: the JSON")
+    -- Where the checkbox does not decide, the command writes the JSON as before.
+    _G.Game.IsSingleplayer = false
+    UI.settings.indoor = { Value = false }
+    local saves = 0
+    AS.save_config = function() saves = saves + 1 end
+    Commands.console({ "indoorsuits", "off" }, AS)
+    assert_false(AS.Config.dismissIndoorSuits)
+    assert_eq(saves, 1)
+    assert_eq(AS.logs[#AS.logs], "dismissIndoorSuits = false (saved). In multiplayer the server's config decides.")
+    UI.settings = nil
+    _G.Game.IsSingleplayer = true
+    Commands.console({ "indoorsuits", "on" }, AS)
+    assert_true(AS.Config.dismissIndoorSuits)
+    assert_eq(saves, 2)
+end)
+
+-- Tests: J. suit and locker indexes ------------------------------------------------------------------------------
+
+-- A C# List as the game hands it over: a readable Count, and a walk by index. stats.walks counts each full read (each
+-- # of it); stats.count_reads counts reads of Count, and stats.no_count makes them throw. values may change between
+-- reads.
+local function counted_list(values)
+    local stats = { walks = 0, count_reads = 0, no_count = false }
+    local list = setmetatable({}, {
+        __index = function(_, key)
+            if key == "Count" then
+                stats.count_reads = stats.count_reads + 1
+                if stats.no_count then error("cannot access field Count") end
+                return #values
+            end
+            return values[key]
+        end,
+        __len = function()
+            stats.walks = stats.walks + 1
+            return #values
+        end,
+    })
+    return list, stats
+end
+
+-- Suit lockers A and B on the main sub, each the home of an assigned suit that sits in it; a crate (no suit locker),
+-- a loose spare suit and a toolbox. Item.ItemList and Item.ContainerItems are counted lists; both index clocks and the
+-- reservation cache run on w.now. w.walks() returns the item and container walks since its last call.
+-- w.passes counts the per-item reads: items (one per suit-index classification pass, from the toolbox's first HasTag
+-- call) and crate (each read of the crate's tags, which no lookup over the locker index makes).
+-- opts.no_count: both lists throw on Count from the start.
+local function indexed_world(opts)
+    opts = opts or {}
+    local AS = make_env({}, {})
+    AS.Config.homeLockers = true
+    _G.Hook = make_hook()
+    HomeLocker.install(AS, true)
+    local w = { AS = AS, hook = _G.Hook, now = 0, bot = home_bot() }
+    HomeLocker.clock = function() return w.now end
+    Ownership.clock = function() return w.now end
+    w.a, w.b = make_locker("Locker A"), make_locker("Locker B")
+    w.a.ID, w.b.ID = 9001, 9002
+    w.crate = make_locker("Crate", CABINET_TAGS)
+    w.containers = { w.crate, w.a, w.b }
+    _G.Item.ContainerItems, w.container_stats = counted_list(w.containers)
+    w.one, w.two, w.spare = home_suit("one", BOT_NAME), home_suit("two", OTHER_NAME), home_suit("spare")
+    w.toolbox = make_item({ name = "Toolbox", tags = "mechanical" })
+    w.items = { w.toolbox, w.one, w.two, w.spare, w.crate, w.a, w.b }
+    _G.Item.ItemList, w.item_stats = counted_list(w.items)
+    w.item_stats.no_count, w.container_stats.no_count = opts.no_count == true, opts.no_count == true
+    w.passes = { items = 0, crate = 0 }
+    local has_tag, get_tags = w.toolbox.HasTag, w.crate.GetTags
+    w.toolbox.HasTag = function(t)
+        if t == "deepdiving" then w.passes.items = w.passes.items + 1 end
+        return has_tag(t)
+    end
+    w.crate.GetTags = function()
+        w.passes.crate = w.passes.crate + 1
+        return get_tags()
+    end
+    HomeLocker.set_home(w.one, w.a)
+    HomeLocker.set_home(w.two, w.b)
+    place(w.one, w.a)
+    place(w.two, w.b)
+    local seen = { items = 0, containers = 0 }
+    w.walks = function()
+        local items = w.item_stats.walks - seen.items
+        local containers = w.container_stats.walks - seen.containers
+        seen.items, seen.containers = w.item_stats.walks, w.container_stats.walks
+        return items, containers
+    end
+    w.walks()
+    w.passes.items, w.passes.crate = 0, 0
+    w.homes = function() return table.concat(HomeLocker.report(), "\n") end
+    -- One reservation rebuild: a FindSuitableContainer call once the one-second cache has run out.
+    w.reserve = function()
+        w.now = w.now + HomeLocker.RESERVE_CACHE_SECONDS
+        w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, (find_ptable(w.bot, w.spare, nil, nil)))
+    end
+    return w
+end
+
+local function suit_names()
+    local names = {}
+    for _, row in ipairs(Ownership.collect_suits()) do names[#names + 1] = row.name end
+    table.sort(names)
+    return table.concat(names, ",")
+end
+
+test("indexes: several tidies, homes reports and reservation rebuilds read each item list once", function()
+    local w = indexed_world()
+    local first = w.homes()
+    assert_contains(first, "home of: one -> " .. BOT_NAME)
+    assert_contains(first, "No mix-ups found.")
+    for _ = 1, 3 do
+        assert_eq(w.homes(), first, "the same report")
+        assert_list(HomeLocker.tidy(), { "Nothing to tidy: every suit in a locker is where it belongs." })
+    end
+    for _ = 1, 20 do w.reserve() end
+    local items, containers = w.walks()
+    assert_eq(items, 1, "Item.ItemList walked once")
+    assert_eq(containers, 1, "Item.ContainerItems walked once")
+    assert_eq(w.passes.items, 1)
+    assert_eq(w.passes.crate, 1)
+    assert_eq(Ownership.suit_count_mode(), "Count")
+end)
+
+test("indexes: with Count throwing, the length of one read decides; Count is tried once and items read once per change",
+    function()
+    local w = indexed_world({ no_count = true })
+    local first = w.homes()
+    assert_contains(first, "home of: one -> " .. BOT_NAME)
+    for _ = 1, 3 do
+        assert_eq(w.homes(), first, "the same report")
+        assert_list(HomeLocker.tidy(), { "Nothing to tidy: every suit in a locker is where it belongs." })
+    end
+    for _ = 1, 20 do w.reserve() end
+    assert_eq(Ownership.suit_count_mode(), "enumeration")
+    assert_eq(w.item_stats.count_reads, 1, "a failing Count is not tried again")
+    assert_eq(w.container_stats.count_reads, 1)
+    assert_eq(w.passes.items, 1, "the items are classified once")
+    assert_eq(w.passes.crate, 1, "the containers are classified once")
+    local items, containers = w.walks()
+    assert_eq(items, 27, "one length read per use: 7 surveys, 20 rebuilds")
+    assert_eq(containers, 27)
+    -- With the once-a-second check on, uses inside that second read neither list again; a change shows up after it.
+    Ownership.ENUMERATION_CHECK_SECONDS = 1
+    for _ = 1, 50 do w.homes() end
+    local items_now, containers_now = w.walks()
+    assert_true(items_now <= items + 1, "at most one more item read inside the second: " .. items_now)
+    assert_true(containers_now <= containers + 1, "at most one more container read: " .. containers_now)
+    w.now = w.now + 1
+    w.homes()
+    local items_later = w.walks()
+    assert_eq(items_later, items_now + 1, "read again once the second has passed")
+    Ownership.ENUMERATION_CHECK_SECONDS = 0
+    w.items[#w.items + 1] = home_suit("new")
+    assert_eq(suit_names(), "new,one,spare,two", "a longer list: rebuilt")
+    assert_eq(w.passes.items, 2)
+    assert_eq(w.passes.crate, 1, "the containers did not change")
+    local cabinet = make_locker("Cabinet", CABINET_TAGS)
+    w.containers[#w.containers + 1] = cabinet
+    w.homes()
+    assert_eq(w.passes.crate, 2, "a longer container list: rebuilt")
+    assert_eq(w.passes.items, 2)
+    assert_eq(w.item_stats.count_reads, 1)
+end)
+
+test("suit index: a new suit is seen at once, a removed one drops out at once, owner and home are read fresh",
+    function()
+    local w = indexed_world()
+    assert_eq(suit_names(), "one,spare,two")
+    w.items[#w.items + 1] = home_suit("new", "Newcomer")
+    assert_contains(w.homes(), "No home yet: new -> Newcomer", "the count changed: seen at once")
+    assert_eq(suit_names(), "new,one,spare,two")
+    assert_eq(w.walks(), 2)
+    w.two.Removed = true
+    assert_eq(suit_names(), "new,one,spare")
+    assert_nil(string.find(w.homes(), "two ->", 1, true), "a removed suit drops out at once")
+    w.two.Removed = false
+    Ownership.set_suit_owner(w.one, "Someone Else")
+    assert_contains(w.homes(), "home of: one -> Someone Else", "the owner is read fresh")
+    HomeLocker.set_home(w.one, w.b)
+    assert_contains(w.homes(), "holds now: one -> Someone Else  <-- its home is Locker 2", "the home is read fresh")
+    assert_eq(w.walks(), 0, "none of these read Item.ItemList again")
+end)
+
+test("indexes: rebuilt after SUIT_INDEX_SECONDS and LOCKER_INDEX_SECONDS, or when the clock goes back", function()
+    local w = indexed_world()
+    assert_eq(suit_names(), "one,spare,two")
+    w.homes()
+    w.walks()
+    -- A suit and a suit locker swapped in without either count changing: seen only once the index is old.
+    w.items[4] = home_suit("swapped") -- unassigned: assigning it would drop the index (next test)
+    local c = make_locker("Locker C")
+    c.ID = 9003
+    w.containers[1] = c
+    w.now = Ownership.SUIT_INDEX_SECONDS - 1
+    assert_eq(suit_names(), "one,spare,two", "same count, younger than the limit: the index stands")
+    assert_nil(string.find(w.homes(), "Locker C", 1, true))
+    assert_eq(select(2, w.walks()), 0)
+    w.now = Ownership.SUIT_INDEX_SECONDS
+    assert_eq(Ownership.SUIT_INDEX_SECONDS, 300, "five minutes: the eight tidies after a dismiss rebuild nothing")
+    assert_eq(HomeLocker.LOCKER_INDEX_SECONDS, 300)
+    assert_eq(suit_names(), "one,swapped,two", "at the age limit: rebuilt")
+    assert_contains(w.homes(), "Locker C")
+    local items, containers = w.walks()
+    assert_eq(items, 1)
+    assert_eq(containers, 1)
+    w.now = 0
+    suit_names()
+    w.homes()
+    items, containers = w.walks()
+    assert_eq(items, 1, "the clock went back: rebuilt")
+    assert_eq(containers, 1)
+end)
+
+test("indexes: each invalidation reads its list again; set_home lists a new home at once", function()
+    local w = indexed_world()
+    w.AS.load_config = function() end
+    w.AS.config_path = function() return "C:/Saves/AssignedSuits.json" end
+    w.homes()
+    w.walks()
+    Ownership.invalidate_suit_index()
+    w.homes()
+    assert_list({ w.walks() }, { 1, 0 }, "invalidate_suit_index")
+    HomeLocker.invalidate_locker_index()
+    w.homes()
+    assert_list({ w.walks() }, { 0, 1 }, "invalidate_locker_index")
+    -- The crate is no suit locker, so it is in the locker index only once it carries a suithome tag.
+    assert_nil(string.find(w.homes(), "Crate", 1, true))
+    HomeLocker.set_home(w.spare, w.crate)
+    w.walks()
+    assert_contains(w.homes(), "Crate (Airlock), 1 slot\n   home of: spare -> unassigned", "set_home: listed at once")
+    assert_list({ w.walks() }, { 0, 1 }, "set_home")
+    HomeLocker.clear_homes()
+    w.walks()
+    w.homes()
+    assert_list({ w.walks() }, { 0, 1 }, "clear_homes")
+    Commands.console({ "reload" }, w.AS)
+    assert_eq(w.AS.logs[#w.AS.logs], "Reloaded config from C:/Saves/AssignedSuits.json")
+    w.homes()
+    assert_list({ w.walks() }, { 1, 1 }, "assignedsuits reload")
+end)
+
+test("suit index: HasTag is the prefilter; an item it can't be read for gets the full check", function()
+    local w = indexed_world()
+    local odd = home_suit("odd", "Odd Owner")
+    odd.HasTag = function() error("HasTag failed") end
+    local bin = make_item({ name = "bin", tags = "mechanical" })
+    bin.HasTag = function() error("HasTag failed") end
+    local mask = make_item({ name = "mask", tags = MASK_TAGS })
+    local hidden = home_suit("hidden", "Hidden")
+    hidden.HasTag = function() return false end -- HasTag says no suit tag: never checked further
+    local half = home_suit("half", "Half")
+    half.HasTag = function(t)
+        if t == "deepdiving" then return false end
+        error("HasTag failed")
+    end
+    for _, item in ipairs({ odd, bin, mask, hidden, half }) do w.items[#w.items + 1] = item end
+    local checked = {}
+    local full_check = Ownership.is_diving_suit
+    Ownership.is_diving_suit = function(item)
+        checked[#checked + 1] = item.Name
+        return full_check(item)
+    end
+    local ok, names = pcall(suit_names)
+    Ownership.is_diving_suit = full_check
+    assert_true(ok, tostring(names))
+    assert_eq(names, "half,odd,one,spare,two")
+    table.sort(checked)
+    assert_list(checked, { "bin", "half", "mask", "odd", "one", "spare", "two" },
+        "the full check runs only on a HasTag hit or a failed read")
+end)
+
+test("perf: the index rebuilds and cached reads, then the survey and reservation rebuild with warm indexes", function()
+    local w = indexed_world()
+    local before = w.homes()
+    Commands.console({ "perf" }, w.AS)
+    local labels = {}
+    for _, line in ipairs(w.AS.logs) do labels[#labels + 1] = string.match(line, "^(.-): [%d.]+ ms$") end
+    assert_list(labels, {
+        "Suit list (reads every item)", "Suit list, cached", "Locker list (reads every container)",
+        "Locker list, cached", "Locker and suit survey (each tidy, each homes report, each indoor suit put away)",
+        "Home reservation rebuild (at most once a second while bots put things away)",
+        "Home lookup for an assigned suit (each container search by a bot holding one)",
+    })
+    assert_eq(w.AS.logs[1], "Items: 7, containers: 3, diving suits: 3, suit lockers listed: 2. Average of 5 runs.")
+    assert_eq(w.AS.logs[#w.AS.logs - 1], "Item count read: Count, container count read: Count.")
+    assert_eq(w.homes(), before, "perf changes nothing")
+    assert_eq(suit_names(), "one,spare,two")
+    w = indexed_world({ no_count = true })
+    Commands.console({ "perf" }, w.AS)
+    assert_eq(w.AS.logs[#w.AS.logs - 1], "Item count read: by enumeration, container count read: by enumeration.")
+    assert_eq(suit_names(), "one,spare,two")
+    w = indexed_world()
+    Ownership.clear_suit_owner(w.one)
+    Ownership.clear_suit_owner(w.two)
+    Commands.console({ "perf" }, w.AS)
+    assert_true(has_line(w.AS.logs, "Home lookup for an assigned suit: no assigned suit with a home."))
+end)
+
+test("suit index: assigning a suit the index lacks drops it, so the suit is listed at once", function()
+    local w = indexed_world()
+    assert_eq(suit_names(), "one,spare,two")
+    w.walks()
+    local swapped = home_suit("swapped")
+    w.items[4] = swapped -- same count: the index still has the spare
+    assert_eq(suit_names(), "one,spare,two")
+    assert_true((Net.assign_suit(swapped, BOT_NAME, w.AS)), "assigned through the mod's assign path")
+    assert_eq(suit_names(), "one,swapped,two", "listed at once")
+    assert_eq(w.walks(), 1)
+    assert_true((Net.assign_suit(w.two, BOT_NAME, w.AS)), "a suit already in the index")
+    assert_true((Ownership.set_suit_owner(w.two, BOT_NAME)), "already its owner")
+    suit_names()
+    assert_eq(w.walks(), 0, "an assign of a suit the index has drops nothing")
+end)
+
+-- The home lookup before the locker index: every container in order, read with get_all_tags.
+local function find_home_by_scan(suit)
+    local token = HomeLocker.get_token(suit)
+    if token == nil then return nil end
+    local home_tag = HomeLocker.LOCKER_PREFIX .. token
+    for _, container in ipairs(Ownership.to_array(_G.Item.ContainerItems)) do
+        for _, t in ipairs(Ownership.get_all_tags(container)) do
+            if string.lower(t) == home_tag then return container end
+        end
+    end
+    return nil
+end
+
+test("find_home: searches only the locker index, a non-locker home included, and never reads another container",
+    function()
+    local w = indexed_world()
+    assert_eq(HomeLocker.find_home(w.one), w.a)
+    w.walks()
+    w.passes.crate = 0
+    for _ = 1, 50 do
+        assert_eq(HomeLocker.find_home(w.one), w.a)
+        assert_eq(HomeLocker.find_home(w.two), w.b)
+    end
+    assert_list({ w.walks() }, { 0, 0 }, "warm index: no list read")
+    assert_eq(w.passes.crate, 0, "the crate (first in Item.ContainerItems, no candidate) is never read")
+    HomeLocker.set_home(w.spare, w.crate) -- a legacy home on a container that is no suit locker
+    assert_eq(HomeLocker.find_home(w.spare), w.crate, "the non-locker home is found")
+    assert_eq(HomeLocker.find_home(w.one), w.a)
+    w.containers[#w.containers + 1] = make_locker("Cabinet", CABINET_TAGS)
+    local cabinet = w.containers[#w.containers]
+    local cabinet_tags = cabinet.GetTags
+    local cabinet_reads = 0
+    cabinet.GetTags = function()
+        cabinet_reads = cabinet_reads + 1
+        return cabinet_tags()
+    end
+    w.now = w.now + 1
+    assert_eq(HomeLocker.find_home(w.two), w.b)
+    assert_eq(cabinet_reads, 1, "read once, by the rebuild (is_locker), not by the lookup")
+    for _ = 1, 10 do HomeLocker.find_home(w.two) end
+    assert_eq(cabinet_reads, 1, "a container outside the candidates is never read by find_home")
+    assert_nil(HomeLocker.find_home(w.toolbox))
+end)
+
+test("find_home: the same home as the full scan for every suit in the report world, a non-locker home included",
+    function()
+    local w = report_world()
+    local containers = Ownership.to_array(_G.Item.ContainerItems)
+    local cabinet = make_locker("Old Cabinet", CABINET_TAGS)
+    containers[#containers + 1] = cabinet
+    clr_property(_G.Item, "ContainerItems", function() return containers end)
+    local legacy = home_suit("Legacy Suit", "Reed Baumgardner")
+    HomeLocker.set_home(legacy, cabinet)
+    local suits = { legacy, home_suit("No Home", "Aunt Doris") }
+    for _, suit in pairs(w.suits) do suits[#suits + 1] = suit end
+    local found = 0
+    for _, suit in ipairs(suits) do
+        local expected = find_home_by_scan(suit)
+        assert_eq(HomeLocker.find_home(suit), expected, suit.Name)
+        if expected ~= nil then found = found + 1 end
+    end
+    assert_eq(found, 12, "11 homes in lockers and the cabinet")
+    assert_eq(HomeLocker.find_home(legacy), cabinet)
+    assert_false(HomeLocker.is_locker(cabinet))
+end)
+
+test("indexes: a round start or end drops both, so a new round's list of the same length is read", function()
+    local AS = run_init(false)
+    assert_true(hook_by_id(_G.Hook, "AssignedSuits.IndexRoundStart") ~= nil)
+    AS.Ownership.clock = function() return 0 end
+    AS.HomeLocker.clock = function() return 0 end
+    local item_stats, container_stats
+    _G.Item = {}
+    _G.Item.ItemList, item_stats = counted_list({ make_suit("old round") })
+    _G.Item.ContainerItems, container_stats = counted_list({ make_locker("Old") })
+    local function names()
+        local out = {}
+        for _, row in ipairs(AS.Ownership.collect_suits()) do out[#out + 1] = row.name end
+        return table.concat(out, ",")
+    end
+    assert_eq(names(), "old round")
+    assert_eq(item_stats.walks, 1)
+    AS.HomeLocker.report()
+    local current = "old round"
+    for _, event in ipairs({ "IndexRoundStart", "IndexRoundEnd" }) do
+        local old_container_walks = container_stats.walks
+        _G.Item.ItemList, item_stats = counted_list({ make_suit(event) })
+        assert_eq(names(), current, "control: same count, so without the hook the old index stands")
+        AS.HomeLocker.report()
+        assert_eq(container_stats.walks, old_container_walks, "control: the locker index stands")
+        hook_by_id(_G.Hook, "AssignedSuits." .. event)()
+        assert_eq(names(), event, event .. ": the new round's suit")
+        assert_eq(item_stats.walks, 1)
+        AS.HomeLocker.report()
+        assert_eq(container_stats.walks, old_container_walks + 1, event .. ": the locker index too")
+        current = event
+    end
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))
