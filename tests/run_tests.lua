@@ -57,6 +57,9 @@ local function reset_globals()
     HomeLocker.clock = REAL_CLOCK
     HomeLocker.invalidate_locker_index()
     Ownership.clock = REAL_OWNERSHIP_CLOCK
+    -- The stub worlds are plain tables (no Count), so they run in enumeration mode; its once-a-second length check
+    -- would hide the in-place edits most tests make. One test turns it back on.
+    Ownership.ENUMERATION_CHECK_SECONDS = 0
     Ownership.invalidate_suit_index()
     Watch.clock = REAL_WATCH_CLOCK
     Watch.MAX_SECONDS, Watch.MAX_EVENTS = WATCH_LIMITS.MAX_SECONDS, WATCH_LIMITS.MAX_EVENTS
@@ -5917,6 +5920,17 @@ test("indexes: with Count throwing, the length of one read decides; Count is tri
     local items, containers = w.walks()
     assert_eq(items, 27, "one length read per use: 7 surveys, 20 rebuilds")
     assert_eq(containers, 27)
+    -- With the once-a-second check on, uses inside that second read neither list again; a change shows up after it.
+    Ownership.ENUMERATION_CHECK_SECONDS = 1
+    for _ = 1, 50 do w.homes() end
+    local items_now, containers_now = w.walks()
+    assert_true(items_now <= items + 1, "at most one more item read inside the second: " .. items_now)
+    assert_true(containers_now <= containers + 1, "at most one more container read: " .. containers_now)
+    w.now = w.now + 1
+    w.homes()
+    local items_later = w.walks()
+    assert_eq(items_later, items_now + 1, "read again once the second has passed")
+    Ownership.ENUMERATION_CHECK_SECONDS = 0
     w.items[#w.items + 1] = home_suit("new")
     assert_eq(suit_names(), "new,one,spare,two", "a longer list: rebuilt")
     assert_eq(w.passes.items, 2)

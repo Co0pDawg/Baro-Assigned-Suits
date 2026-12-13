@@ -586,6 +586,11 @@ end
 -- How many entries `list` (a C# collection or a table) has, and the array of them when they had to be read. `state`
 -- remembers the way that worked: mode "Count" reads list.Count; mode "enumeration" (Count can't be read) reads the
 -- list once into a table with `enumerate` (default to_array), touching no item. Count is not tried again in that mode.
+-- In enumeration mode the list is read at most once every ENUMERATION_CHECK_SECONDS: find_home asks on every
+-- container search, which the game makes every frame, and reading a few thousand entries each frame is the stutter
+-- this index exists to remove. A change in the list is then seen up to that much later.
+Ownership.ENUMERATION_CHECK_SECONDS = 1
+
 function Ownership.list_size(list, state, enumerate)
     if state.mode ~= "enumeration" then
         local count = try_call(function() return list.Count end)
@@ -593,10 +598,16 @@ function Ownership.list_size(list, state, enumerate)
             state.mode = "Count"
             return count, nil
         end
+    elseif state.count ~= nil then
+        local now = Ownership.clock()
+        if now >= state.at and now - state.at < Ownership.ENUMERATION_CHECK_SECONDS then
+            return state.count, nil
+        end
     end
     state.mode = "enumeration"
     local values = (enumerate or Ownership.to_array)(list)
-    return #values, values
+    state.count, state.at = #values, Ownership.clock()
+    return state.count, values
 end
 
 -- The diving suits in Item.ItemList, kept between calls (a modded sub has thousands of items). Rebuilt when there is
