@@ -56,6 +56,38 @@ local function container_items()
     return each(_G.Item.ContainerItems)
 end
 
+-- The containers survey and reserved_homes look at: each one that is a suit locker or carries a suithome tag, in
+-- Item.ContainerItems order, kept between calls. Rebuilt when there is none, when Item.ContainerItems.Count changed,
+-- when LOCKER_INDEX_SECONDS have passed, or after invalidate_locker_index (set_home, clear_homes, round start and
+-- end, assignedsuits reload). An unreadable Count rebuilds it on every call. Callers read the tags fresh.
+HomeLocker.LOCKER_INDEX_SECONDS = 30
+local locker_index = nil
+
+function HomeLocker.invalidate_locker_index()
+    locker_index = nil
+end
+
+local function locker_candidates()
+    local coll = _G.Item ~= nil and _G.Item.ContainerItems or nil
+    local count = ownership().try(function() return coll.Count end)
+    local now = HomeLocker.clock()
+    local cache = locker_index
+    if cache ~= nil and type(count) == "number" and cache.count == count and now >= cache.at
+        and now - cache.at < HomeLocker.LOCKER_INDEX_SECONDS then
+        return cache.containers
+    end
+    local containers = {}
+    for _, container in ipairs(each(coll)) do
+        local tags = ownership().try(function() return container.Tags end)
+        if (type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true))
+            or HomeLocker.is_locker(container) then
+            containers[#containers + 1] = container
+        end
+    end
+    locker_index = { containers = containers, count = count, at = now }
+    return containers
+end
+
 -- Same item: userdata equality, else the session ID (fine for comparing; never stored).
 local function same_item(a, b)
     if a == b then return true end
@@ -119,6 +151,7 @@ function HomeLocker.set_home(suit, locker)
     local token = HomeLocker.ensure_token(suit)
     if token == nil then return false, "could not tag the suit" end
     local home_tag = HomeLocker.LOCKER_PREFIX .. token
+    locker_index = nil -- the suithome tags change below
     for _, container in ipairs(container_items()) do
         if not same_item(container, locker) and has_tag(container, home_tag) then
             ownership().remove_tag(container, home_tag)
@@ -321,12 +354,12 @@ local function home_tokens(container)
     return out
 end
 
--- token -> the suit carrying suithomeid:<token>, for suits that still exist and have an owner (one pass over
--- Item.ItemList, reading each item's Tags string once).
+-- token -> the suit carrying suithomeid:<token>, for suits that still exist and have an owner (one pass over the suit
+-- index, reading each suit's Tags string once; only suits get a suithomeid tag, through set_home).
 local function live_home_suits()
     local suits = {}
     if _G.Item == nil then return suits end
-    for _, item in ipairs(each(_G.Item.ItemList)) do
+    for _, item in ipairs(ownership().suit_index()) do
         local tags = ownership().try(function() return item.Tags end)
         if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.SUIT_PREFIX, 1, true) then
             local token = HomeLocker.get_token(item)
@@ -339,15 +372,15 @@ local function live_home_suits()
 end
 
 -- Every container carrying a suithome tag of a live, assigned suit, with those suits. Rebuilt at most once every
--- RESERVE_CACHE_SECONDS (vanilla calls FindSuitableContainer every frame while it searches); Item.ItemList is read
--- only when some container carries a suithome tag.
+-- RESERVE_CACHE_SECONDS (vanilla calls FindSuitableContainer every frame while it searches), from the locker index;
+-- the suit index is read only when some container carries a suithome tag.
 local function reserved_homes()
     local now = HomeLocker.clock()
     if reserve_cache ~= nil and now - reserve_cache.at < HomeLocker.RESERVE_CACHE_SECONDS then
         return reserve_cache.homes
     end
     local tagged = {}
-    for _, container in ipairs(container_items()) do
+    for _, container in ipairs(locker_candidates()) do
         -- Cheap prefilter on the raw Tags string; the tag list is only split for containers that carry a home tag.
         local tags = ownership().try(function() return container.Tags end)
         if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true) then
@@ -490,7 +523,7 @@ end
 local function survey()
     local own = ownership()
     local found, by_token = {}, {}
-    for _, container in ipairs(container_items()) do
+    for _, container in ipairs(locker_candidates()) do
         if container.Removed ~= true then
             -- Raw Tags prefilter for the suithome tags only (instance tags, as in reserved_homes). The locker tag is
             -- still read with the prefab's tags, which the raw string may not carry.
@@ -593,7 +626,7 @@ function HomeLocker.stow_worn_suit(suit, sub)
         if free_slots(entry.home) > held and put(entry.home, suit) then return entry.home end
     end
     local candidates = {}
-    for _, container in ipairs(container_items()) do
+    for _, container in ipairs(locker_candidates()) do
         if container.Removed ~= true and HomeLocker.is_locker(container) and not contains_item(claimed, container)
             and same_sub(container.Submarine, sub) then
             candidates[#candidates + 1] = container
@@ -607,8 +640,9 @@ function HomeLocker.stow_worn_suit(suit, sub)
 end
 
 -- `assignedsuits perf`: how long the mod's whole-sub scans take here, in milliseconds per run (HomeLocker.clock is
--- wall time in the game). Each scan runs once to warm up and then `runs` times. Changes nothing but the
--- reserved-home cache, which is rebuilt on its next use anyway.
+-- wall time in the game). Each scan runs once to warm up and then `runs` times; the survey and the reservation rebuild
+-- run with the suit and locker indexes warm. Changes nothing but those caches, which it leaves freshly built (the
+-- reserved-home cache is rebuilt on its next use anyway).
 function HomeLocker.perf(runs)
     runs = runs or 5
     local own = ownership()
@@ -632,7 +666,16 @@ function HomeLocker.perf(runs)
     lines[#lines + 1] = "Items: " .. tostring(_G.Item ~= nil and count(_G.Item.ItemList) or "?")
         .. ", containers: " .. tostring(_G.Item ~= nil and count(_G.Item.ContainerItems) or "?")
         .. ", diving suits: " .. #suits .. ", suit lockers listed: " .. #lockers .. ". Average of " .. runs .. " runs."
-    time("Suit list (reads every item)", function() own.collect_suits() end)
+    time("Suit list (reads every item)", function()
+        own.invalidate_suit_index()
+        own.suit_index()
+    end)
+    time("Suit list, cached", function() own.suit_index() end)
+    time("Locker list (reads every container)", function()
+        locker_index = nil
+        locker_candidates()
+    end)
+    time("Locker list, cached", function() locker_candidates() end)
     time("Locker and suit survey (each tidy, each homes report, each indoor suit put away)", function() survey() end)
     time("Home reservation rebuild (at most once a second while bots put things away)", function()
         reserve_cache = nil
@@ -892,8 +935,8 @@ end
 
 -- `assignedsuits reset`: forgets every home, on or off. Removes every suithome:<token> tag from every container and
 -- every suithomeid:<token> tag from every item (unassigned suits that kept a home too), then drops the reserved-home
--- cache and a pending auto-tidy. The homeLockers setting and the status keys stay as they are. Returns the number of
--- suits whose home was cleared.
+-- cache, the locker index and a pending auto-tidy. The homeLockers setting and the status keys stay as they are.
+-- Returns the number of suits whose home was cleared.
 function HomeLocker.clear_homes()
     local own = ownership()
     local containers = container_items()
@@ -912,6 +955,7 @@ function HomeLocker.clear_homes()
         if removed then cleared = cleared + 1 end
     end
     reserve_cache = nil
+    locker_index = nil
     HomeLocker.cancel_tidy()
     return cleared
 end
@@ -945,6 +989,7 @@ function HomeLocker.install(AS, authoritative)
     HomeLocker.reserve_off = false
     HomeLocker.auto_tidy_broken = false
     reserve_cache = nil
+    locker_index = nil
     if not authoritative then return end
     local patches = AS.patches
 

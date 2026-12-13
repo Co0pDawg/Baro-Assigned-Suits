@@ -130,6 +130,19 @@ if not watch_ok then
     AS.patches["Watch"] = "FAILED: " .. tostring(watch_err)
     AS.log("watch is off: " .. tostring(watch_err))
 end
+-- The suit and locker indexes hold the old round's items: a round start or end drops both (clients too, for the
+-- picker and list).
+local function drop_indexes()
+    AS.Ownership.invalidate_suit_index()
+    AS.HomeLocker.invalidate_locker_index()
+end
+local index_ok, index_err = pcall(function()
+    Hook.Add("roundStart", "AssignedSuits.IndexRoundStart", drop_indexes)
+    Hook.Add("roundEnd", "AssignedSuits.IndexRoundEnd", drop_indexes)
+end)
+if not index_ok then
+    AS.log("could not add the round hooks that refresh the suit and locker lists: " .. tostring(index_err))
+end
 
 AS.log("loaded (v" .. AS.VERSION .. ", "
     .. (authoritative and client and "singleplayer" or (authoritative and "server" or "client"))

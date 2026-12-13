@@ -503,6 +503,8 @@ function Commands.console(args, AS)
         return
     elseif sub == "reload" then
         AS.load_config()
+        AS.Ownership.invalidate_suit_index()
+        if AS.HomeLocker ~= nil then AS.HomeLocker.invalidate_locker_index() end
         AS.log("Reloaded config from " .. tostring(AS.config_path()))
         return
     elseif sub == "debug" then

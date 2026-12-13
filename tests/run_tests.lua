@@ -33,6 +33,7 @@ local STUB_GLOBALS = {
 local REAL_CLOCK = HomeLocker.clock
 local REAL_WATCH_CLOCK = Watch.clock
 local REAL_SUITUP_CLOCK = SuitUp.clock
+local REAL_OWNERSHIP_CLOCK = Ownership.clock
 local WATCH_LIMITS = { MAX_SECONDS = Watch.MAX_SECONDS, MAX_EVENTS = Watch.MAX_EVENTS }
 
 local function reset_globals()
@@ -54,6 +55,9 @@ local function reset_globals()
     HomeLocker.auto_tidy_broken = false
     HomeLocker.cancel_tidy()
     HomeLocker.clock = REAL_CLOCK
+    HomeLocker.invalidate_locker_index()
+    Ownership.clock = REAL_OWNERSHIP_CLOCK
+    Ownership.invalidate_suit_index()
     Watch.clock = REAL_WATCH_CLOCK
     Watch.MAX_SECONDS, Watch.MAX_EVENTS = WATCH_LIMITS.MAX_SECONDS, WATCH_LIMITS.MAX_EVENTS
     Watch.install({ patches = {} }, false) -- drops any recording and the broken flag
@@ -5787,6 +5791,253 @@ test("indoor suits checkbox fallback: older LuaCs, multiplayer, a dedicated serv
     Commands.console({ "indoorsuits", "on" }, AS)
     assert_true(AS.Config.dismissIndoorSuits)
     assert_eq(saves, 2)
+end)
+
+-- Tests: J. suit and locker indexes ------------------------------------------------------------------------------
+
+-- A C# List as the game hands it over: a readable Count, and a walk by index. stats.walks counts each full read (each
+-- # of it); stats.no_count makes Count unreadable. values may change between reads.
+local function counted_list(values)
+    local stats = { walks = 0, no_count = false }
+    local list = setmetatable({}, {
+        __index = function(_, key)
+            if key == "Count" then
+                if stats.no_count then error("cannot access field Count") end
+                return #values
+            end
+            return values[key]
+        end,
+        __len = function()
+            stats.walks = stats.walks + 1
+            return #values
+        end,
+    })
+    return list, stats
+end
+
+-- Suit lockers A and B on the main sub, each the home of an assigned suit that sits in it; a crate (no suit locker),
+-- a loose spare suit and a toolbox. Item.ItemList and Item.ContainerItems are counted lists; both index clocks and the
+-- reservation cache run on w.now. w.walks() returns the item and container walks since its last call.
+local function indexed_world()
+    local AS = make_env({}, {})
+    AS.Config.homeLockers = true
+    _G.Hook = make_hook()
+    HomeLocker.install(AS, true)
+    local w = { AS = AS, hook = _G.Hook, now = 0, bot = home_bot() }
+    HomeLocker.clock = function() return w.now end
+    Ownership.clock = function() return w.now end
+    w.a, w.b = make_locker("Locker A"), make_locker("Locker B")
+    w.a.ID, w.b.ID = 9001, 9002
+    w.crate = make_locker("Crate", CABINET_TAGS)
+    w.containers = { w.crate, w.a, w.b }
+    _G.Item.ContainerItems, w.container_stats = counted_list(w.containers)
+    w.one, w.two, w.spare = home_suit("one", BOT_NAME), home_suit("two", OTHER_NAME), home_suit("spare")
+    w.items = { make_item({ name = "Toolbox", tags = "mechanical" }), w.one, w.two, w.spare, w.crate, w.a, w.b }
+    _G.Item.ItemList, w.item_stats = counted_list(w.items)
+    HomeLocker.set_home(w.one, w.a)
+    HomeLocker.set_home(w.two, w.b)
+    place(w.one, w.a)
+    place(w.two, w.b)
+    local seen = { items = 0, containers = 0 }
+    w.walks = function()
+        local items = w.item_stats.walks - seen.items
+        local containers = w.container_stats.walks - seen.containers
+        seen.items, seen.containers = w.item_stats.walks, w.container_stats.walks
+        return items, containers
+    end
+    w.walks()
+    w.homes = function() return table.concat(HomeLocker.report(), "\n") end
+    -- One reservation rebuild: a FindSuitableContainer call once the one-second cache has run out.
+    w.reserve = function()
+        w.now = w.now + HomeLocker.RESERVE_CACHE_SECONDS
+        w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, (find_ptable(w.bot, w.spare, nil, nil)))
+    end
+    return w
+end
+
+local function suit_names()
+    local names = {}
+    for _, row in ipairs(Ownership.collect_suits()) do names[#names + 1] = row.name end
+    table.sort(names)
+    return table.concat(names, ",")
+end
+
+test("indexes: several tidies, homes reports and reservation rebuilds read each item list once", function()
+    local w = indexed_world()
+    local first = w.homes()
+    assert_contains(first, "home of: one -> " .. BOT_NAME)
+    assert_contains(first, "No mix-ups found.")
+    for _ = 1, 3 do
+        assert_eq(w.homes(), first, "the same report")
+        assert_list(HomeLocker.tidy(), { "Nothing to tidy: every suit in a locker is where it belongs." })
+    end
+    for _ = 1, 20 do w.reserve() end
+    local items, containers = w.walks()
+    assert_eq(items, 1, "Item.ItemList walked once")
+    assert_eq(containers, 1, "Item.ContainerItems walked once")
+    -- The same world with an unreadable Count: every use reads the lists again, with the same results.
+    w.item_stats.no_count, w.container_stats.no_count = true, true
+    assert_eq(w.homes(), first)
+    assert_eq(w.homes(), first)
+    w.reserve()
+    items, containers = w.walks()
+    assert_eq(items, 3, "an unreadable Count: rebuilt on every call")
+    assert_eq(containers, 3)
+end)
+
+test("suit index: a new suit is seen at once, a removed one drops out at once, owner and home are read fresh",
+    function()
+    local w = indexed_world()
+    assert_eq(suit_names(), "one,spare,two")
+    w.items[#w.items + 1] = home_suit("new", "Newcomer")
+    assert_contains(w.homes(), "No home yet: new -> Newcomer", "the count changed: seen at once")
+    assert_eq(suit_names(), "new,one,spare,two")
+    assert_eq(w.walks(), 2)
+    w.two.Removed = true
+    assert_eq(suit_names(), "new,one,spare")
+    assert_nil(string.find(w.homes(), "two ->", 1, true), "a removed suit drops out at once")
+    w.two.Removed = false
+    Ownership.set_suit_owner(w.one, "Someone Else")
+    assert_contains(w.homes(), "home of: one -> Someone Else", "the owner is read fresh")
+    HomeLocker.set_home(w.one, w.b)
+    assert_contains(w.homes(), "holds now: one -> Someone Else  <-- its home is Locker 2", "the home is read fresh")
+    assert_eq(w.walks(), 0, "none of these read Item.ItemList again")
+end)
+
+test("indexes: rebuilt after SUIT_INDEX_SECONDS and LOCKER_INDEX_SECONDS, or when the clock goes back", function()
+    local w = indexed_world()
+    assert_eq(suit_names(), "one,spare,two")
+    w.homes()
+    w.walks()
+    -- A suit and a suit locker swapped in without either count changing: seen only once the index is old.
+    w.items[4] = home_suit("swapped", "Swapper")
+    local c = make_locker("Locker C")
+    c.ID = 9003
+    w.containers[1] = c
+    w.now = Ownership.SUIT_INDEX_SECONDS - 1
+    assert_eq(suit_names(), "one,spare,two", "same count, younger than the limit: the index stands")
+    assert_nil(string.find(w.homes(), "Locker C", 1, true))
+    assert_eq(select(2, w.walks()), 0)
+    w.now = Ownership.SUIT_INDEX_SECONDS
+    assert_eq(HomeLocker.LOCKER_INDEX_SECONDS, Ownership.SUIT_INDEX_SECONDS)
+    assert_eq(suit_names(), "one,swapped,two", "at the age limit: rebuilt")
+    assert_contains(w.homes(), "Locker C")
+    local items, containers = w.walks()
+    assert_eq(items, 1)
+    assert_eq(containers, 1)
+    w.now = 0
+    suit_names()
+    w.homes()
+    items, containers = w.walks()
+    assert_eq(items, 1, "the clock went back: rebuilt")
+    assert_eq(containers, 1)
+end)
+
+test("indexes: each invalidation reads its list again; set_home lists a new home at once", function()
+    local w = indexed_world()
+    w.AS.load_config = function() end
+    w.AS.config_path = function() return "C:/Saves/AssignedSuits.json" end
+    w.homes()
+    w.walks()
+    Ownership.invalidate_suit_index()
+    w.homes()
+    assert_list({ w.walks() }, { 1, 0 }, "invalidate_suit_index")
+    HomeLocker.invalidate_locker_index()
+    w.homes()
+    assert_list({ w.walks() }, { 0, 1 }, "invalidate_locker_index")
+    -- The crate is no suit locker, so it is in the locker index only once it carries a suithome tag.
+    assert_nil(string.find(w.homes(), "Crate", 1, true))
+    HomeLocker.set_home(w.spare, w.crate)
+    w.walks()
+    assert_contains(w.homes(), "Crate (Airlock), 1 slot\n   home of: spare -> unassigned", "set_home: listed at once")
+    assert_list({ w.walks() }, { 0, 1 }, "set_home")
+    HomeLocker.clear_homes()
+    w.walks()
+    w.homes()
+    assert_list({ w.walks() }, { 0, 1 }, "clear_homes")
+    Commands.console({ "reload" }, w.AS)
+    assert_eq(w.AS.logs[#w.AS.logs], "Reloaded config from C:/Saves/AssignedSuits.json")
+    w.homes()
+    assert_list({ w.walks() }, { 1, 1 }, "assignedsuits reload")
+end)
+
+test("suit index: HasTag is the prefilter; an item it can't be read for gets the full check", function()
+    local w = indexed_world()
+    local odd = home_suit("odd", "Odd Owner")
+    odd.HasTag = function() error("HasTag failed") end
+    local bin = make_item({ name = "bin", tags = "mechanical" })
+    bin.HasTag = function() error("HasTag failed") end
+    local mask = make_item({ name = "mask", tags = MASK_TAGS })
+    local hidden = home_suit("hidden", "Hidden")
+    hidden.HasTag = function() return false end -- HasTag says no suit tag: never checked further
+    local half = home_suit("half", "Half")
+    half.HasTag = function(t)
+        if t == "deepdiving" then return false end
+        error("HasTag failed")
+    end
+    for _, item in ipairs({ odd, bin, mask, hidden, half }) do w.items[#w.items + 1] = item end
+    local checked = {}
+    local full_check = Ownership.is_diving_suit
+    Ownership.is_diving_suit = function(item)
+        checked[#checked + 1] = item.Name
+        return full_check(item)
+    end
+    local ok, names = pcall(suit_names)
+    Ownership.is_diving_suit = full_check
+    assert_true(ok, tostring(names))
+    assert_eq(names, "half,odd,one,spare,two")
+    table.sort(checked)
+    assert_list(checked, { "bin", "half", "mask", "odd", "one", "spare", "two" },
+        "the full check runs only on a HasTag hit or a failed read")
+end)
+
+test("perf: the index rebuilds and cached reads, then the survey and reservation rebuild with warm indexes", function()
+    local w = indexed_world()
+    local before = w.homes()
+    Commands.console({ "perf" }, w.AS)
+    local labels = {}
+    for _, line in ipairs(w.AS.logs) do labels[#labels + 1] = string.match(line, "^(.-): [%d.]+ ms$") end
+    assert_list(labels, {
+        "Suit list (reads every item)", "Suit list, cached", "Locker list (reads every container)",
+        "Locker list, cached", "Locker and suit survey (each tidy, each homes report, each indoor suit put away)",
+        "Home reservation rebuild (at most once a second while bots put things away)",
+    })
+    assert_eq(w.AS.logs[1], "Items: 7, containers: 3, diving suits: 3, suit lockers listed: 2. Average of 5 runs.")
+    assert_eq(w.homes(), before, "perf changes nothing")
+    assert_eq(suit_names(), "one,spare,two")
+end)
+
+test("indexes: a round start or end drops both, so a new round's list of the same length is read", function()
+    local AS = run_init(false)
+    assert_true(hook_by_id(_G.Hook, "AssignedSuits.IndexRoundStart") ~= nil)
+    AS.Ownership.clock = function() return 0 end
+    AS.HomeLocker.clock = function() return 0 end
+    local item_stats, container_stats
+    _G.Item = {}
+    _G.Item.ItemList, item_stats = counted_list({ make_suit("old round") })
+    _G.Item.ContainerItems, container_stats = counted_list({ make_locker("Old") })
+    local function names()
+        local out = {}
+        for _, row in ipairs(AS.Ownership.collect_suits()) do out[#out + 1] = row.name end
+        return table.concat(out, ",")
+    end
+    assert_eq(names(), "old round")
+    assert_eq(item_stats.walks, 1)
+    AS.HomeLocker.report()
+    local current = "old round"
+    for _, event in ipairs({ "IndexRoundStart", "IndexRoundEnd" }) do
+        local old_container_walks = container_stats.walks
+        _G.Item.ItemList, item_stats = counted_list({ make_suit(event) })
+        assert_eq(names(), current, "control: same count, so without the hook the old index stands")
+        AS.HomeLocker.report()
+        assert_eq(container_stats.walks, old_container_walks, "control: the locker index stands")
+        hook_by_id(_G.Hook, "AssignedSuits." .. event)()
+        assert_eq(names(), event, event .. ": the new round's suit")
+        assert_eq(item_stats.walks, 1)
+        AS.HomeLocker.report()
+        assert_eq(container_stats.walks, old_container_walks + 1, event .. ": the locker index too")
+        current = event
+    end
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))

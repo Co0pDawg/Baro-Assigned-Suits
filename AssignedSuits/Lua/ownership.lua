@@ -570,22 +570,78 @@ function Ownership.suit_location_hint(item)
     return "on floor"
 end
 
+-- The diving suits in Item.ItemList, kept between calls (a modded sub has thousands of items). Rebuilt when there is
+-- none, when Item.ItemList.Count changed, when SUIT_INDEX_SECONDS have passed, or after invalidate_suit_index (round
+-- start and end, assignedsuits reload). An unreadable Count rebuilds it on every call. Seconds come from
+-- Ownership.clock (MoonSharp's os.clock is wall time since load).
+Ownership.SUIT_INDEX_SECONDS = 30
+Ownership.clock = os.clock
+local suit_index_cache = nil
+
+-- The tags is_diving_suit can accept (SUIT_TAGS and "diving").
+local PREFILTER_TAGS = { "deepdiving", "deepdivinglarge", "divingsuit", "diving" }
+
+-- Item.HasTag reads the instance and the prefab tags (Item.cs, HasTag(Identifier)); LuaCs turns the string into an
+-- Identifier, which compares case-insensitively. Raises when HasTag can't be called.
+local function has_prefilter_tag(item)
+    for i = 1, #PREFILTER_TAGS do
+        if item.HasTag(PREFILTER_TAGS[i]) ~= false then return true end
+    end
+    return false
+end
+
+function Ownership.invalidate_suit_index()
+    suit_index_cache = nil
+end
+
+-- The diving-suit items, in Item.ItemList order. Removed items may be in it; callers check. Do not change the list.
+-- Raises when Item.ItemList can't be read.
+function Ownership.suit_index()
+    local list = _G.Item ~= nil and _G.Item.ItemList or nil
+    local count = try_call(function() return list.Count end)
+    local now = Ownership.clock()
+    local cache = suit_index_cache
+    if cache ~= nil and type(count) == "number" and cache.count == count and now >= cache.at
+        and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
+        return cache.suits
+    end
+    local suits = {}
+    for _, item in ipairs(Ownership.to_array(list)) do
+        -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
+        local ok, hit = pcall(has_prefilter_tag, item)
+        if (not ok or hit) and Ownership.is_diving_suit(item) then
+            suits[#suits + 1] = item
+        end
+    end
+    suit_index_cache = { suits = suits, count = count, at = now }
+    return suits
+end
+
+local function suit_row(item)
+    return {
+        item = item,
+        id = try_call(function() return item.ID end),
+        name = Ownership.item_display_name(item),
+        owner = Ownership.get_suit_owner(item),
+        location = Ownership.suit_location_hint(item),
+    }
+end
+
+-- With no list: every diving suit in the world, from suit_index (owner, name and location read fresh each call).
 function Ownership.collect_suits(items)
     local suits = {}
-    local list = items
-    if list == nil and _G.Item ~= nil then
-        list = try_call(function() return _G.Item.ItemList end)
-    end
-    for _, item in ipairs(Ownership.to_array(list)) do
-        local removed = try_call(function() return item.Removed end) == true
-        if not removed and Ownership.is_diving_suit(item) then
-            suits[#suits + 1] = {
-                item = item,
-                id = try_call(function() return item.ID end),
-                name = Ownership.item_display_name(item),
-                owner = Ownership.get_suit_owner(item),
-                location = Ownership.suit_location_hint(item),
-            }
+    if items == nil then
+        for _, item in ipairs(try_call(Ownership.suit_index) or {}) do
+            if try_call(function() return item.Removed end) ~= true then
+                suits[#suits + 1] = suit_row(item)
+            end
+        end
+    else
+        for _, item in ipairs(Ownership.to_array(items)) do
+            local removed = try_call(function() return item.Removed end) == true
+            if not removed and Ownership.is_diving_suit(item) then
+                suits[#suits + 1] = suit_row(item)
+            end
         end
     end
     table.sort(suits, function(a, b)
