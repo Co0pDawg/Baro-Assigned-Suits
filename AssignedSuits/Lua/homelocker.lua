@@ -658,7 +658,7 @@ end
 -- wall time in the game). Each scan runs once to warm up and then `runs` times; the survey and the reservation rebuild
 -- run with the suit and locker indexes warm. Changes nothing but those caches, which it leaves freshly built (the
 -- reserved-home cache is rebuilt on its next use anyway).
-function HomeLocker.perf(runs, AS)
+function HomeLocker.perf(runs)
     runs = runs or 5
     local own = ownership()
     local lines = {}
@@ -706,15 +706,6 @@ function HomeLocker.perf(runs, AS)
         end)
     else
         lines[#lines + 1] = "Home lookup for an assigned suit: no assigned suit with a home."
-    end
-    local mod = AS or _G.AssignedSuits
-    if mod ~= nil and mod.AI ~= nil and mod.AI.perf_pressure_gate ~= nil then
-        local ok_gate, gate_lines = pcall(mod.AI.perf_pressure_gate, mod, HomeLocker.clock, runs)
-        if ok_gate and type(gate_lines) == "table" then
-            for _, line in ipairs(gate_lines) do lines[#lines + 1] = line end
-        else
-            lines[#lines + 1] = "Pressure gate: failed: " .. tostring(gate_lines)
-        end
     end
     local function way(mode)
         if mode == nil then return "unknown" end

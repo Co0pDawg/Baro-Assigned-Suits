@@ -20,7 +20,7 @@ Commands.DESCRIPTIONS = {
         "turn on or off taking indoor-wearable suits (PUCS and the like) off the bots after an F8 dismiss" },
     { "homes", "list the suit lockers, the suits that call each one home and any mix-ups" },
     { "tidy", "put misplaced suits back in their home lockers at once" },
-    { "perf", "time the mod's whole-sub scans here, in milliseconds (for stutter reports)" },
+    { "perf", "time the mod's scans and the pressure gate (ms and us, for stutter reports)" },
     { "reset [homes|assignments]",
         "unassign every suit and clear every home on the loaded subs; add homes or assignments to do only that" },
     { "watch [stop|report]",
@@ -375,13 +375,21 @@ function Commands.console(args, AS)
         for _, line in ipairs(lines) do AS.log(line) end
         return
     elseif sub == "list" or sub == "status" then
+        local gate_segment = ""
+        local gs = AS.AI ~= nil and AS.AI.gate_stats or nil
+        if gs ~= nil then
+            gate_segment = " | PressureGate asked=" .. tostring(gs.asked or 0)
+                .. " demoted=" .. tostring(gs.demoted or 0)
+                .. " depth=" .. tostring(gs.depth or 0)
+        end
         AS.log("v" .. AS.VERSION .. " | hotkey=" .. Commands.key_label(AS, "picker")
             .. " | suitUpHotkey=" .. Commands.key_label(AS, "suit_up")
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
             .. " | tooltip=" .. tostring(AS.Config.enableTooltip)
             .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true)
             .. " | dismissIndoorSuits=" .. tostring(indoor_in_force(AS))
-            .. " | rankForOtherMods=" .. tostring(AS.Config.rankForOtherMods ~= false))
+            .. " | rankForOtherMods=" .. tostring(AS.Config.rankForOtherMods ~= false)
+            .. gate_segment)
         local patch_list = {}
         for k, v in pairs(AS.patches or {}) do
             patch_list[#patch_list + 1] = k .. "=" .. tostring(v)
@@ -459,12 +467,20 @@ function Commands.console(args, AS)
             AS.log("assignedsuits perf only works on the server or in singleplayer.")
             return
         end
-        local ok, lines = pcall(AS.HomeLocker.perf, nil, AS)
+        local ok, lines = pcall(AS.HomeLocker.perf)
         if not ok then
             AS.log("Could not run assignedsuits perf: " .. tostring(lines))
             return
         end
         for _, line in ipairs(lines) do AS.log(line) end
+        if AS.AI ~= nil and AS.AI.perf_pressure_gate ~= nil then
+            local ok_gate, gate_lines = pcall(AS.AI.perf_pressure_gate, AS, AS.HomeLocker.clock)
+            if ok_gate and type(gate_lines) == "table" then
+                for _, line in ipairs(gate_lines) do AS.log(line) end
+            else
+                AS.log("Pressure gate: failed: " .. tostring(gate_lines))
+            end
+        end
         return
     elseif sub == "homelockers" then
         local arg = string.lower(trim(tostring(args[2] or "")))

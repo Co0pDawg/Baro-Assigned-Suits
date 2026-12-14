@@ -35,9 +35,6 @@ local REAL_CLOCK = HomeLocker.clock
 local REAL_WATCH_CLOCK = Watch.clock
 local REAL_SUITUP_CLOCK = SuitUp.clock
 local REAL_OWNERSHIP_CLOCK = Ownership.clock
-local REAL_ON_FIND_AFTER = AI.on_find_target_after
-local REAL_ON_TAKE_BEFORE = AI.on_take_item_before
-local REAL_ON_TAKE_AFTER = AI.on_take_item_after
 local WATCH_LIMITS = { MAX_SECONDS = Watch.MAX_SECONDS, MAX_EVENTS = Watch.MAX_EVENTS }
 
 local function reset_globals()
@@ -47,13 +44,7 @@ local function reset_globals()
     Net.mp_client = false
     AI.disabled = false
     AI.pressure_gate_disabled = false
-    AI._in_find_target = false
-    AI._in_take_item = false
-    AI._in_pressure_scan = false
     AI.diving_gear_type = nil
-    AI.on_find_target_after = REAL_ON_FIND_AFTER
-    AI.on_take_item_before = REAL_ON_TAKE_BEFORE
-    AI.on_take_item_after = REAL_ON_TAKE_AFTER
     AI.clear_state()
     SuitUp.disabled = false
     SuitUp.strip_broken = false
@@ -341,13 +332,15 @@ local function sandbox_allows(type_name)
 end
 
 -- Installs ai.lua as the server would, under the sandbox rules. fail_field = a field whose unlock fails,
--- fail_method = a method whose Hook.Patch fails, fail_id = a patch identifier whose Hook.Patch fails.
-local function install_ai(fail_field, fail_method, fail_id, diving_gear_stub)
+-- fail_method = a method whose Hook.Patch fails, fail_id = a patch identifier whose Hook.Patch fails,
+-- fail_reg = a type name whose RegisterType fails.
+local function install_ai(fail_field, fail_method, fail_id, diving_gear_stub, fail_reg)
     local AS = make_env({}, {})
     local unlocked, registered = {}, {}
     _G.Descriptors = { ["Barotrauma.AIObjectiveGetItem"] = { name = "GetItem" } }
     _G.LuaUserData = {
         RegisterType = function(type_name)
+            if type_name == fail_reg then error("cannot register " .. type_name) end
             if not sandbox_allows(type_name) then error("Type " .. type_name .. " can't be registered") end
             registered[#registered + 1] = type_name
             return {}
@@ -6113,12 +6106,15 @@ test("perf: the index rebuilds and cached reads, then the survey and reservation
         "Home lookup for an assigned suit (each container search by a bot holding one)",
     })
     assert_eq(w.AS.logs[1], "Items: 7, containers: 3, diving suits: 3, suit lockers listed: 2. Average of 5 runs.")
-    assert_eq(w.AS.logs[#w.AS.logs - 1], "Item count read: Count, container count read: Count.")
+    assert_true(has_line(w.AS.logs, "Item count read: Count, container count read: Count."))
     assert_eq(w.homes(), before, "perf changes nothing")
     assert_eq(suit_names(), "one,spare,two")
+    -- HomeLocker.perf on its own returns only HomeLocker lines (no pressure gate lines).
+    local hl_only = table.concat(HomeLocker.perf(), "\n")
+    assert_nil(string.find(hl_only, "Pressure gate", 1, true), "HomeLocker.perf has no gate lines")
     w = indexed_world({ no_count = true })
     Commands.console({ "perf" }, w.AS)
-    assert_eq(w.AS.logs[#w.AS.logs - 1], "Item count read: by enumeration, container count read: by enumeration.")
+    assert_true(has_line(w.AS.logs, "Item count read: by enumeration, container count read: by enumeration."))
     assert_eq(suit_names(), "one,spare,two")
     w = indexed_world()
     Ownership.clear_suit_owner(w.one)
@@ -6266,6 +6262,8 @@ local function make_pressure_world(opts)
     local function make_pg_suit(name, owner, sopts)
         sopts = sopts or {}
         local suit = make_suit(name, owner, sopts.tags)
+        if sopts.identifier ~= nil then suit.Prefab.Identifier = sopts.identifier end
+        if sopts.prefab_name ~= nil then suit.Prefab.Name = sopts.prefab_name end
         suit.ConditionPercentage = sopts.cond ~= nil and sopts.cond or 100
         suit.Removed = sopts.removed == true
         suit.OrderedToBeIgnored = sopts.ordered_ignored == true
@@ -6340,12 +6338,12 @@ local function make_pressure_world(opts)
     }
 end
 
-test("pressure gate: S1 truth table, one condition at a time", function()
+test("pressure gate: gate conditions, one at a time", function()
     local w = make_pressure_world()
     -- Baseline: all conditions hold -> unassigned suit demoted below own suit.
     assert_false(w.call_gate(w.suits.free), "baseline demotes below best tier")
 
-    -- S1.1: gate disabled, AI.disabled, enableBotAI=false, rankForOtherMods=false
+    -- Gate disabled, AI.disabled, enableBotAI=false, rankForOtherMods=false
     AI.pressure_gate_disabled = true
     assert_nil(w.call_gate(w.suits.free), "gate disabled")
     AI.pressure_gate_disabled = false
@@ -6358,12 +6356,12 @@ test("pressure gate: S1 truth table, one condition at a time", function()
     w.AS.Config.rankForOtherMods = false
     assert_nil(w.call_gate(w.suits.free), "rankForOtherMods=false")
     w.AS.Config.rankForOtherMods = true
-    assert_false(w.call_gate(w.suits.free), "live toggle back on")
+    assert_false(w.call_gate(w.suits.free), "toggle back on")
 
-    -- S1.2: OriginalReturnValue ~= true
+    -- OriginalReturnValue ~= true
     assert_nil(w.call_gate(w.suits.free, nil, nil, false), "OriginalReturnValue=false")
 
-    -- S1.3: brackets and re-entrancy guard
+    -- Brackets and re-entrancy guard
     AI._in_find_target = true
     assert_nil(w.call_gate(w.suits.free), "FindTargetItem bracket")
     AI._in_find_target = false
@@ -6374,12 +6372,12 @@ test("pressure gate: S1 truth table, one condition at a time", function()
     assert_nil(w.call_gate(w.suits.free), "re-entrancy guard")
     AI._in_pressure_scan = false
 
-    -- S1.4: tag must be deepdiving (case-insensitive)
+    -- Tag must be deepdiving (case-insensitive)
     assert_nil(w.call_gate(w.suits.free, identifier("lightdiving")), "lightdiving ignored")
     assert_nil(w.call_gate(w.suits.free, "oxygensource"), "other tag ignored")
     assert_false(w.call_gate(w.suits.free, identifier("DeepDiving")), "case-insensitive deepdiving")
 
-    -- S1.5: suit in a character's inventory (worn, carried, or inside carried bag) keeps game's answer
+    -- Suit in a character's inventory (worn, carried, or inside carried bag) keeps game's answer
     local worn = w.make_pg_suit("Worn Free", nil, { root_owner = w.bot })
     local carried_other = w.make_pg_suit("Carried Free", nil, { root_owner = w.player })
     local loose = w.make_pg_suit("Loose Free", nil, { loose = true })
@@ -6387,7 +6385,7 @@ test("pressure gate: S1 truth table, one condition at a time", function()
     assert_nil(w.call_gate(carried_other), "carried/bagged suit never demoted")
     assert_false(w.call_gate(loose), "loose suit on floor is gated")
 
-    -- S1.6: living human bot on crew's own team
+    -- Living human bot on crew's own team
     local dead_bot = w.make_pg_char({ name = BOT_NAME, is_dead = true })
     local pet_bot = w.make_pg_char({ name = BOT_NAME, is_human = false })
     local npc_bot = w.make_pg_char({ name = BOT_NAME, on_player_team = false })
@@ -6398,7 +6396,7 @@ test("pressure gate: S1 truth table, one condition at a time", function()
     assert_nil(w.call_gate(w.suits.free, nil, npc_bot), "non-player-team NPC untouched")
     assert_nil(w.call_gate(w.suits.free, nil, enemy_sub_bot), "other team sub bot untouched in SP")
 
-    -- S1.7: non-diving-suit item untouched
+    -- Non-diving-suit item untouched
     local mask = make_item({ name = "Diving Mask", tags = MASK_TAGS })
     mask.GetRootInventoryOwner = function() return w.locker end
     assert_nil(w.call_gate(mask), "mask is not a diving suit")
@@ -6433,14 +6431,44 @@ test("pressure gate: tier ranking (own never demoted, unassigned vs own, other v
     AI.clear_state()
     assert_nil(w.call_gate(w.suits.other), "other not demoted when others' suits are all there is")
 
-    -- No qualifying suit at all -> best is nil -> gate does nothing.
+    -- No qualifying suit at all -> best is nil with reason "none" -> gate does nothing and depth stays 0.
     _G.Item.ItemList = {}
     Ownership.invalidate_suit_index()
     AI.clear_state()
+    local tier, reason = AI.best_pressure_tier(w.bot, identifier("deepdiving"), Ownership)
+    assert_nil(tier, "no candidates -> nil tier")
+    assert_eq(reason, "none", "no candidates -> none reason")
     assert_nil(w.call_gate(w.suits.other), "nil best tier leaves game's answer")
+    assert_eq(AI.gate_stats.depth, 0, "none reason must not count as depth")
 end)
 
-test("pressure gate: each S3 exclusion and MainSub fallback", function()
+test("pressure gate: safe-at-depth rule silences gate when any candidate fails pressure check", function()
+    local w = make_pressure_world()
+    -- Own comes first in ItemList and IS suitable; other comes last and is UNSUITABLE.
+    -- The scan must not early-exit on own: any unsuitable candidate silences the gate for every suit.
+    w.set_rule(function(item) return item ~= w.suits.other end)
+    assert_nil(w.call_gate(w.suits.free), "unassigned suit not demoted when another candidate is unsafe")
+    assert_nil(w.call_gate(w.suits.other), "other suit not demoted while depth-silenced (cached)")
+    assert_nil(w.call_gate(w.suits.own), "own suit not demoted while depth-silenced (cached)")
+    assert_eq(AI.gate_stats.asked, 3)
+    assert_eq(AI.gate_stats.demoted, 0)
+    assert_eq(AI.gate_stats.depth, 3, "both cold and cached depth-silenced calls increment depth")
+    local tier, reason = AI.best_pressure_tier(w.bot, identifier("deepdiving"), Ownership)
+    assert_nil(tier)
+    assert_eq(reason, "depth")
+
+    -- Once every candidate holds the depth, ranking applies as before.
+    w.set_rule(function() return true end)
+    AI.clear_state()
+    assert_false(w.call_gate(w.suits.free), "all suitable -> unassigned demoted")
+    assert_false(w.call_gate(w.suits.other), "all suitable -> other demoted")
+    assert_nil(w.call_gate(w.suits.own), "all suitable -> own kept")
+    assert_eq(AI.gate_stats.asked, 3)
+    assert_eq(AI.gate_stats.demoted, 2)
+    assert_eq(AI.gate_stats.depth, 0)
+end)
+
+test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable forms and sub rules", function()
     local cases = {
         { label = "Removed", opts = { removed = true } },
         { label = "ConditionPercentage == 10 (boundary)", opts = { cond = 10 } },
@@ -6449,6 +6477,11 @@ test("pressure gate: each S3 exclusion and MainSub fallback", function()
         { label = "OrderedToBeIgnored", opts = { ordered_ignored = true } },
         { label = "on another submarine", opts = { other_sub = true } },
         { label = "unsuitable by game rule", opts = { unsuitable = true } },
+        { label = "without deepdiving tag", opts = { tags = "diving,divingsuit,human" } },
+        { label = "disposable prefab identifier (brokendivingsuit)", opts = { identifier = "BrokenDivingSuit" } },
+        { label = "disposable prefab identifier (disposable)", opts = { identifier = "mod_DisposableSuit" } },
+        { label = "disposable prefab name", opts = { prefab_name = "Disposable Diving Suit" } },
+        { label = "disposable item name", opts = { name = "Disposable Suit", prefab_name = "Diving Suit" } },
     }
     for _, c in ipairs(cases) do
         reset_globals()
@@ -6457,7 +6490,7 @@ test("pressure gate: each S3 exclusion and MainSub fallback", function()
         for k, v in pairs(c.opts) do sopts[k] = v end
         if sopts.held then sopts.root_owner = w.player end
         if sopts.other_sub then sopts.sub_set, sopts.sub = true, w.sub2 end
-        local bad_own = w.make_pg_suit("Bad Own", BOT_NAME, sopts)
+        local bad_own = w.make_pg_suit(sopts.name or "Bad Own", BOT_NAME, sopts)
         local free = w.make_pg_suit("Free", nil)
         if sopts.unsuitable then
             w.set_rule(function(item) return item ~= bad_own end)
@@ -6465,6 +6498,25 @@ test("pressure gate: each S3 exclusion and MainSub fallback", function()
         _G.Item.ItemList = { bad_own, free }
         Ownership.invalidate_suit_index()
         assert_nil(w.call_gate(free), c.label .. " must exclude own suit so free is not demoted")
+    end
+
+    -- Non-candidates (missing deepdiving or disposable) do not trigger depth silence even when unsuitable.
+    for _, c in ipairs({
+        { label = "no deepdiving", opts = { tags = "diving,divingsuit,human" } },
+        { label = "brokendivingsuit id", opts = { identifier = "brokendivingsuit" } },
+        { label = "disposable id", opts = { identifier = "DisposableSuit" } },
+        { label = "disposable name", opts = { name = "Disposable Suit", prefab_name = "Diving Suit" } },
+    }) do
+        reset_globals()
+        local w = make_pressure_world({ suits = {}, world_items = {} })
+        local own = w.make_pg_suit("Own", BOT_NAME)
+        local free = w.make_pg_suit("Free", nil)
+        local ignored = w.make_pg_suit(c.opts.name or "Ignored", nil, c.opts)
+        w.set_rule(function(item) return item ~= ignored end)
+        _G.Item.ItemList = { own, free, ignored }
+        Ownership.invalidate_suit_index()
+        assert_false(w.call_gate(free), c.label .. ": non-candidate must not silence gate")
+        assert_eq(AI.gate_stats.depth, 0, c.label)
     end
 
     -- Positive 10% boundary: 10.1% qualifies, so free IS demoted.
@@ -6476,7 +6528,23 @@ test("pressure gate: each S3 exclusion and MainSub fallback", function()
     Ownership.invalidate_suit_index()
     assert_false(w10.call_gate(free_10), "ConditionPercentage 10.1 > 10 qualifies")
 
-    -- Bot with no Submarine (outside) falls back to Submarine.MainSub.
+    -- Bot on a second sub (shuttle) with its own suit on MainSub gets own and demotes shuttle unassigned suit;
+    -- a suit on a third sub is excluded.
+    reset_globals()
+    local wshuttle = make_pressure_world({ suits = {}, world_items = {} })
+    local sub3 = { ID = 3, Name = "Wreck" }
+    wshuttle.bot.Submarine = wshuttle.sub2
+    local own_on_main = wshuttle.make_pg_suit("Own Main", BOT_NAME, { sub_set = true, sub = wshuttle.sub1 })
+    local free_on_shuttle = wshuttle.make_pg_suit("Free Shuttle", nil, { sub_set = true, sub = wshuttle.sub2 })
+    local unsafe_on_wreck = wshuttle.make_pg_suit("Wreck Suit", nil, { sub_set = true, sub = sub3 })
+    wshuttle.set_rule(function(item) return item ~= unsafe_on_wreck end)
+    _G.Item.ItemList = { own_on_main, free_on_shuttle, unsafe_on_wreck }
+    Ownership.invalidate_suit_index()
+    assert_eq(AI.best_pressure_tier(wshuttle.bot, identifier("deepdiving"), Ownership), "own",
+        "bot on second sub sees own suit on MainSub")
+    assert_false(wshuttle.call_gate(free_on_shuttle), "unassigned suit on shuttle demoted against own on MainSub")
+
+    -- Bot with no Submarine (outside) falls back to Submarine.MainSub only.
     reset_globals()
     local wsub = make_pressure_world()
     wsub.bot.Submarine = nil
@@ -6571,7 +6639,71 @@ test("pressure gate: re-entrancy passes inner IsSuitablePressureProtection call 
     assert_true(w.calls() < 10, "own-suit call did not recurse")
 end)
 
-test("pressure gate: failed bracket or bind leaves PressureGate OFF without breaking bot AI", function()
+test("pressure gate: per-bot cache gives each bot ID its own answer inside the 1s window", function()
+    local w = make_pressure_world()
+    local bot2 = w.make_pg_char({ name = OTHER_NAME, id = 2002 })
+    local bot3 = w.make_pg_char({ name = "Third Bot", id = 2003 })
+    -- Inside the 1s window: bot1 owns suits.own, bot2 owns suits.other, bot3 owns none (best is unassigned).
+    assert_nil(w.call_gate(w.suits.own, nil, w.bot), "bot1 keeps own")
+    assert_false(w.call_gate(w.suits.other, nil, w.bot), "bot1 demotes bot2's suit")
+    assert_false(w.call_gate(w.suits.free, nil, w.bot), "bot1 demotes free")
+    w.set_now(100.2)
+    assert_nil(w.call_gate(w.suits.other, nil, bot2), "bot2 keeps its own suit")
+    assert_false(w.call_gate(w.suits.own, nil, bot2), "bot2 demotes bot1's suit")
+    assert_false(w.call_gate(w.suits.free, nil, bot2), "bot2 demotes free")
+    w.set_now(100.4)
+    assert_nil(w.call_gate(w.suits.free, nil, bot3), "bot3 keeps unassigned")
+    assert_false(w.call_gate(w.suits.own, nil, bot3), "bot3 demotes bot1's suit")
+    assert_false(w.call_gate(w.suits.free, nil, w.bot), "bot1 still gets its own cached answer")
+end)
+
+test("pressure gate: counters, status segment and clear_state reset of counters and flags", function()
+    local w = make_pressure_world()
+    local worn = w.make_pg_suit("Worn", nil, { root_owner = w.bot })
+    local mask = make_item({ name = "Diving Mask", tags = MASK_TAGS })
+    mask.GetRootInventoryOwner = function() return w.locker end
+
+    -- Early exits do not increment any counter.
+    assert_nil(w.call_gate(worn))
+    assert_nil(w.call_gate(w.suits.free, nil, w.player))
+    assert_nil(w.call_gate(mask))
+    assert_nil(w.call_gate(w.suits.free, nil, nil, false))
+    assert_eq(AI.gate_stats.asked, 0)
+    assert_eq(AI.gate_stats.demoted, 0)
+    assert_eq(AI.gate_stats.depth, 0)
+
+    -- Normal asks: own (not demoted), free (demoted).
+    assert_nil(w.call_gate(w.suits.own))
+    assert_false(w.call_gate(w.suits.free))
+    assert_eq(AI.gate_stats.asked, 2)
+    assert_eq(AI.gate_stats.demoted, 1)
+    assert_eq(AI.gate_stats.depth, 0)
+
+    -- Depth-silenced ask after cache expiry.
+    w.set_now(102)
+    w.set_rule(function(item) return item ~= w.suits.other end)
+    assert_nil(w.call_gate(w.suits.free))
+    assert_eq(AI.gate_stats.asked, 3)
+    assert_eq(AI.gate_stats.demoted, 1)
+    assert_eq(AI.gate_stats.depth, 1)
+
+    Commands.console({ "status" }, w.AS)
+    assert_contains(w.AS.logs[1], " | PressureGate asked=3 demoted=1 depth=1")
+
+    -- clear_state resets counters and all three bracket/scan flags.
+    AI._in_find_target = true
+    AI._in_take_item = true
+    AI._in_pressure_scan = true
+    AI.clear_state()
+    assert_eq(AI.gate_stats.asked, 0)
+    assert_eq(AI.gate_stats.demoted, 0)
+    assert_eq(AI.gate_stats.depth, 0)
+    assert_false(AI._in_find_target)
+    assert_false(AI._in_take_item)
+    assert_false(AI._in_pressure_scan)
+end)
+
+test("pressure gate: failed bracket, register, bind, gate patch and status branches", function()
     for _, fail_id in ipairs({ "AssignedSuits.FindTargetItemAfter", "AssignedSuits.TakeItemBefore",
         "AssignedSuits.TakeItemAfter" }) do
         reset_globals()
@@ -6583,15 +6715,81 @@ test("pressure gate: failed bracket or bind leaves PressureGate OFF without brea
         assert_eq(AS.patches["CheckItem"], "on", fail_id .. ": CheckItem stays on")
     end
 
-    -- Failed AIObjectiveFindDivingGear bind leaves gate OFF and bot AI ON.
+    -- Failed CreateStatic bind with no fallback: status and log include the CreateStatic error text.
     reset_globals()
     local AS, hook = install_ai(nil, nil, nil, false)
     assert_nil(hook.patches["AssignedSuits.PressureGate"])
     assert_contains(AS.patches["PressureGate"], "OFF:")
+    assert_contains(AS.patches["PressureGate"], "cannot bind Barotrauma.AIObjectiveFindDivingGear")
+    assert_contains(AS.logs[#AS.logs], "cannot bind Barotrauma.AIObjectiveFindDivingGear")
+    assert_true(AI.pressure_gate_disabled)
     assert_false(AI.disabled)
+
+    -- Failed RegisterType of AIObjectiveFindDivingGear: gate OFF, bot AI ON, no gate hook.
+    reset_globals()
+    local AS_reg, hook_reg = install_ai(nil, nil, nil, nil, "Barotrauma.AIObjectiveFindDivingGear")
+    assert_nil(hook_reg.patches["AssignedSuits.PressureGate"])
+    assert_contains(AS_reg.patches["reg_AIObjectiveFindDivingGear"], "FAILED:")
+    assert_contains(AS_reg.patches["PressureGate"], "OFF:")
+    assert_true(AI.pressure_gate_disabled)
+    assert_false(AI.disabled)
+
+    -- Failed PressureGate Hook.Patch keeps patch()'s FAILED: text and disables only the gate.
+    reset_globals()
+    local AS_gp, hook_gp = install_ai(nil, nil, "AssignedSuits.PressureGate")
+    assert_nil(hook_gp.patches["AssignedSuits.PressureGate"])
+    assert_contains(AS_gp.patches["PressureGate"], "FAILED:")
+    assert_true(AI.pressure_gate_disabled)
+    assert_false(AI.disabled)
+
+    -- Failed setup (unlock field or HandlePotentialItems): PressureGate is OFF, no brackets or gate hook.
+    for _, case in ipairs({
+        { field = "currentSearchIndex", method = nil },
+        { field = nil, method = "HandlePotentialItems" },
+    }) do
+        reset_globals()
+        local AS_s, hook_s = install_ai(case.field, case.method)
+        assert_contains(AS_s.patches["PressureGate"], "OFF:")
+        assert_true(AI.pressure_gate_disabled)
+        assert_nil(hook_s.patches["AssignedSuits.FindTargetItemAfter"])
+        assert_nil(hook_s.patches["AssignedSuits.TakeItemBefore"])
+        assert_nil(hook_s.patches["AssignedSuits.TakeItemAfter"])
+        assert_nil(hook_s.patches["AssignedSuits.PressureGate"])
+    end
+
+    -- Failed FindTargetItemBefore or CheckItem: no brackets and no gate hook, PressureGate OFF with patch name.
+    for _, fail_id in ipairs({ "AssignedSuits.FindTargetItemBefore", "AssignedSuits.CheckItem" }) do
+        reset_globals()
+        local AS_m, hook_m = install_ai(nil, nil, fail_id)
+        assert_true(AI.pressure_gate_disabled, fail_id)
+        assert_contains(AS_m.patches["PressureGate"], "OFF:", fail_id)
+        assert_contains(AS_m.patches["PressureGate"], string.gsub(fail_id, "^AssignedSuits%.", ""), fail_id)
+        assert_nil(hook_m.patches["AssignedSuits.FindTargetItemAfter"], fail_id)
+        assert_nil(hook_m.patches["AssignedSuits.TakeItemBefore"], fail_id)
+        assert_nil(hook_m.patches["AssignedSuits.TakeItemAfter"], fail_id)
+        assert_nil(hook_m.patches["AssignedSuits.PressureGate"], fail_id)
+    end
+
+    -- AI.disable turns PressureGate from "on" to OFF, and leaves an already OFF or FAILED status intact.
+    reset_globals()
+    local AS_d = install_ai()
+    assert_eq(AS_d.patches["PressureGate"], "on")
+    AI.disable(AS_d, "CheckItem", "boom")
+    assert_eq(AS_d.patches["PressureGate"],
+        "OFF: bot AI disabled after an error in CheckItem; other mods use their own suit choice")
+
+    local AS_keep_off = install_ai(nil, nil, "AssignedSuits.TakeItemBefore")
+    local prev_off = AS_keep_off.patches["PressureGate"]
+    AI.disable(AS_keep_off, "CheckItem", "boom")
+    assert_eq(AS_keep_off.patches["PressureGate"], prev_off, "existing OFF status not overwritten")
+
+    local AS_keep_fail = install_ai(nil, nil, "AssignedSuits.PressureGate")
+    local prev_fail = AS_keep_fail.patches["PressureGate"]
+    AI.disable(AS_keep_fail, "CheckItem", "boom")
+    assert_eq(AS_keep_fail.patches["PressureGate"], prev_fail, "existing FAILED status not overwritten")
 end)
 
-test("pressure gate: runtime error in gate or bracket callback disables only PressureGate", function()
+test("pressure gate: runtime error in gate or pressure check disables only PressureGate", function()
     -- Error inside the gate body: turns off only the gate, never AI.disabled.
     local w = make_pressure_world()
     local broken = make_suit("Broken")
@@ -6608,23 +6806,35 @@ test("pressure gate: runtime error in gate or bracket callback disables only Pre
     run_patch(w.hook, "FindTargetItemBefore", obj)
     assert_false(check_item(w.hook, obj, s.free), "bot AI CheckItem still works after PressureGate error")
 
-    -- Error inside each bracket callback also turns off only the gate.
-    for _, entry in ipairs({
-        { patch = "FindTargetItemAfter", fn = "on_find_target_after" },
-        { patch = "TakeItemBefore", fn = "on_take_item_before" },
-        { patch = "TakeItemAfter", fn = "on_take_item_after" },
-    }) do
-        reset_globals()
-        local wb = make_pressure_world()
-        AI[entry.fn] = function() error("boom in " .. entry.patch) end
-        run_patch(wb.hook, entry.patch, {})
-        assert_true(AI.pressure_gate_disabled, entry.patch .. " disables gate")
-        assert_false(AI.disabled, entry.patch .. " keeps bot AI on")
-        assert_eq(wb.AS.patches["PressureGate"],
-            "OFF: disabled after an error; other mods use their own suit choice", entry.patch)
-        assert_eq(#wb.AS.once, 1, entry.patch .. " logged once")
-        assert_contains(wb.AS.once[1], entry.patch)
-    end
+    -- The game's pressure check raising inside the scan: hook does not throw, only gate turns off,
+    -- _in_pressure_scan is restored to false, and the error is logged once.
+    reset_globals()
+    local wp = make_pressure_world()
+    wp.set_rule(function() error("pressure boom") end)
+    assert_nil(wp.call_gate(wp.suits.free))
+    assert_true(AI.pressure_gate_disabled)
+    assert_false(AI.disabled)
+    assert_false(AI._in_pressure_scan, "_in_pressure_scan cleared after throw")
+    assert_eq(wp.AS.patches["PressureGate"], "OFF: disabled after an error; other mods use their own suit choice")
+    assert_eq(#wp.AS.once, 1)
+    assert_contains(wp.AS.once[1], "pressure boom")
+    assert_nil(wp.call_gate(wp.suits.free))
+    assert_eq(#wp.AS.once, 1, "logged once only")
+
+    -- Unavailable method on AIObjectiveFindDivingGear raises the unavailable error and disables only the gate.
+    reset_globals()
+    local wu = make_pressure_world()
+    AI.diving_gear_type = {}
+    _G.AIObjectiveFindDivingGear = nil
+    local ok, err = pcall(AI.best_pressure_tier, wu.bot, identifier("deepdiving"), Ownership)
+    assert_false(ok)
+    assert_contains(tostring(err), "IsSuitablePressureProtection is unavailable")
+    assert_false(AI._in_pressure_scan)
+    assert_nil(wu.call_gate(wu.suits.free))
+    assert_true(AI.pressure_gate_disabled)
+    assert_false(AI.disabled)
+    assert_eq(#wu.AS.once, 1)
+    assert_contains(wu.AS.once[1], "IsSuitablePressureProtection is unavailable")
 end)
 
 test("pressure gate: rankForOtherMods config default, load, and status output", function()
@@ -6633,6 +6843,7 @@ test("pressure gate: rankForOtherMods config default, load, and status output", 
     local w = make_pressure_world()
     Commands.console({ "status" }, w.AS)
     assert_contains(w.AS.logs[1], " | rankForOtherMods=true")
+    assert_contains(w.AS.logs[1], " | PressureGate asked=0 demoted=0 depth=0")
     assert_contains(w.AS.logs[2], "PressureGate=on")
     w.AS.logs = {}
     w.AS.Config.rankForOtherMods = false
@@ -6654,8 +6865,7 @@ test("pressure gate: rankForOtherMods config default, load, and status output", 
     assert_false(_G.AssignedSuits.Config.rankForOtherMods)
 end)
 
-test("pressure gate: assignedsuits perf reports microseconds for worn, warm locker and cold scan, or no suits",
-    function()
+test("pressure gate: assignedsuits perf timing lines, error branches and turned-off loop", function()
     local w = make_pressure_world({ suits = {}, world_items = {} })
     local worn = w.make_pg_suit("Worn Suit", BOT_NAME, { root_owner = w.bot })
     local locker_suit = w.make_pg_suit("Locker Suit", nil, { container = w.locker })
@@ -6668,18 +6878,76 @@ test("pressure gate: assignedsuits perf reports microseconds for worn, warm lock
         return ticks * 0.001
     end
     Commands.console({ "perf" }, w.AS)
-    local joined = table.concat(w.AS.logs, "\n")
-    assert_contains(joined, "Pressure gate, worn suit (every frame per suited bot): ")
-    assert_contains(joined, "Pressure gate, locker suit (warm cache): ")
-    assert_contains(joined, "Pressure gate, cold best-tier scan (at most once a second per bot): ")
-    assert_contains(joined, " us")
+    local function find_match(pattern)
+        for _, line in ipairs(w.AS.logs) do
+            if string.match(line, pattern) then return line end
+        end
+        return nil
+    end
+    assert_true(find_match("^Pressure gate, worn suit %(every frame per suited bot, 1000 calls%): [%d.]+ us$") ~= nil,
+        "worn suit line")
+    assert_true(find_match("^Pressure gate, locker suit %(warm cache, 200 calls%): [%d.]+ us$") ~= nil,
+        "locker suit line")
+    local cold_pat = "^Pressure gate, cold best%-tier scan %(at most once a second per bot, 5 calls%): [%d.]+ us$"
+    assert_true(find_match(cold_pat) ~= nil, "cold scan line")
+    assert_eq(AI.gate_stats.asked, 0, "perf leaves live gate_stats untouched")
+    assert_true(has_line(Commands.help_lines(),
+        "  perf - time the mod's scans and the pressure gate (ms and us, for stutter reports)"), "perf help text")
 
-    -- No suits at all: plain "no suits to time".
+    -- No suits at all (successful empty scan): "no suits to time".
     _G.Item.ItemList = {}
     Ownership.invalidate_suit_index()
     w.AS.logs = {}
     Commands.console({ "perf" }, w.AS)
     assert_true(has_line(w.AS.logs, "Pressure gate: no suits to time."), table.concat(w.AS.logs, " / "))
+
+    -- No crew bot: "no crew bot to time with".
+    _G.Item.ItemList = { worn, locker_suit }
+    Ownership.invalidate_suit_index()
+    _G.Character.CharacterList = { w.player }
+    w.AS.logs = {}
+    Commands.console({ "perf" }, w.AS)
+    assert_true(has_line(w.AS.logs, "Pressure gate: no crew bot to time with."), table.concat(w.AS.logs, " / "))
+
+    -- suit_index raising: "suit list unavailable: <err>".
+    _G.Character.CharacterList = { w.player, w.bot }
+    local real_suit_index = Ownership.suit_index
+    Ownership.suit_index = function() error("index exploded") end
+    local ok_err, lines_err = pcall(AI.perf_pressure_gate, w.AS, HomeLocker.clock)
+    Ownership.suit_index = real_suit_index
+    assert_true(ok_err)
+    assert_eq(#lines_err, 1)
+    assert_contains(lines_err[1], "Pressure gate: suit list unavailable: ")
+    assert_contains(lines_err[1], "index exploded")
+
+    -- Gate turns itself off during the locker-suit timing loop: loop stops early and prints the turned-off line.
+    local root_calls = 0
+    local flaky = w.make_pg_suit("Flaky Suit", nil, { container = w.locker })
+    flaky.GetRootInventoryOwner = function()
+        root_calls = root_calls + 1
+        -- Call 1: suit scan; call 2: warmup body; call 3: warmup best_pressure_tier; call 4: first timed loop call.
+        if root_calls >= 4 then error("mid-loop failure") end
+        return w.locker
+    end
+    _G.Item.ItemList = { flaky }
+    Ownership.invalidate_suit_index()
+    w.AS.logs = {}
+    Commands.console({ "perf" }, w.AS)
+    assert_true(AI.pressure_gate_disabled, "gate disabled during loop")
+    assert_true(root_calls < 20, "loop stopped immediately when gate disabled: " .. root_calls)
+    assert_true(has_line(w.AS.logs,
+        "Pressure gate, locker suit (warm cache, 200 calls): failed: the gate turned itself off (see the log)"),
+        table.concat(w.AS.logs, " / "))
+
+    -- Commands.console perf catches a throw from perf_pressure_gate and logs Pressure gate: failed: <err>.
+    local real_perf_gate = AI.perf_pressure_gate
+    AI.perf_pressure_gate = function() error("perf crash") end
+    w.AS.logs = {}
+    local ok_cmd, cmd_err = pcall(Commands.console, { "perf" }, w.AS)
+    AI.perf_pressure_gate = real_perf_gate
+    assert_true(ok_cmd, tostring(cmd_err))
+    assert_contains(w.AS.logs[#w.AS.logs], "Pressure gate: failed: ")
+    assert_contains(w.AS.logs[#w.AS.logs], "perf crash")
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))

@@ -6,6 +6,9 @@
 -- found, or every one unreachable) and the tier gate rejected a suit in that pass, the tier drops to the next one
 -- that has suits and the search restarts. When the gate rejected nothing (a mask search, say), vanilla gives up as
 -- usual. Inside a tier, vanilla's own priorities decide. Masks and other gear are never touched.
+-- For other AI mods that rank suits by AIObjectiveFindDivingGear.IsSuitablePressureProtection (such as Crew
+-- Initiative), an After patch on that check demotes non-held suits below the bot's best tier whenever every usable
+-- suit on the sub holds the pressure at the bot's depth, bracketed out of vanilla's own searches and swaps.
 
 local AI = {}
 
@@ -29,6 +32,7 @@ AI.disabled = false
 -- for PRESSURE_CACHE_SECONDS, bracketed out of vanilla's FindTargetItem and AIController.TakeItem.
 AI.PRESSURE_CACHE_SECONDS = 1
 AI.pressure_gate_disabled = false
+AI.gate_stats = { asked = 0, demoted = 0, depth = 0 }
 AI._in_find_target = false
 AI._in_take_item = false
 AI._in_pressure_scan = false
@@ -197,22 +201,14 @@ function AI.clear_state()
     AI.state = {}
     AI.skipped = {} -- per bot ID: the last search that didn't qualify
     pressure_tier_cache = {}
+    AI.gate_stats = { asked = 0, demoted = 0, depth = 0 }
+    AI._in_find_target = false
+    AI._in_take_item = false
+    AI._in_pressure_scan = false
 end
 
 function AI.clear_pressure_cache()
     pressure_tier_cache = {}
-end
-
-function AI.on_find_target_after()
-    AI._in_find_target = false
-end
-
-function AI.on_take_item_before()
-    AI._in_take_item = true
-end
-
-function AI.on_take_item_after()
-    AI._in_take_item = false
 end
 
 -- True when `item` is worn, carried, or inside something a character carries. Non-raising on Item and Character
@@ -222,6 +218,28 @@ local function is_in_character_inventory(item)
     local owner = item.GetRootInventoryOwner()
     if owner == nil or owner == item then return false end
     return LuaUserData.IsTargetType(owner, "Barotrauma.Character") == true
+end
+
+-- Mirrors Crew Initiative's DivingSuits.IsDisposable: broken or disposable suits are excluded from candidates.
+local function is_disposable_suit(item)
+    local id = try_call(function() return item.Prefab and item.Prefab.Identifier end)
+    if id ~= nil then
+        local low = string.lower(tostring(id))
+        if string.find(low, "brokendivingsuit", 1, true) ~= nil
+            or string.find(low, "disposable", 1, true) ~= nil
+        then
+            return true
+        end
+    end
+    local prefab_name = try_call(function() return item.Prefab and item.Prefab.Name end)
+    if prefab_name ~= nil and string.find(string.lower(tostring(prefab_name)), "disposable", 1, true) ~= nil then
+        return true
+    end
+    local name = try_call(function() return item.Name end)
+    if name ~= nil and string.find(string.lower(tostring(name)), "disposable", 1, true) ~= nil then
+        return true
+    end
+    return false
 end
 
 local function is_pressure_suitable(item, tag, character)
@@ -236,8 +254,9 @@ local function is_pressure_suitable(item, tag, character)
     return suitable == true
 end
 
--- Best tier ("own", "unassigned", "other", or nil) among usable, pressure-suitable suits on the bot's submarine.
--- Cached per bot ID for PRESSURE_CACHE_SECONDS on Ownership.clock().
+-- Best tier ("own", "unassigned", "other", or nil) among usable candidates on the bot's submarine or MainSub.
+-- Returns nil, "depth" if any candidate fails the game's pressure check (so safety always comes first), or
+-- nil, "none" when there are no candidates. Cached per bot ID for PRESSURE_CACHE_SECONDS on Ownership.clock().
 function AI.best_pressure_tier(character, tag, ownership)
     ownership = ownership or get_ownership()
     local bot_id = character.ID
@@ -245,40 +264,46 @@ function AI.best_pressure_tier(character, tag, ownership)
     if bot_id ~= nil then
         local cached = pressure_tier_cache[bot_id]
         if cached ~= nil and now >= cached.at and now - cached.at < AI.PRESSURE_CACHE_SECONDS then
-            return cached.tier
+            return cached.tier, cached.reason
         end
     end
     local best = nil
     local best_rank = 0
-    local sub = character.Submarine
-    if sub == nil and _G.Submarine ~= nil then
-        sub = _G.Submarine.MainSub
-    end
+    local reason = "none"
+    local main_sub = _G.Submarine ~= nil and _G.Submarine.MainSub or nil
+    local sub = character.Submarine or main_sub
     local bot_name = sub ~= nil and ownership.character_name(character) or nil
     if bot_name ~= nil then
-        local own_rank = TIER_RANK.own
         for _, suit in ipairs(ownership.suit_index()) do
+            local suit_sub = suit.Submarine
             if suit.Removed ~= true
+                and suit.HasTag("deepdiving") ~= false
                 and (tonumber(suit.ConditionPercentage) or 0) > 10
                 and suit.OrderedToBeIgnored ~= true
-                and suit.Submarine == sub
+                and suit_sub ~= nil and (suit_sub == sub or suit_sub == main_sub)
                 and suit.HasTag("ignoredbyai") ~= true
+                and not is_disposable_suit(suit)
                 and not is_in_character_inventory(suit)
             then
+                if not is_pressure_suitable(suit, tag, character) then
+                    best = nil
+                    reason = "depth"
+                    break
+                end
                 local tier = AI.classify_suit(suit, bot_name, ownership)
                 local rank = TIER_RANK[tier] or 0
-                if rank > best_rank and is_pressure_suitable(suit, tag, character) then
+                if rank > best_rank then
                     best = tier
                     best_rank = rank
-                    if best_rank >= own_rank then break end
+                    reason = nil
                 end
             end
         end
     end
     if bot_id ~= nil then
-        pressure_tier_cache[bot_id] = { tier = best, at = now }
+        pressure_tier_cache[bot_id] = { tier = best, reason = reason, at = now }
     end
-    return best
+    return best, reason
 end
 
 local function disable_pressure_gate(AS, context, err)
@@ -308,14 +333,22 @@ local function pressure_gate_body(ptable, AS)
     if not ownership.is_diving_suit(item) then return end
     local bot_name = ownership.character_name(character)
     if bot_name == nil then return end
-    local best = AI.best_pressure_tier(character, tag, ownership)
-    if best == nil then return end
+    AI.gate_stats.asked = AI.gate_stats.asked + 1
+    local best, reason = AI.best_pressure_tier(character, tag, ownership)
+    if best == nil then
+        if reason == "depth" then
+            AI.gate_stats.depth = AI.gate_stats.depth + 1
+        end
+        return
+    end
     if AI.allowed(AI.classify_suit(item, bot_name, ownership), best) then return end
+    AI.gate_stats.demoted = AI.gate_stats.demoted + 1
     return false
 end
 
 -- After Barotrauma.AIObjectiveFindDivingGear.IsSuitablePressureProtection: returns false only when every gate
--- condition holds, and nothing otherwise. Early exits S1.1-S1.3 are plain field reads with no closure, table or pcall.
+-- condition holds, and nothing otherwise. The cheap early exits (disabled flags, brackets, config, original result)
+-- are plain field reads with no closure, table or pcall.
 local function make_pressure_gate(AS)
     return function(_, ptable)
         if AI.pressure_gate_disabled or AI.disabled then return end
@@ -355,9 +388,17 @@ function AI.perf_pressure_gate(AS, clock_fn, runs)
             break
         end
     end
+    if bot == nil then
+        return { "Pressure gate: no crew bot to time with." }
+    end
+
+    local ok_suits, suit_list = pcall(own.suit_index)
+    if not ok_suits then
+        return { "Pressure gate: suit list unavailable: " .. tostring(suit_list) }
+    end
 
     local worn_suit, locker_suit = nil, nil
-    for _, suit in ipairs(try_call(own.suit_index) or {}) do
+    for _, suit in ipairs(suit_list or {}) do
         if try_call(function() return suit.Removed end) ~= true then
             local ok_held, held = pcall(is_in_character_inventory, suit)
             if ok_held and held then
@@ -370,7 +411,7 @@ function AI.perf_pressure_gate(AS, clock_fn, runs)
         end
     end
 
-    if bot == nil or (worn_suit == nil and locker_suit == nil) then
+    if worn_suit == nil and locker_suit == nil then
         return { "Pressure gate: no suits to time." }
     end
 
@@ -380,48 +421,70 @@ function AI.perf_pressure_gate(AS, clock_fn, runs)
         if ok_id and id ~= nil then tag = id end
     end
 
+    local saved_stats = {
+        asked = AI.gate_stats.asked,
+        demoted = AI.gate_stats.demoted,
+        depth = AI.gate_stats.depth,
+    }
     local gate = make_pressure_gate(AS)
     local lines = {}
     local function time_us(label, n, warmup_fn, fn)
+        if AI.pressure_gate_disabled then
+            lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
+            return
+        end
         local ok, err = pcall(warmup_fn)
         if not ok then
             lines[#lines + 1] = label .. ": failed: " .. tostring(err)
             return
         end
+        if AI.pressure_gate_disabled then
+            lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
+            return
+        end
         local start = clock_fn()
-        for _ = 1, n do fn() end
+        for _ = 1, n do
+            fn()
+            if AI.pressure_gate_disabled then
+                lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
+                return
+            end
+        end
         lines[#lines + 1] = string.format("%s: %.1f us", label, (clock_fn() - start) * 1000000 / n)
     end
 
+    local worn_label = "Pressure gate, worn suit (every frame per suited bot, 1000 calls)"
     if worn_suit ~= nil then
         local ptable = { item = worn_suit, tag = tag, character = bot, OriginalReturnValue = true }
-        time_us("Pressure gate, worn suit (every frame per suited bot)", 1000,
+        time_us(worn_label, 1000,
             function() pressure_gate_body(ptable, AS) end,
             function() gate(nil, ptable) end)
     else
-        lines[#lines + 1] = "Pressure gate, worn suit (every frame per suited bot): no suits to time."
+        lines[#lines + 1] = worn_label .. ": no suits to time."
     end
 
+    local locker_label = "Pressure gate, locker suit (warm cache, 200 calls)"
     if locker_suit ~= nil then
         local ptable = { item = locker_suit, tag = tag, character = bot, OriginalReturnValue = true }
         AI.clear_pressure_cache()
-        time_us("Pressure gate, locker suit (warm cache)", 200,
+        time_us(locker_label, 200,
             function() pressure_gate_body(ptable, AS) end,
             function() gate(nil, ptable) end)
     else
-        lines[#lines + 1] = "Pressure gate, locker suit (warm cache): no suits to time."
+        lines[#lines + 1] = locker_label .. ": no suits to time."
     end
 
-    time_us("Pressure gate, cold best-tier scan (at most once a second per bot)", runs,
-        function()
-            AI.clear_pressure_cache()
-            AI.best_pressure_tier(bot, tag, own)
-        end,
-        function()
-            AI.clear_pressure_cache()
-            AI.best_pressure_tier(bot, tag, own)
-        end)
+    local function cold_scan()
+        AI.clear_pressure_cache()
+        AI.best_pressure_tier(bot, tag, own)
+    end
+    local cold_label = "Pressure gate, cold best-tier scan (at most once a second per bot, "
+        .. runs .. (runs == 1 and " call)" or " calls)")
+    time_us(cold_label, runs, cold_scan, cold_scan)
     AI.clear_pressure_cache()
+    AI.gate_stats.asked = saved_stats.asked
+    AI.gate_stats.demoted = saved_stats.demoted
+    AI.gate_stats.depth = saved_stats.depth
     return lines
 end
 
@@ -477,9 +540,6 @@ function AI.install(AS, authoritative)
     AI.clear_state()
     AI.disabled = false
     AI.pressure_gate_disabled = false
-    AI._in_find_target = false
-    AI._in_take_item = false
-    AI._in_pressure_scan = false
     AI.diving_gear_type = nil
     if not authoritative then return end
 
@@ -516,6 +576,11 @@ function AI.install(AS, authoritative)
         return ok
     end
 
+    local function gate_off(why)
+        AI.pressure_gate_disabled = true
+        patches["PressureGate"] = "OFF: " .. why .. "; other mods use their own suit choice"
+    end
+
     local ready = register("reg_AIObjectiveGetItem", class_name)
     ready = register("reg_CandidateList", AI.CANDIDATE_LIST_TYPE) and ready
     for _, field_name in ipairs({
@@ -523,17 +588,17 @@ function AI.install(AS, authoritative)
     }) do
         ready = unlock_field(field_name) and ready
     end
-    local function setup_failed(reason)
+    local function setup_failed(why)
+        local reason = "OFF: " .. why .. "; bots use vanilla suit choice"
         for _, name in ipairs(AI_PATCHES) do
             local current = patches[name]
             if current == nil or string.sub(current, 1, 6) ~= "FAILED" then patches[name] = reason end
         end
-        AI.pressure_gate_disabled = true
-        patches["PressureGate"] = "OFF: setup failed; other mods use their own suit choice"
+        gate_off(why)
         AS.log("bot suit preference is off: " .. reason)
     end
     if not ready then
-        setup_failed("OFF: setup failed; bots use vanilla suit choice")
+        setup_failed("setup failed")
         return
     end
 
@@ -550,7 +615,7 @@ function AI.install(AS, authoritative)
         end
         AS.Watch.suit_choice(instance, result)
     end, Hook.HookMethodType.After) then
-        setup_failed("OFF: HandlePotentialItems patch failed; bots use vanilla suit choice")
+        setup_failed("HandlePotentialItems patch failed")
         return
     end
 
@@ -594,9 +659,7 @@ function AI.install(AS, authoritative)
 
     if not (searching and gating) then
         AI.disable(AS, "install", "a bot AI patch failed to install")
-        AI.pressure_gate_disabled = true
-        patches["PressureGate"] = "OFF: " .. (not searching and "FindTargetItemBefore" or "CheckItem")
-            .. " patch failed; other mods use their own suit choice"
+        gate_off((not searching and "FindTargetItemBefore" or "CheckItem") .. " patch failed")
         Hook.Add("roundEnd", "AssignedSuits.AIRoundEnd", AI.clear_state)
         return
     end
@@ -605,38 +668,38 @@ function AI.install(AS, authoritative)
     -- AIController.TakeItem has one overload and its 8th parameter is IEnumerable<Identifier> (an interface, which
     -- LuaCs's GetType rejects when parameterTypes are passed), so TakeItem is patched without parameterTypes.
     local find_after_ok = patch("FindTargetItemAfter", "FindTargetItem", nil, function()
-        local ok, err = pcall(AI.on_find_target_after)
-        if not ok then disable_pressure_gate(AS, "FindTargetItemAfter", err) end
+        AI._in_find_target = false
     end, Hook.HookMethodType.After)
     local take_before_ok = find_after_ok and patch("TakeItemBefore", "TakeItem", nil, function()
-        local ok, err = pcall(AI.on_take_item_before)
-        if not ok then disable_pressure_gate(AS, "TakeItemBefore", err) end
+        AI._in_take_item = true
     end, Hook.HookMethodType.Before, "Barotrauma.AIController")
     local take_after_ok = take_before_ok and patch("TakeItemAfter", "TakeItem", nil, function()
-        local ok, err = pcall(AI.on_take_item_after)
-        if not ok then disable_pressure_gate(AS, "TakeItemAfter", err) end
+        AI._in_take_item = false
     end, Hook.HookMethodType.After, "Barotrauma.AIController")
 
     if not take_after_ok then
-        AI.pressure_gate_disabled = true
-        patches["PressureGate"] = "OFF: bracket patch failed; other mods use their own suit choice"
+        gate_off("bracket patch failed")
         AS.log("pressure gate is off: a bracket patch failed to install")
     else
         local dg_class = "Barotrauma.AIObjectiveFindDivingGear"
-        local reg_dg = register("reg_AIObjectiveFindDivingGear", dg_class)
-        local ok_st, static_dg = pcall(function() return LuaUserData.CreateStatic(dg_class) end)
-        AI.diving_gear_type = (ok_st and static_dg ~= nil) and static_dg or _G.AIObjectiveFindDivingGear
-        if not reg_dg or AI.diving_gear_type == nil then
-            AI.pressure_gate_disabled = true
-            patches["PressureGate"] = "OFF: could not bind AIObjectiveFindDivingGear;"
-                .. " other mods use their own suit choice"
-            AS.log("pressure gate is off: could not bind " .. dg_class)
+        if not register("reg_AIObjectiveFindDivingGear", dg_class) then
+            gate_off("could not register AIObjectiveFindDivingGear")
+            AS.log("pressure gate is off: could not register " .. dg_class)
         else
-            local gate_ok = patch("PressureGate", "IsSuitablePressureProtection",
-                { "Barotrauma.Item", "Barotrauma.Identifier", "Barotrauma.Character" },
-                make_pressure_gate(AS), Hook.HookMethodType.After, dg_class)
-            if not gate_ok then
-                AI.pressure_gate_disabled = true
+            local ok_st, static_dg = pcall(function() return LuaUserData.CreateStatic(dg_class) end)
+            AI.diving_gear_type = (ok_st and static_dg ~= nil) and static_dg or _G.AIObjectiveFindDivingGear
+            if AI.diving_gear_type == nil then
+                local why = "could not bind AIObjectiveFindDivingGear"
+                if not ok_st then why = why .. ": " .. tostring(static_dg) end
+                gate_off(why)
+                AS.log("pressure gate is off: " .. why)
+            else
+                local gate_ok = patch("PressureGate", "IsSuitablePressureProtection",
+                    { "Barotrauma.Item", "Barotrauma.Identifier", "Barotrauma.Character" },
+                    make_pressure_gate(AS), Hook.HookMethodType.After, dg_class)
+                if not gate_ok then
+                    AI.pressure_gate_disabled = true
+                end
             end
         end
     end
