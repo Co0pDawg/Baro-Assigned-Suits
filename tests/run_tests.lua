@@ -6504,7 +6504,7 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
         { label = "Removed", opts = { removed = true } },
         { label = "ConditionPercentage == 10 (boundary)", opts = { cond = 10 } },
         { label = "held by a character", opts = { held = true } },
-        { label = "tagged ignoredbyai", opts = { tags = SUIT_TAGS .. ",ignoredbyai" } },
+        { label = "tagged ignorebyai", opts = { tags = SUIT_TAGS .. ",ignorebyai" } },
         { label = "OrderedToBeIgnored", opts = { ordered_ignored = true } },
         { label = "on another submarine", opts = { other_sub = true } },
         { label = "unsuitable by game rule", opts = { unsuitable = true } },
@@ -6537,10 +6537,11 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
         { label = "removed", opts = { removed = true } },
         { label = "held by a character", opts = { held = true } },
         { label = "other submarine", opts = { other_sub = true } },
+        { label = "no submarine (loose in the water)", opts = { no_sub = true } },
         { label = "other team's submarine", opts = { other_sub = true, sub_fields = { TeamID = "Team2" } } },
         { label = "crew-team outpost", opts = { other_sub = true,
             sub_fields = { TeamID = "Team1", Info = { IsOutpost = true } } } },
-        { label = "tagged ignoredbyai", opts = { tags = SUIT_TAGS .. ",ignoredbyai" } },
+        { label = "tagged ignorebyai", opts = { tags = SUIT_TAGS .. ",ignorebyai" } },
         { label = "OrderedToBeIgnored", opts = { ordered_ignored = true } },
         { label = "disposable prefab identifier (brokendivingsuit)", opts = { identifier = "BrokenDivingSuit" } },
         { label = "disposable prefab identifier (disposable)", opts = { identifier = "mod_DisposableSuit" } },
@@ -6557,6 +6558,7 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
         local own = w.make_pg_suit("Own", BOT_NAME)
         local free = w.make_pg_suit("Free", nil)
         local outside = w.make_pg_suit(sopts.name or "Outside", nil, sopts)
+        if sopts.no_sub then outside.Submarine = nil end
         w.set_rule(function(item) return item ~= outside end)
         _G.Item.ItemList = { own, free, outside }
         Ownership.invalidate_suit_index()
@@ -6632,6 +6634,19 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
     assert_eq(AI.best_pressure_tier(wshuttle.bot, identifier("deepdiving"), Ownership), "own",
         "bot on second sub sees own suit on MainSub")
     assert_false(wshuttle.call_gate(free_on_shuttle), "unassigned suit on shuttle demoted against own on MainSub")
+
+    -- An unsafe suit on the bot's own submarine, when that is not the main one, silences the gate.
+    reset_globals()
+    local wown = make_pressure_world({ suits = {}, world_items = {} })
+    wown.bot.Submarine = wown.sub2
+    local own_main2 = wown.make_pg_suit("Own Main", BOT_NAME, { sub_set = true, sub = wown.sub1 })
+    local free_main2 = wown.make_pg_suit("Free Main", nil, { sub_set = true, sub = wown.sub1 })
+    local unsafe_here = wown.make_pg_suit("Unsafe Here", nil, { sub_set = true, sub = wown.sub2 })
+    wown.set_rule(function(item) return item ~= unsafe_here end)
+    _G.Item.ItemList = { own_main2, free_main2, unsafe_here }
+    Ownership.invalidate_suit_index()
+    assert_nil(wown.call_gate(free_main2), "unsafe suit on the bot's own non-main submarine silences the gate")
+    assert_eq(AI.gate_stats.depth, 1)
 
     -- Bot with no Submarine (outside) falls back to Submarine.MainSub only.
     reset_globals()
@@ -7189,7 +7204,7 @@ test("pressure gate: non-tier items never set best tier; those in the safety set
     local safety_only_cases = {
         { label = "10% condition suit", sopts = { cond = 10 } },
         { outside = true, label = "ordered-ignored suit", sopts = { ordered_ignored = true } },
-        { outside = true, label = "ignoredbyai suit", sopts = { tags = SUIT_TAGS .. ",ignoredbyai" } },
+        { outside = true, label = "ignorebyai suit", sopts = { tags = SUIT_TAGS .. ",ignorebyai" } },
         { outside = true, label = "disposable (brokendivingsuit id)", sopts = { identifier = "BrokenDivingSuit" } },
         { outside = true, label = "disposable (disposable id)", sopts = { identifier = "mod_DisposableSuit" } },
         { outside = true, label = "disposable (prefab name)", sopts = { prefab_name = "Disposable Diving Suit" } },

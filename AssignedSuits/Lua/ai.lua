@@ -334,7 +334,7 @@ function AI.best_pressure_tier(character, tag, ownership)
             if suit.Removed ~= true
                 and suit_sub ~= nil and in_safety_sub(suit_sub, sub, main_sub)
                 and suit.OrderedToBeIgnored ~= true
-                and suit.HasTag("ignoredbyai") ~= true
+                and suit.HasTag("ignorebyai") ~= true
                 and not is_disposable_suit(suit)
                 and not is_in_character_inventory(suit)
             then
