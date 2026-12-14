@@ -380,7 +380,8 @@ function Commands.console(args, AS)
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
             .. " | tooltip=" .. tostring(AS.Config.enableTooltip)
             .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true)
-            .. " | dismissIndoorSuits=" .. tostring(indoor_in_force(AS)))
+            .. " | dismissIndoorSuits=" .. tostring(indoor_in_force(AS))
+            .. " | rankForOtherMods=" .. tostring(AS.Config.rankForOtherMods ~= false))
         local patch_list = {}
         for k, v in pairs(AS.patches or {}) do
             patch_list[#patch_list + 1] = k .. "=" .. tostring(v)
@@ -458,7 +459,7 @@ function Commands.console(args, AS)
             AS.log("assignedsuits perf only works on the server or in singleplayer.")
             return
         end
-        local ok, lines = pcall(AS.HomeLocker.perf)
+        local ok, lines = pcall(AS.HomeLocker.perf, nil, AS)
         if not ok then
             AS.log("Could not run assignedsuits perf: " .. tostring(lines))
             return
