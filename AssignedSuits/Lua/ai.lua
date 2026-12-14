@@ -7,8 +7,9 @@
 -- that has suits and the search restarts. When the gate rejected nothing (a mask search, say), vanilla gives up as
 -- usual. Inside a tier, vanilla's own priorities decide. Masks and other gear are never touched.
 -- For other AI mods that rank suits by AIObjectiveFindDivingGear.IsSuitablePressureProtection (such as Crew
--- Initiative), an After patch on that check demotes non-held suits below the bot's best tier whenever every usable
--- suit on the sub holds the pressure at the bot's depth, bracketed out of vanilla's own searches and swaps.
+-- Initiative), an After patch on that check demotes non-held suits below the bot's best tier whenever every
+-- non-held deepdiving suit a picker could take holds the pressure at the bot's depth with PRESSURE_HEADROOM to
+-- spare, bracketed out of vanilla's own searches and swaps.
 
 local AI = {}
 
@@ -31,6 +32,7 @@ AI.disabled = false
 -- Pressure-protection gate (for other AI mods such as Crew Initiative): caches each bot's best available tier
 -- for PRESSURE_CACHE_SECONDS, bracketed out of vanilla's FindTargetItem and AIController.TakeItem.
 AI.PRESSURE_CACHE_SECONDS = 1
+AI.PRESSURE_HEADROOM = 250
 AI.pressure_gate_disabled = false
 AI.gate_stats = { asked = 0, demoted = 0, depth = 0 }
 AI._in_find_target = false
@@ -254,9 +256,60 @@ local function is_pressure_suitable(item, tag, character)
     return suitable == true
 end
 
--- Best tier ("own", "unassigned", "other", or nil) among usable candidates on the bot's submarine or MainSub.
--- Returns nil, "depth" if any candidate fails the game's pressure check (so safety always comes first), or
--- nil, "none" when there are no candidates. Cached per bot ID for PRESSURE_CACHE_SECONDS on Ownership.clock().
+local function get_loaded_level()
+    return _G.Level ~= nil and _G.Level.Loaded or nil
+end
+
+local function get_level_depth(loaded, character)
+    return loaded.GetRealWorldDepth(character.WorldPosition.Y)
+end
+
+-- Real-world depth at the character's position (0 when no level is loaded, matching AIObjectiveFindDivingGear.cs:224),
+-- or nil when the level or depth cannot be read.
+local function read_character_depth(character)
+    local ok_lvl, loaded = pcall(get_loaded_level)
+    if not ok_lvl then return nil end
+    if loaded == nil then return 0 end
+    local ok_depth, depth = pcall(get_level_depth, loaded, character)
+    if not ok_depth or type(depth) ~= "number" or depth ~= depth then return nil end
+    return depth
+end
+
+local function get_wearable_pressure(item)
+    if item.GetComponentString == nil then return nil end
+    local wearable = item.GetComponentString("Wearable")
+    if wearable == nil then return nil end
+    return wearable.PressureProtection
+end
+
+local function read_pressure_protection(item)
+    local ok, rating = pcall(get_wearable_pressure, item)
+    if not ok or type(rating) ~= "number" or rating ~= rating then return nil end
+    return rating
+end
+
+local function is_crew_sub(suit_sub)
+    local team1 = _G.CharacterTeamType.Team1
+    if suit_sub.TeamID ~= team1 then return false end
+    local info = suit_sub.Info
+    return info == nil or info.IsOutpost ~= true
+end
+
+-- Whether another mod's picker could take a suit from suit_sub: the bot's submarine, MainSub, or a crew-team
+-- submarine that is not an outpost, such as a docked drone (Crew Initiative, SecurityGear.GetCandidateItems). A team
+-- or outpost flag that cannot be read counts as yes.
+local function in_safety_sub(suit_sub, sub, main_sub)
+    if suit_sub == sub or suit_sub == main_sub then return true end
+    local ok, hit = pcall(is_crew_sub, suit_sub)
+    return not ok or hit == true
+end
+
+-- Best tier ("own", "unassigned", "other", or nil) among tier-set suits on the bot's submarine or MainSub, gated by
+-- a wider safety set: every non-held deepdiving item, in any condition and outer-clothes or not, on those submarines
+-- or another crew-team submarine, that is not ignored and not disposable (no Crew Initiative picker takes an ignored
+-- or disposable suit, and it stocks lockers with disposable ones). Returns nil, "depth" if any safety-set item fails
+-- the game's pressure check or the headroom margin (or has unreadable depth/rating), or nil, "none" when the tier set
+-- is empty. Cached per bot ID for PRESSURE_CACHE_SECONDS on Ownership.clock().
 function AI.best_pressure_tier(character, tag, ownership)
     ownership = ownership or get_ownership()
     local bot_id = character.ID
@@ -274,13 +327,13 @@ function AI.best_pressure_tier(character, tag, ownership)
     local sub = character.Submarine or main_sub
     local bot_name = sub ~= nil and ownership.character_name(character) or nil
     if bot_name ~= nil then
-        for _, suit in ipairs(ownership.suit_index()) do
+        local depth_read = false
+        local depth = nil
+        for _, suit in ipairs(ownership.deepdiving_index()) do
             local suit_sub = suit.Submarine
             if suit.Removed ~= true
-                and suit.HasTag("deepdiving") ~= false
-                and (tonumber(suit.ConditionPercentage) or 0) > 10
+                and suit_sub ~= nil and in_safety_sub(suit_sub, sub, main_sub)
                 and suit.OrderedToBeIgnored ~= true
-                and suit_sub ~= nil and (suit_sub == sub or suit_sub == main_sub)
                 and suit.HasTag("ignoredbyai") ~= true
                 and not is_disposable_suit(suit)
                 and not is_in_character_inventory(suit)
@@ -290,12 +343,27 @@ function AI.best_pressure_tier(character, tag, ownership)
                     reason = "depth"
                     break
                 end
-                local tier = AI.classify_suit(suit, bot_name, ownership)
-                local rank = TIER_RANK[tier] or 0
-                if rank > best_rank then
-                    best = tier
-                    best_rank = rank
-                    reason = nil
+                if not depth_read then
+                    depth_read = true
+                    depth = read_character_depth(character)
+                end
+                local rating = depth ~= nil and read_pressure_protection(suit) or nil
+                if depth == nil or rating == nil or rating < depth + 500 + AI.PRESSURE_HEADROOM then
+                    best = nil
+                    reason = "depth"
+                    break
+                end
+                if (suit_sub == sub or suit_sub == main_sub)
+                    and (tonumber(suit.ConditionPercentage) or 0) > 10
+                    and ownership.is_diving_suit(suit)
+                then
+                    local tier = AI.classify_suit(suit, bot_name, ownership)
+                    local rank = TIER_RANK[tier] or 0
+                    if rank > best_rank then
+                        best = tier
+                        best_rank = rank
+                        reason = nil
+                    end
                 end
             end
         end
@@ -397,7 +465,7 @@ function AI.perf_pressure_gate(AS, clock_fn, runs)
         return { "Pressure gate: suit list unavailable: " .. tostring(suit_list) }
     end
 
-    local worn_suit, locker_suit = nil, nil
+    local worn_suit, locker_suit, lookup_err = nil, nil, nil
     for _, suit in ipairs(suit_list or {}) do
         if try_call(function() return suit.Removed end) ~= true then
             local ok_held, held = pcall(is_in_character_inventory, suit)
@@ -407,11 +475,16 @@ function AI.perf_pressure_gate(AS, clock_fn, runs)
                 if locker_suit == nil or (suit.Container ~= nil and locker_suit.Container == nil) then
                     locker_suit = suit
                 end
+            elseif lookup_err == nil then
+                lookup_err = held
             end
         end
     end
 
     if worn_suit == nil and locker_suit == nil then
+        if lookup_err ~= nil then
+            return { "Pressure gate: suit lookup failed: " .. tostring(lookup_err) }
+        end
         return { "Pressure gate: no suits to time." }
     end
 

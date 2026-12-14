@@ -27,8 +27,8 @@ local STUB_GLOBALS = {
     "AssignedSuits", "Character", "Item", "Game", "Hook", "LuaUserData", "Descriptors", "CLIENT", "SERVER", "GUI",
     "Color", "ChatMessage", "ChatMessageType", "Networking", "DeliveryMethod", "ClientPermissions", "Entity",
     "Inventory", "Keys", "PlayerInput", "RichString", "ColoredText", "File", "json", "InvSlotType", "Client",
-    "Submarine", "ConfigService", "SettingControl", "SettingBase", "ContentPackageManager",
-    "AIObjectiveFindDivingGear", "Identifier",
+    "Submarine", "Level", "ConfigService", "SettingControl", "SettingBase", "ContentPackageManager",
+    "AIObjectiveFindDivingGear", "Identifier", "CharacterTeamType",
 }
 
 local REAL_CLOCK = HomeLocker.clock
@@ -6256,12 +6256,15 @@ local function make_pressure_world(opts)
         ch._is_character = true
         ch.Submarine = copts and copts.sub_set and copts.sub or sub1
         ch.TeamID = (copts and copts.team) or "Team1"
+        ch.WorldPosition = copts and copts.world_pos ~= nil and copts.world_pos
+            or { Y = (copts and copts.world_y) or 0 }
         return ch
     end
 
     local function make_pg_suit(name, owner, sopts)
         sopts = sopts or {}
         local suit = make_suit(name, owner, sopts.tags)
+        if sopts.allowed_slots ~= nil then suit.AllowedSlots = sopts.allowed_slots end
         if sopts.identifier ~= nil then suit.Prefab.Identifier = sopts.identifier end
         if sopts.prefab_name ~= nil then suit.Prefab.Name = sopts.prefab_name end
         suit.ConditionPercentage = sopts.cond ~= nil and sopts.cond or 100
@@ -6269,6 +6272,18 @@ local function make_pressure_world(opts)
         suit.OrderedToBeIgnored = sopts.ordered_ignored == true
         suit.Submarine = sopts.sub_set and sopts.sub or sub1
         suit.Container = sopts.container
+        local rating = sopts.rating
+        if rating == nil then rating = 4000 end
+        if sopts.get_component ~= nil then
+            suit.GetComponentString = sopts.get_component
+        elseif sopts.no_get_component ~= true then
+            suit.GetComponentString = function(comp_name)
+                if comp_name == "Wearable" and rating ~= false then
+                    return { PressureProtection = rating }
+                end
+                return nil
+            end
+        end
         local root = sopts.root_owner
         suit.GetRootInventoryOwner = function()
             if root ~= nil then return root end
@@ -6300,9 +6315,24 @@ local function make_pressure_world(opts)
     hook_ref = hook
     Ownership.clock = function() return now end
 
+    local depth = opts.depth ~= nil and opts.depth or 1000
+    if opts.level == false then
+        _G.Level = { Loaded = nil }
+    elseif opts.level ~= nil then
+        _G.Level = opts.level
+    else
+        _G.Level = {
+            Loaded = {
+                GetRealWorldDepth = function(y)
+                    return depth - (y or 0)
+                end,
+            },
+        }
+    end
     local bot = make_pg_char({ name = BOT_NAME })
     local player = make_pg_char({ name = "Captain", is_bot = false })
     _G.Submarine = { MainSub = sub1 }
+    _G.CharacterTeamType = { Team1 = "Team1" }
     _G.Game = { IsSingleplayer = true }
 
     local suits = opts.suits
@@ -6334,6 +6364,7 @@ local function make_pressure_world(opts)
         calls = function() return dg_calls end,
         set_calls = function(n) dg_calls = n end,
         set_now = function(t) now = t end,
+        set_depth = function(d) depth = d end,
         set_rule = function(fn) suit_rule = fn end,
     }
 end
@@ -6500,23 +6531,81 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
         assert_nil(w.call_gate(free), c.label .. " must exclude own suit so free is not demoted")
     end
 
-    -- Non-candidates (missing deepdiving or disposable) do not trigger depth silence even when unsuitable.
+    -- Items outside the safety set (no deepdiving tag, removed, held, other sub) do not trigger depth silence.
     for _, c in ipairs({
         { label = "no deepdiving", opts = { tags = "diving,divingsuit,human" } },
-        { label = "brokendivingsuit id", opts = { identifier = "brokendivingsuit" } },
-        { label = "disposable id", opts = { identifier = "DisposableSuit" } },
-        { label = "disposable name", opts = { name = "Disposable Suit", prefab_name = "Diving Suit" } },
+        { label = "removed", opts = { removed = true } },
+        { label = "held by a character", opts = { held = true } },
+        { label = "other submarine", opts = { other_sub = true } },
+        { label = "other team's submarine", opts = { other_sub = true, sub_fields = { TeamID = "Team2" } } },
+        { label = "crew-team outpost", opts = { other_sub = true,
+            sub_fields = { TeamID = "Team1", Info = { IsOutpost = true } } } },
+        { label = "tagged ignoredbyai", opts = { tags = SUIT_TAGS .. ",ignoredbyai" } },
+        { label = "OrderedToBeIgnored", opts = { ordered_ignored = true } },
+        { label = "disposable prefab identifier (brokendivingsuit)", opts = { identifier = "BrokenDivingSuit" } },
+        { label = "disposable prefab identifier (disposable)", opts = { identifier = "mod_DisposableSuit" } },
+        { label = "disposable prefab name", opts = { prefab_name = "Disposable Diving Suit" } },
+        { label = "disposable item name", opts = { name = "Disposable Suit", prefab_name = "Diving Suit" } },
     }) do
         reset_globals()
         local w = make_pressure_world({ suits = {}, world_items = {} })
+        local sopts = {}
+        for k, v in pairs(c.opts) do sopts[k] = v end
+        if sopts.held then sopts.root_owner = w.player end
+        if sopts.other_sub then sopts.sub_set, sopts.sub = true, w.sub2 end
+        for k, v in pairs(sopts.sub_fields or {}) do w.sub2[k] = v end
         local own = w.make_pg_suit("Own", BOT_NAME)
         local free = w.make_pg_suit("Free", nil)
-        local ignored = w.make_pg_suit(c.opts.name or "Ignored", nil, c.opts)
-        w.set_rule(function(item) return item ~= ignored end)
-        _G.Item.ItemList = { own, free, ignored }
+        local outside = w.make_pg_suit(sopts.name or "Outside", nil, sopts)
+        w.set_rule(function(item) return item ~= outside end)
+        _G.Item.ItemList = { own, free, outside }
         Ownership.invalidate_suit_index()
-        assert_false(w.call_gate(free), c.label .. ": non-candidate must not silence gate")
+        assert_false(w.call_gate(free), c.label .. ": item outside safety set must not silence gate")
         assert_eq(AI.gate_stats.depth, 0, c.label)
+    end
+
+    -- A suit on another crew-team submarine that is not an outpost (a docked drone) is in the safety set, and so is
+    -- one whose submarine's team or outpost flag cannot be read. It never sets the best tier.
+    for _, c in ipairs({
+        { label = "crew-team drone", fields = { TeamID = "Team1", Info = { IsOutpost = false } } },
+        { label = "crew-team sub without Info", fields = { TeamID = "Team1" } },
+        { label = "TeamID getter throws", throws = "TeamID" },
+        { label = "Info getter throws", fields = { TeamID = "Team1" }, throws = "Info" },
+        { label = "no CharacterTeamType global", fields = { TeamID = "Team1" }, no_enum = true },
+    }) do
+        reset_globals()
+        local w = make_pressure_world({ suits = {}, world_items = {} })
+        local drone = { ID = 9, Name = "Drone" }
+        for k, v in pairs(c.fields or {}) do drone[k] = v end
+        if c.throws then
+            local fields = c.fields or {}
+            drone = setmetatable({ ID = 9, Name = "Drone" }, { __index = function(_, key)
+                if key == c.throws then error("sub boom") end
+                return fields[key]
+            end })
+        end
+        if c.no_enum then _G.CharacterTeamType = nil end
+        local own = w.make_pg_suit("Own", BOT_NAME)
+        local free = w.make_pg_suit("Free", nil)
+        local on_drone = w.make_pg_suit("Drone Suit", nil, { sub_set = true, sub = drone })
+        _G.Item.ItemList = { own, free, on_drone }
+        Ownership.invalidate_suit_index()
+        assert_false(w.call_gate(free), c.label .. ": a safe drone suit leaves the gate on")
+        w.set_rule(function(item) return item ~= on_drone end)
+        AI.clear_state()
+        assert_nil(w.call_gate(free), c.label .. ": an unsafe drone suit silences the gate")
+        assert_eq(AI.gate_stats.depth, 1, c.label)
+        assert_false(AI.pressure_gate_disabled, c.label)
+
+        reset_globals()
+        local wt = make_pressure_world({ suits = {}, world_items = {} })
+        local drone2 = { ID = 9, Name = "Drone", TeamID = "Team1" }
+        local own_on_drone = wt.make_pg_suit("Own Drone", BOT_NAME, { sub_set = true, sub = drone2 })
+        local free_main = wt.make_pg_suit("Free", nil)
+        _G.Item.ItemList = { own_on_drone, free_main }
+        Ownership.invalidate_suit_index()
+        assert_eq(AI.best_pressure_tier(wt.bot, identifier("deepdiving"), Ownership), "unassigned",
+            c.label .. ": a drone suit never sets the best tier")
     end
 
     -- Positive 10% boundary: 10.1% qualifies, so free IS demoted.
@@ -6948,6 +7037,313 @@ test("pressure gate: assignedsuits perf timing lines, error branches and turned-
     assert_true(ok_cmd, tostring(cmd_err))
     assert_contains(w.AS.logs[#w.AS.logs], "Pressure gate: failed: ")
     assert_contains(w.AS.logs[#w.AS.logs], "perf crash")
+
+    -- T4: held-suit probe raising for every suit keeps the first error and prints suit lookup failed (not no suits).
+    AI.pressure_gate_disabled = false
+    local err_suit_1 = w.make_pg_suit("Err1", nil)
+    err_suit_1.GetRootInventoryOwner = function() error("first root boom") end
+    local err_suit_2 = w.make_pg_suit("Err2", nil)
+    err_suit_2.GetRootInventoryOwner = function() error("second root boom") end
+    _G.Item.ItemList = { err_suit_1, err_suit_2 }
+    Ownership.invalidate_suit_index()
+    local lines_lookup_err = AI.perf_pressure_gate(w.AS, HomeLocker.clock)
+    assert_eq(#lines_lookup_err, 1)
+    assert_contains(lines_lookup_err[1], "Pressure gate: suit lookup failed: ")
+    assert_contains(lines_lookup_err[1], "first root boom")
+    assert_nil(string.find(lines_lookup_err[1], "second root boom", 1, true), "must keep first error")
+    assert_nil(string.find(lines_lookup_err[1], "no suits to time", 1, true))
+
+    -- If one suit raises in the held-suit probe and another succeeds, timing still runs on the succeeding suit.
+    _G.Item.ItemList = { err_suit_1, locker_suit }
+    Ownership.invalidate_suit_index()
+    local lines_partial = AI.perf_pressure_gate(w.AS, HomeLocker.clock)
+    assert_true(#lines_partial >= 3, "classified suit still timed despite earlier probe failure")
+    assert_nil(string.find(table.concat(lines_partial, "\n"), "suit lookup failed", 1, true))
+end)
+
+test("pressure gate: headroom boundary (depth + 500 + 250), unreadable depth/rating, no level loaded", function()
+    assert_eq(AI.PRESSURE_HEADROOM, 250)
+
+    -- Exact headroom boundary: rating == depth + 500 + 250 passes; rating == depth + 500 + 249 silences.
+    -- Game rule returns true for both, proving headroom alone silences the +249 case.
+    local w = make_pressure_world({ suits = {}, world_items = {}, depth = 3250 })
+    local own = w.make_pg_suit("Abyss Own", BOT_NAME, { rating = 6650 })
+    local free = w.make_pg_suit("Abyss Free", nil, { rating = 6650 })
+    local exact_pass = w.make_pg_suit("Regular 4000", nil, { rating = 4000 }) -- 3250 + 500 + 250
+    _G.Item.ItemList = { own, free, exact_pass }
+    Ownership.invalidate_suit_index()
+    assert_false(w.call_gate(free), "rating == depth + 500 + 250 passes headroom and ranks")
+    assert_eq(AI.gate_stats.depth, 0)
+
+    -- 1 m deeper (or rating 3999 = depth + 500 + 249): headroom fails and silences gate without disabling it.
+    local exact_fail = w.make_pg_suit("Just Under 3999", nil, { rating = 3999 }) -- 3250 + 500 + 249
+    _G.Item.ItemList = { own, free, exact_fail }
+    Ownership.invalidate_suit_index()
+    AI.clear_state()
+    assert_nil(w.call_gate(free), "rating == depth + 500 + 249 silences gate")
+    local tier, reason = AI.best_pressure_tier(w.bot, identifier("deepdiving"), Ownership)
+    assert_nil(tier)
+    assert_eq(reason, "depth")
+    assert_eq(AI.gate_stats.depth, 1)
+    assert_false(AI.pressure_gate_disabled, "headroom failure must not disable gate")
+
+    -- Regular 4000 suit at 3251 m (Codex boundary): rating 4000 == 3251 + 500 + 249 -> silenced.
+    w.set_depth(3251)
+    _G.Item.ItemList = { own, free, exact_pass }
+    Ownership.invalidate_suit_index()
+    AI.clear_state()
+    assert_nil(w.call_gate(free), "regular 4000 suit at 3251 m silences gate")
+    assert_eq(AI.gate_stats.depth, 1)
+
+    -- No level loaded (Level.Loaded == nil, and Level == nil) means depth 0: 750 passes, 749 silences.
+    for _, lvl_case in ipairs({
+        { label = "Level.Loaded == nil", level = { Loaded = nil } },
+        { label = "Level == nil", level = nil },
+    }) do
+        reset_globals()
+        local wn = make_pressure_world({ suits = {}, world_items = {} })
+        _G.Level = lvl_case.level
+        local own_n = wn.make_pg_suit("Own 750", BOT_NAME, { rating = 750 })
+        local free_n = wn.make_pg_suit("Free 750", nil, { rating = 750 })
+        _G.Item.ItemList = { own_n, free_n }
+        Ownership.invalidate_suit_index()
+        assert_false(wn.call_gate(free_n), lvl_case.label .. ": rating 750 passes at depth 0")
+        assert_eq(AI.gate_stats.depth, 0)
+
+        local under_n = wn.make_pg_suit("Under 749", nil, { rating = 749 })
+        _G.Item.ItemList = { own_n, free_n, under_n }
+        Ownership.invalidate_suit_index()
+        AI.clear_state()
+        assert_nil(wn.call_gate(free_n), lvl_case.label .. ": rating 749 silences at depth 0")
+        assert_eq(AI.gate_stats.depth, 1)
+        assert_false(AI.pressure_gate_disabled)
+    end
+
+    -- Unreadable rating forms silence gate with reason "depth" and leave gate enabled.
+    local bad_rating_cases = {
+        { label = "no GetComponentString", sopts = { no_get_component = true } },
+        { label = "nil Wearable component", sopts = { rating = false } },
+        { label = "GetComponentString throws", sopts = { get_component = function() error("comp boom") end } },
+        { label = "nil PressureProtection", sopts = { get_component = function() return {} end } },
+        { label = "NaN PressureProtection",
+            sopts = { get_component = function() return { PressureProtection = 0 / 0 } end } },
+        { label = "non-number PressureProtection",
+            sopts = { get_component = function() return { PressureProtection = "4000" } end } },
+        { label = "PressureProtection getter throws", sopts = {
+            get_component = function()
+                return setmetatable({}, { __index = function() error("prop boom") end })
+            end,
+        } },
+    }
+    for _, c in ipairs(bad_rating_cases) do
+        reset_globals()
+        local wr = make_pressure_world({ suits = {}, world_items = {} })
+        local own_r = wr.make_pg_suit("Own", BOT_NAME)
+        local free_r = wr.make_pg_suit("Free", nil)
+        local bad_r = wr.make_pg_suit("Bad Rating", nil, c.sopts)
+        _G.Item.ItemList = { own_r, free_r, bad_r }
+        Ownership.invalidate_suit_index()
+        assert_nil(wr.call_gate(free_r), c.label .. ": must silence gate")
+        local tr, rr = AI.best_pressure_tier(wr.bot, identifier("deepdiving"), Ownership)
+        assert_nil(tr, c.label)
+        assert_eq(rr, "depth", c.label)
+        assert_eq(AI.gate_stats.depth, 1, c.label)
+        assert_false(AI.pressure_gate_disabled, c.label .. ": must not disable gate")
+    end
+
+    -- Unreadable depth forms silence gate with reason "depth" and leave gate enabled.
+    local bad_depth_cases = {
+        { label = "GetRealWorldDepth throws", setup = function()
+            _G.Level = { Loaded = { GetRealWorldDepth = function() error("depth boom") end } }
+        end },
+        { label = "GetRealWorldDepth returns nil", setup = function()
+            _G.Level = { Loaded = { GetRealWorldDepth = function() return nil end } }
+        end },
+        { label = "GetRealWorldDepth returns NaN", setup = function()
+            _G.Level = { Loaded = { GetRealWorldDepth = function() return 0 / 0 end } }
+        end },
+        { label = "GetRealWorldDepth returns string", setup = function()
+            _G.Level = { Loaded = { GetRealWorldDepth = function() return "1000" end } }
+        end },
+        { label = "character.WorldPosition is nil", setup = function(wd)
+            wd.bot.WorldPosition = nil
+        end },
+        { label = "Level.Loaded getter throws", setup = function()
+            _G.Level = setmetatable({}, { __index = function() error("level boom") end })
+        end },
+    }
+    for _, c in ipairs(bad_depth_cases) do
+        reset_globals()
+        local wd = make_pressure_world()
+        c.setup(wd)
+        assert_nil(wd.call_gate(wd.suits.free), c.label .. ": must silence gate")
+        local td, rd = AI.best_pressure_tier(wd.bot, identifier("deepdiving"), Ownership)
+        assert_nil(td, c.label)
+        assert_eq(rd, "depth", c.label)
+        assert_eq(AI.gate_stats.depth, 1, c.label)
+        assert_false(AI.pressure_gate_disabled, c.label .. ": must not disable gate")
+    end
+end)
+
+test("pressure gate: non-tier items never set best tier; those in the safety set silence on depth failure", function()
+    local safety_only_cases = {
+        { label = "10% condition suit", sopts = { cond = 10 } },
+        { outside = true, label = "ordered-ignored suit", sopts = { ordered_ignored = true } },
+        { outside = true, label = "ignoredbyai suit", sopts = { tags = SUIT_TAGS .. ",ignoredbyai" } },
+        { outside = true, label = "disposable (brokendivingsuit id)", sopts = { identifier = "BrokenDivingSuit" } },
+        { outside = true, label = "disposable (disposable id)", sopts = { identifier = "mod_DisposableSuit" } },
+        { outside = true, label = "disposable (prefab name)", sopts = { prefab_name = "Disposable Diving Suit" } },
+        { outside = true, label = "disposable (item name)",
+            sopts = { name = "Disposable Suit", prefab_name = "Diving Suit" } },
+        { label = "deepdiving+lightdiving (not is_diving_suit)",
+            sopts = { tags = "deepdiving,lightdiving" }, not_suit = true },
+        { label = "deepdiving non-outer-clothes (not is_diving_suit)",
+            sopts = { tags = "deepdiving", allowed_slots = { "InnerClothes" } }, not_suit = true },
+    }
+    for _, c in ipairs(safety_only_cases) do
+        -- (a) Fails game pressure rule -> silences gate even when own tier-set suit came first and is safe.
+        reset_globals()
+        local w1 = make_pressure_world({ suits = {}, world_items = {} })
+        local own1 = w1.make_pg_suit("Own", BOT_NAME)
+        local free1 = w1.make_pg_suit("Free", nil)
+        local extra1 = w1.make_pg_suit(c.sopts.name or "Extra", nil, c.sopts)
+        if c.not_suit then assert_false(Ownership.is_diving_suit(extra1), c.label) end
+        w1.set_rule(function(item) return item ~= extra1 end)
+        _G.Item.ItemList = { own1, free1, extra1 }
+        Ownership.invalidate_suit_index()
+        if c.outside then
+            assert_false(w1.call_gate(free1), c.label .. ": outside the safety set, must not silence gate")
+            assert_eq(AI.gate_stats.depth, 0, c.label)
+        else
+            assert_nil(w1.call_gate(free1), c.label .. ": game-rule failure must silence gate")
+            local t1, r1 = AI.best_pressure_tier(w1.bot, identifier("deepdiving"), Ownership)
+            assert_nil(t1, c.label)
+            assert_eq(r1, "depth", c.label)
+            assert_eq(AI.gate_stats.depth, 1, c.label)
+        end
+
+        -- (b) Fails headroom only -> silences gate even when own tier-set suit is safe.
+        reset_globals()
+        local w2 = make_pressure_world({ suits = {}, world_items = {}, depth = 3250 })
+        local own2 = w2.make_pg_suit("Own Abyss", BOT_NAME, { rating = 6650 })
+        local free2 = w2.make_pg_suit("Free Abyss", nil, { rating = 6650 })
+        local sopts_headroom = { rating = 3999 }
+        for k, v in pairs(c.sopts) do sopts_headroom[k] = v end
+        local extra2 = w2.make_pg_suit(sopts_headroom.name or "Extra Shallow", nil, sopts_headroom)
+        _G.Item.ItemList = { own2, free2, extra2 }
+        Ownership.invalidate_suit_index()
+        if c.outside then
+            assert_false(w2.call_gate(free2), c.label .. ": outside the safety set, headroom not checked")
+            assert_eq(AI.gate_stats.depth, 0, c.label)
+        else
+            assert_nil(w2.call_gate(free2), c.label .. ": headroom failure must silence gate")
+            assert_eq(AI.gate_stats.depth, 1, c.label)
+        end
+
+        -- (c) Passes depth and is assigned to bot -> must NOT set best tier (unassigned wins; alone gives nil/none).
+        reset_globals()
+        local w3 = make_pressure_world({ suits = {}, world_items = {} })
+        local extra_own = w3.make_pg_suit(c.sopts.name or "Extra Own", BOT_NAME, c.sopts)
+        local free3 = w3.make_pg_suit("Free", nil)
+        _G.Item.ItemList = { extra_own, free3 }
+        Ownership.invalidate_suit_index()
+        local t3, r3 = AI.best_pressure_tier(w3.bot, identifier("deepdiving"), Ownership)
+        assert_eq(t3, "unassigned", c.label .. ": must not set best tier to own")
+        assert_nil(r3, c.label)
+        assert_nil(w3.call_gate(free3), c.label .. ": free must not be demoted by non-tier own suit")
+
+        _G.Item.ItemList = { extra_own }
+        Ownership.invalidate_suit_index()
+        AI.clear_state()
+        local t4, r4 = AI.best_pressure_tier(w3.bot, identifier("deepdiving"), Ownership)
+        assert_nil(t4, c.label .. ": empty tier set gives nil")
+        assert_eq(r4, "none", c.label .. ": empty tier set gives reason none")
+    end
+end)
+
+test("deepdiving_index: an item whose HasTag raises is listed, so the pressure gate fails safe", function()
+    reset_globals()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local own = w.make_pg_suit("Own", BOT_NAME)
+    local free = w.make_pg_suit("Free", nil)
+    local broken = { ID = 77, Name = "Broken Userdata", Submarine = w.sub1,
+        HasTag = function() error("tag boom") end }
+    _G.Item.ItemList = { own, free, broken }
+    Ownership.invalidate_suit_index()
+    local seen = false
+    for _, item in ipairs(Ownership.deepdiving_index()) do
+        if item == broken then seen = true end
+    end
+    assert_true(seen, "an item whose HasTag raises is in deepdiving_index")
+    assert_nil(w.call_gate(free), "the gate does not demote while such an item is aboard")
+end)
+
+test("deepdiving_index: built in one pass with suit_index, includes non-suit deepdiving, shares cache", function()
+    local w = indexed_world()
+    local modded_light = make_item({ name = "Modded Light", tags = "deepdiving,lightdiving",
+        allowed_slots = { "OuterClothes" } })
+    local modded_inner = make_item({ name = "Modded Inner", tags = "deepdiving",
+        allowed_slots = { "InnerClothes" } })
+    local no_dd_suit = make_item({ name = "No DD Suit", tags = "diving,divingsuit,human",
+        allowed_slots = { "OuterClothes" } })
+    assert_false(Ownership.is_diving_suit(modded_light))
+    assert_false(Ownership.is_diving_suit(modded_inner))
+    assert_true(Ownership.is_diving_suit(no_dd_suit))
+    w.items[#w.items + 1] = modded_light
+    w.items[#w.items + 1] = modded_inner
+    w.items[#w.items + 1] = no_dd_suit
+
+    local function names_of(list)
+        local out = {}
+        for _, it in ipairs(list) do out[#out + 1] = it.Name end
+        table.sort(out)
+        return table.concat(out, ",")
+    end
+
+    -- Calling suit_index() then deepdiving_index() walks ItemList only once.
+    local suits = Ownership.suit_index()
+    local dd = Ownership.deepdiving_index()
+    assert_eq(w.walks(), 1, "suit_index + deepdiving_index share one pass")
+    assert_eq(names_of(suits), "No DD Suit,one,spare,two", "suit_index output unchanged")
+    assert_eq(names_of(dd), "Modded Inner,Modded Light,one,spare,two",
+        "deepdiving_index includes non-suit deepdiving and omits non-deepdiving suit")
+
+    -- Reversed order after invalidate: deepdiving_index() first, then suit_index() -> still one pass.
+    Ownership.invalidate_suit_index()
+    dd = Ownership.deepdiving_index()
+    suits = Ownership.suit_index()
+    assert_eq(w.walks(), 1, "deepdiving_index + suit_index share one pass")
+    assert_eq(names_of(dd), "Modded Inner,Modded Light,one,spare,two")
+    assert_eq(names_of(suits), "No DD Suit,one,spare,two")
+
+    -- Cache stays warm under SUIT_INDEX_SECONDS; expires at SUIT_INDEX_SECONDS and on clock rollback.
+    local swapped = make_item({ name = "ModzSwap", tags = "deepdiving", allowed_slots = { "InnerClothes" } })
+    w.items[#w.items - 1] = swapped -- replaces modded_inner without changing count
+    w.now = Ownership.SUIT_INDEX_SECONDS - 1
+    assert_eq(names_of(Ownership.deepdiving_index()), "Modded Inner,Modded Light,one,spare,two", "cached before expiry")
+    assert_eq(w.walks(), 0)
+    w.now = Ownership.SUIT_INDEX_SECONDS
+    assert_eq(names_of(Ownership.deepdiving_index()), "Modded Light,ModzSwap,one,spare,two", "rebuilt at expiry")
+    assert_eq(w.walks(), 1)
+    w.now = 0
+    Ownership.deepdiving_index()
+    assert_eq(w.walks(), 1, "rebuilt on clock rollback")
+
+    -- Item count change rebuilds deepdiving_index immediately.
+    w.items[#w.items + 1] = make_item({ name = "Added DD", tags = "deepdiving", allowed_slots = { "InnerClothes" } })
+    assert_contains(names_of(Ownership.deepdiving_index()), "Added DD")
+    assert_eq(w.walks(), 1, "rebuilt on count change")
+
+    -- keep_in_suit_index (via set_suit_owner on an unlisted suit) invalidates deepdiving_index too.
+    local unlisted = home_suit("ModzUnlisted")
+    w.items[#w.items] = unlisted -- replaces Added DD without changing count
+    assert_eq(names_of(Ownership.deepdiving_index()), "Added DD,Modded Light,ModzSwap,one,spare,two",
+        "stale before keep_in_suit_index")
+    assert_eq(w.walks(), 0)
+    Ownership.set_suit_owner(unlisted, "Bob")
+    assert_eq(names_of(Ownership.deepdiving_index()), "Modded Light,ModzSwap,ModzUnlisted,one,spare,two",
+        "keep_in_suit_index invalidated deepdiving_index")
+    assert_eq(w.walks(), 1)
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))

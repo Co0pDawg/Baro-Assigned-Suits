@@ -610,25 +610,29 @@ function Ownership.list_size(list, state, enumerate)
     return state.count, values
 end
 
--- The diving suits in Item.ItemList, kept between calls (a modded sub has thousands of items). Rebuilt when there is
--- none, when the item count changed (list_size), when SUIT_INDEX_SECONDS have passed, or after invalidate_suit_index
--- (round start and end, assignedsuits reload, assigning a suit the index lacks). Seconds come from Ownership.clock
--- (MoonSharp's os.clock is wall time since load).
+-- The diving suits and deepdiving items in Item.ItemList, kept between calls (a modded sub has thousands of items).
+-- Rebuilt when there is none, when the item count changed (list_size), when SUIT_INDEX_SECONDS have passed, or after
+-- invalidate_suit_index (round start and end, assignedsuits reload, assigning a suit the index lacks). Seconds come
+-- from Ownership.clock (MoonSharp's os.clock is wall time since load).
 Ownership.SUIT_INDEX_SECONDS = 300
 Ownership.clock = os.clock
 local suit_index_cache = nil
 local suit_count_state = {}
 
--- The tags is_diving_suit can accept (SUIT_TAGS and "diving").
+-- The tags is_diving_suit can accept (SUIT_TAGS and "diving"). "deepdiving" is first so one check feeds both lists.
 local PREFILTER_TAGS = { "deepdiving", "deepdivinglarge", "divingsuit", "diving" }
 
 -- Item.HasTag reads the instance and the prefab tags (Item.cs, HasTag(Identifier)); LuaCs turns the string into an
 -- Identifier, which compares case-insensitively. Raises when HasTag can't be called.
-local function has_prefilter_tag(item)
-    for i = 1, #PREFILTER_TAGS do
-        if item.HasTag(PREFILTER_TAGS[i]) ~= false then return true end
+-- Returns (has_deepdiving, has_prefilter_tag).
+local function prefilter_item(item)
+    local dd = item.HasTag("deepdiving")
+    if dd == true then return true, true end
+    if dd ~= false then return false, true end
+    for i = 2, #PREFILTER_TAGS do
+        if item.HasTag(PREFILTER_TAGS[i]) ~= false then return false, true end
     end
-    return false
+    return false, false
 end
 
 function Ownership.invalidate_suit_index()
@@ -653,26 +657,44 @@ function Ownership.keep_in_suit_index(item)
     Ownership.invalidate_suit_index()
 end
 
--- The diving-suit items, in Item.ItemList order. Removed items may be in it; callers check. Do not change the list.
--- Raises when Item.ItemList can't be read.
-function Ownership.suit_index()
+local function suit_cache()
     local list = _G.Item ~= nil and _G.Item.ItemList or nil
     local count, values = Ownership.list_size(list, suit_count_state)
     local now = Ownership.clock()
     local cache = suit_index_cache
     if cache ~= nil and cache.count == count and now >= cache.at and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
-        return cache.suits
+        return cache
     end
-    local suits = {}
+    local suits, sn = {}, 0
+    local deepdiving, dn = {}, 0
     for _, item in ipairs(values or Ownership.to_array(list)) do
         -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
-        local ok, hit = pcall(has_prefilter_tag, item)
+        local ok, is_dd, hit = pcall(prefilter_item, item)
+        -- An item whose HasTag raises goes in too, so the pressure gate's safety check sees it and fails safe.
+        if not ok or is_dd then
+            dn = dn + 1
+            deepdiving[dn] = item
+        end
         if (not ok or hit) and Ownership.is_diving_suit(item) then
-            suits[#suits + 1] = item
+            sn = sn + 1
+            suits[sn] = item
         end
     end
-    suit_index_cache = { suits = suits, count = count, at = now }
-    return suits
+    cache = { suits = suits, deepdiving = deepdiving, count = count, at = now }
+    suit_index_cache = cache
+    return cache
+end
+
+-- The diving-suit items, in Item.ItemList order. Removed items may be in it; callers check. Do not change the list.
+-- Raises when Item.ItemList can't be read.
+function Ownership.suit_index()
+    return suit_cache().suits
+end
+
+-- Every item whose HasTag("deepdiving") is true, in Item.ItemList order, built in the same pass and under the same
+-- cache rules as suit_index. Removed items may be in it; callers check. Do not change the list.
+function Ownership.deepdiving_index()
+    return suit_cache().deepdiving
 end
 
 local function suit_row(item)

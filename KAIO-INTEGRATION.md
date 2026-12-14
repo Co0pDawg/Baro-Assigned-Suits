@@ -44,7 +44,7 @@ All through `Hook.Patch`, each wrapped so a failure switches that one feature of
 | Feature | Patch |
 |---|---|
 | Suit choice | `AIObjectiveGetItem.CheckItem` (After) rejects suits below the bot's current tier; `HandlePotentialItems` (After) drops a tier and restarts when nothing was usable. Applies to searches for the `deepdiving` tag. |
-| Suit choice (other mods) | `AIObjectiveFindDivingGear.IsSuitablePressureProtection` (After) returns `false` for non-held suits below the bot's best available tier only while every usable candidate suit on the sub holds the pressure at the bot's depth (otherwise it stays silent, so it never ties a suit that holds that depth with one that does not); bracketed by `AIObjectiveGetItem.FindTargetItem` (Before/After) and `AIController.TakeItem` (Before/After) so the game's own searches and swaps are untouched. |
+| Suit choice (other mods) | `AIObjectiveFindDivingGear.IsSuitablePressureProtection` (After) returns `false` for non-held suits below the bot's best available tier only while every non-held `deepdiving` item a picker could take (any condition; on the bot's submarine, the main submarine or another crew-team submarine that is not an outpost; ignored and disposable ones left out; from the mod's cached suit list, README limit 4) holds the pressure at the bot's depth with 250 m to spare (otherwise it stays silent, so it never ties a suit that holds that depth with one that does not; a picker that scores armour first and uses the pressure answer only as a bonus, such as Crew Initiative's security gear pick, can still take a different suit); bracketed by `AIObjectiveGetItem.FindTargetItem` (Before/After) and `AIController.TakeItem` (Before/After) so the game's own searches and swaps are untouched. |
 | Suit-up | `AIObjectiveGetItems.Act(float)` removes the tank and scooter sub-objectives from the mod's own order only. |
 | Home lockers | `HumanAIController.FindSuitableContainer`, the static 5-parameter overload: Before sets the home as the result for an assigned suit; After swaps a reserved home out of the result for any other item. |
 | Homes follow players | `inventoryPutItem` hook: a player putting an assigned suit in a suit locker makes it the home. Bots never change a home. |
@@ -101,8 +101,11 @@ MoonSharp.
 - F8 orders only the pressing player's team, not the crew of an AI submarine in a sub-versus-sub mission.
 - The watch report marks put-aways that bypassed the game's container search and counts them.
 - A pressure-protection gate (`AIObjectiveFindDivingGear.IsSuitablePressureProtection`, After) extends suit ownership
-  ranking to other AI mods that sort suits by that check (such as Crew Initiative), staying silent whenever any usable
-  candidate suit on the sub fails the pressure check at the bot's depth (`rankForOtherMods` in `AssignedSuits.json`).
+  ranking to other AI mods that sort suits by that check (such as Crew Initiative, though its security gear pick scores
+  armour first and uses the pressure answer only as a bonus), staying silent whenever any non-held `deepdiving` item a
+  picker could take (any condition; on the bot's submarine, the main submarine or another crew-team submarine that is
+  not an outpost; ignored and disposable ones left out) fails the pressure check at the bot's depth with 250 m to spare (`rankForOtherMods` in
+  `AssignedSuits.json`).
 
 ## Known limits
 
