@@ -208,10 +208,9 @@ end
 
 -- "no suit", "Exosuit", "Exosuit, Diving Suit", or "Exosuit, Diving Suit +1" for three or more,
 -- with " (N not aboard)" when any of the member's suits are away.
-function UI.format_suit_list(names, away)
+function UI.format_suit_list(names)
     names = names or {}
-    local away_count = away
-    if away_count == nil then away_count = names.away or 0 end
+    local away_count = names.away or 0
     local text
     if #names == 0 then
         text = "no suit"

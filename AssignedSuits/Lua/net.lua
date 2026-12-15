@@ -86,11 +86,13 @@ function Net.check_permission(is_privileged, sender_name, current_owner, request
     return true
 end
 
--- How many suits other than `item` the named character owns aboard. items is optional (tests); default: every item.
+-- How many suits other than `item` the named character owns. One that someone outside the crew has taken is left out;
+-- one merely left off the sub still counts, or dropping a suit outside would get round the one-suit cap.
+-- items is optional (tests); default: every item.
 function Net.count_other_suits(owner_name, item, ownership, items)
     local count = 0
     for _, entry in ipairs(ownership.collect_suits(items)) do
-        if entry.item ~= item and not entry.away and entry.owner ~= nil
+        if entry.item ~= item and not entry.taken and entry.owner ~= nil
             and ownership.same_owner(entry.owner, owner_name)
         then
             count = count + 1

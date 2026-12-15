@@ -708,22 +708,12 @@ end
 -- Readable name of a submarine: Info.DisplayName, then Info.Name, else nil.
 local function submarine_name(sub)
     if sub == nil then return nil end
-    local display = try_call(function()
-        local info = sub.Info
-        if info ~= nil and info.DisplayName ~= nil then return tostring(info.DisplayName) end
-        return nil
-    end)
-    if display ~= nil then
-        local trimmed = Ownership.trim(display)
-        if trimmed ~= "" then return trimmed end
-    end
-    local name = try_call(function()
-        local info = sub.Info
-        if info ~= nil and info.Name ~= nil then return tostring(info.Name) end
-        return nil
-    end)
-    if name ~= nil then
-        local trimmed = Ownership.trim(name)
+    for _, field in ipairs({ "DisplayName", "Name" }) do
+        local text = try_call(function()
+            local value = sub.Info[field]
+            return value ~= nil and tostring(value) or nil
+        end)
+        local trimmed = Ownership.trim(text or "")
         if trimmed ~= "" then return trimmed end
     end
     return nil
@@ -761,7 +751,8 @@ local function is_crew_submarine(sub)
     return sub_team == "Team1" or sub_team == "Team2"
 end
 
--- Rule 2 of away_reason: nil on a crew sub (or indeterminate), else "outside the sub", "at <name>" or
+-- The place check of away_reason (also for a dead body's submarine): nil on a crew sub (or
+-- indeterminate), else "outside the sub", "at <name>" or
 -- "at another station or sub".
 local function place_away_reason(sub)
     if sub == nil then return "outside the sub" end
@@ -772,7 +763,8 @@ local function place_away_reason(sub)
     return "at another station or sub"
 end
 
--- Returns nil when the suit is aboard (or removed, or any read raises), else a short text explaining why it is away.
+-- Returns nil when the suit is aboard (or removed, or a read that decides it raises), else a short text saying why it
+-- is away, and true when a living character outside the crew has it.
 function Ownership.away_reason(item)
     if item == nil then return nil end
     local ok_rem, removed = pcall(function() return item.Removed end)
@@ -815,7 +807,7 @@ function Ownership.away_reason(item)
                 reason = reason .. ", at " .. place
             end
         end
-        return reason
+        return reason, true
     end
 
     local ok_sub, sub = pcall(function() return item.Submarine end)
@@ -823,9 +815,6 @@ function Ownership.away_reason(item)
     if sub == nil then
         local ok_rc, root = pcall(function() return item.RootContainer end)
         if not ok_rc then return nil end
-        if root == nil and root_owner ~= nil and root_owner ~= item then
-            root = root_owner
-        end
         if root ~= nil then
             local ok_rsub, rsub = pcall(function() return root.Submarine end)
             if not ok_rsub then return nil end
@@ -836,13 +825,15 @@ function Ownership.away_reason(item)
 end
 
 local function suit_row(item)
+    local away, taken = Ownership.away_reason(item)
     return {
         item = item,
         id = try_call(function() return item.ID end),
         name = Ownership.item_display_name(item),
         owner = Ownership.get_suit_owner(item),
         location = Ownership.suit_location_hint(item),
-        away = Ownership.away_reason(item),
+        away = away,
+        taken = taken == true,
     }
 end
 

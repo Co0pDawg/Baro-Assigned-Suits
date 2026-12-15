@@ -95,10 +95,11 @@ function Commands.format_suits_list(suits, home_of)
     local unassigned_away = 0
     for _, s in ipairs(suits) do
         if s.owner ~= nil then
+            local head = " - " .. s.name .. " -> " .. s.owner .. " ["
             if s.away then
-                away_lines[#away_lines + 1] = " - " .. s.name .. " -> " .. s.owner .. " [" .. tostring(s.away) .. "]"
+                away_lines[#away_lines + 1] = head .. s.away .. "]"
             else
-                local line = " - " .. s.name .. " -> " .. s.owner .. " [" .. (s.location or "unknown") .. "]"
+                local line = head .. (s.location or "unknown") .. "]"
                 local home = home_of ~= nil and try_call(home_of, s.item) or nil
                 if home ~= nil then line = line .. " home: " .. home end
                 lines[#lines + 1] = line

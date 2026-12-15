@@ -5331,6 +5331,7 @@ test("watch: tidy runs that moved or could not move something, F8 presses refuse
     local AS, suits, lockers = w.AS, w.suits, w.lockers
     w.console("watch")
     w.console("tidy") -- nothing to tidy: no event
+    AS.Watch.tidy("auto", { "Suit -> Bob: not aboard (at Colony), left alone", "Tidied 0 suits; 1 not aboard." })
     movable(suits[3], { n = 0 })
     place(suits[3], lockers[11])
     w.console("tidy")
@@ -7524,7 +7525,7 @@ test("away_reason: living crew, residents, enemy team and dead bodies (Rule 1)",
     assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.enemy_sub, enemy)),
         "carried by Raider, not crew, at Rival Sub")
 
-    -- Dead bodies apply Rule 2 to the body's submarine.
+    -- Dead bodies: the place check runs on the body's submarine.
     assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.main_sub, dead_aboard)),
         "dead crew aboard is aboard")
     assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.outpost, dead_outpost)),
@@ -7815,6 +7816,10 @@ test("A4: picker counts away suits separately, keeps legacy shapes, and updates 
     assert_eq(model.entries[2].label, BOT_NAME .. " (Assistant) [Bot]" .. UI.SUIT_SEPARATOR .. "no suit (1 not aboard)")
     assert_eq(model.entries[3].label, "Cooper (Captain)" .. UI.SUIT_SEPARATOR .. "no suit")
 
+    local bob_away2 = w.away_suit("PUCS", "Bob", w.outpost)
+    local two = UI.suits_by_owner(Ownership.collect_suits({ exo, bob_away, bob_away2 }), Ownership)
+    assert_eq(UI.format_suit_list(two["bob"]), "Exosuit (2 not aboard)", "every away suit is counted")
+
     -- Both away suits come back aboard.
     bob_away._root_owner = nil
     bob_away.Submarine = w.main_sub
@@ -7895,6 +7900,12 @@ test("A5: away suits hold no home slot, tidy never moves them or station suits, 
     assert_eq(moved, 0, "tidy moves nothing while away_suit is away: " .. table.concat(lines, " / "))
     assert_eq(spare.Container, locker_a, "spare stays in locker A while its owner's suit is away")
     assert_eq(station_drops, 0, "tidy never drops a station suit or an away suit")
+    local tidy_text = table.concat(lines, "\n")
+    assert_true(string.find(tidy_text, "Nothing to tidy", 1, true) == nil, tidy_text)
+    assert_true(string.find(tidy_text, "Left Behind -> Avril: not aboard (at Calypso Colony), left alone", 1, true)
+        ~= nil, tidy_text)
+    assert_true(string.find(tidy_text, "Tidied 0 suits; 2 not aboard.", 1, true) ~= nil, tidy_text)
+    assert_true(string.find(tidy_text, "Station Suit", 1, true) == nil, "unowned station stock gets no line")
     assert_eq(station_stock.Container, station_locker, "station stock stays in its locker")
     local rep = table.concat(HomeLocker.report(), "\n")
     assert_true(string.find(rep, "in the way", 1, true) == nil,
@@ -7984,6 +7995,16 @@ test("A6: multiplayer one-suit cap skips away suits and counts them again on ret
         "away suit is not counted toward cap")
     assert_true(Net.authorize(bob, free, "Bob", Ownership, { away_mine, free }),
         "player whose only suit is away may claim another")
+
+    -- A suit its owner left outside or at a station still counts: dropping suits must not get round the cap.
+    away_mine._root_owner = nil
+    for _, place_sub in ipairs({ "outside", w.outpost }) do
+        away_mine.Submarine = place_sub ~= "outside" and place_sub or nil
+        assert_true(Ownership.away_reason(away_mine) ~= nil, "the suit is away")
+        local ok_claim, why = Net.authorize(bob, free, "Bob", Ownership, { away_mine, free })
+        assert_false(ok_claim, "a suit left off the sub still fills the cap")
+        assert_eq(why, Net.REFUSE_LIMIT)
+    end
 
     -- Suit returns aboard: now counted toward cap again, with owner preserved.
     away_mine._root_owner = nil
