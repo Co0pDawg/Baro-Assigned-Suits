@@ -47,7 +47,7 @@ The in-game steps for Barotrauma 1.15.38.1. One package:
 | "Title" | `EnglishVanilla.xml:201` | Leave it: `Assigned Suits` |
 | "Description" | `EnglishVanilla.xml:202` | Paste all of `docs/workshop/description.bbcode` |
 | "Mod version" | `EnglishVanilla.xml:283` | Check it reads `1.0.1`, the filelist's `modversion` |
-| "Change note" | `EnglishVanilla.xml:211` | `1.0.1: bots sent out by Crew Initiative orders now follow suit ownership too (own suit, then an unassigned one, then another crew member's), while every usable suit aboard holds the pressure. New setting rankForOtherMods. For Barotrauma 1.15.38.1.` |
+| "Change note" | `EnglishVanilla.xml:211` | `1.0.1: bots sent out by Crew Initiative orders now follow suit ownership too (own suit, then an unassigned one, then another crew member's), while every usable suit aboard holds the pressure; new setting rankForOtherMods. Suits not aboard (worn by a station resident, left at a station or wreck, or loose outside) are now listed separately as not aboard and no longer hold a home locker slot, while keeping their owner and home for when they return (once you leave the station they are not loaded and appear in neither list). For Barotrauma 1.15.38.1.` |
 | "Tags" | `EnglishVanilla.xml:9471-9472` | "Gameplay mechanics", "QOL" |
 | "Visibility" | `EnglishVanilla.xml:259`, `263` | "Hidden" |
 

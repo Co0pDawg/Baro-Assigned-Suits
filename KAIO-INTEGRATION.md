@@ -16,7 +16,7 @@ the two mods cooperate through the tags below.
 2. **Suit-up key (F8).** Every crew bot gets a Prepare for expedition order with the tank and scooter fetch removed,
    so they go straight for a suit and keep it on. F8 again dismisses it.
 3. **Home lockers** (optional). A bot putting an assigned suit away takes it to that suit's home locker. A home is
-   kept free for its suit: other items go to the game's next-best container.
+   kept free for its suit while the suit is aboard: other items go to the game's next-best container.
 4. **Tidy.** `assignedsuits tidy` moves misplaced suits home without a bot. It also runs after an F8 dismiss.
 5. **Watch.** `assignedsuits watch` records one F8 cycle and writes a report of anything abnormal.
 
@@ -79,8 +79,9 @@ In order of value to players who run both:
    `suithomeid:<token>` and prefer the container carrying `suithome:<token>` when it is usable. About ten lines, no
    dependency on Assigned Suits being installed.
 2. **Leave reserved homes free.** When stowing a suit with no home, or any other item, skip a container that carries
-   a `suithome:` tag whose suit is out. (We keep one slot per away suit in a multi-slot locker; the rule is in
-   `in_the_way` and the reservation code in `homelocker.lua`.)
+   a `suithome:` tag whose suit is out of it but still aboard (`Ownership.away_reason` returns nil). (We keep one
+   slot per such suit in a multi-slot locker; a suit left at a station holds none. The rule is in `in_the_way` and
+   the reservation code in `homelocker.lua`.)
 3. **Respect the giver-less Prepare order.** Treat a `prepareforexpedition` order with no order giver as "keep the
    suit on", so "Take diving gear off when safe" does not undo an F8 suit-up.
 4. **Prefer the owner's suit when KAIO picks one.** If KAIO chooses suits outside `AIObjectiveGetItem`, read

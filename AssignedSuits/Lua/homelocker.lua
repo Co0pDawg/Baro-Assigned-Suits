@@ -369,16 +369,18 @@ local function home_tokens(container)
     return out
 end
 
--- token -> the suit carrying suithomeid:<token>, for suits that still exist and have an owner (one pass over the suit
--- index, reading each suit's Tags string once; only suits get a suithomeid tag, through set_home).
+-- token -> the suit carrying suithomeid:<token>, for suits that still exist, have an owner and are aboard (one pass
+-- over the suit index, reading each suit's Tags string once; only suits get a suithomeid tag, through set_home).
 local function live_home_suits()
     local suits = {}
     if _G.Item == nil then return suits end
-    for _, item in ipairs(ownership().suit_index()) do
-        local tags = ownership().try(function() return item.Tags end)
+    local own = ownership()
+    for _, item in ipairs(own.suit_index()) do
+        local tags = own.try(function() return item.Tags end)
         if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.SUIT_PREFIX, 1, true) then
             local token = HomeLocker.get_token(item)
-            if token ~= nil and item.Removed ~= true and ownership().get_suit_owner(item) ~= nil then
+            if token ~= nil and item.Removed ~= true and own.get_suit_owner(item) ~= nil
+                and own.away_reason(item) == nil then
                 suits[token] = item
             end
         end
@@ -430,8 +432,8 @@ local function free_slots(container)
     return free
 end
 
--- The containers reserved against `item`. A home holds one slot for each of its live, assigned suits that is out
--- of it right now (`item` itself aside); it is reserved when taking `item` would eat into those slots. So a
+-- The containers reserved against `item`. A home holds one slot for each of its live, assigned suits that is aboard
+-- and out of it right now (`item` itself aside); it is reserved when taking `item` would eat into those slots. So a
 -- five-suit locker that is one suit's home still takes spares in its other slots. Read fresh on every call.
 local function reserved_against(item)
     local out = {}
@@ -534,7 +536,8 @@ end
 -- The lockers and suits that `homes` and `tidy` work on, so both number the lockers alike (in item-ID order). A
 -- container tagged divingsuitcontainer or carrying a suithome tag is listed when it is some suit's home or is on the
 -- same sub as one. Each suit (a collect_suits entry) gets: home (its home locker), claim (it has an owner and a
--- home), locker (the listed locker holding it), loose (in no inventory) and sub (its locker's sub, else its own).
+-- home, and is aboard), locker (the listed locker holding it), loose (in no inventory) and sub (its locker's
+-- sub, else its own).
 local function survey()
     local own = ownership()
     local found, by_token = {}, {}
@@ -558,7 +561,7 @@ local function survey()
     for _, suit in ipairs(suits) do
         local token = HomeLocker.get_token(suit.item)
         suit.home = token ~= nil and by_token[token] or nil
-        suit.claim = suit.home ~= nil and suit.owner ~= nil
+        suit.claim = suit.home ~= nil and suit.owner ~= nil and not suit.away
         if suit.home ~= nil and not contains_item(homes, suit.home) then homes[#homes + 1] = suit.home end
     end
     local lockers = {}
@@ -590,7 +593,8 @@ local function survey()
 end
 
 -- The held-slots rule (as in reserved_against): a locker keeps a free slot for each suit with a claim on it that is
--- out of it. While it has fewer, that many of the no-claim suits in it are in the way, lowest item ID first.
+-- out of it. While it has fewer, that many of the no-claim suits in it (aboard ones) are in the way, lowest
+-- item ID first.
 -- Returns the set of those suits.
 local function in_the_way(lockers, suits)
     local out = {}
@@ -599,7 +603,7 @@ local function in_the_way(lockers, suits)
         for _, suit in ipairs(suits) do
             if suit.claim and same_item(suit.home, locker) and not same_item(suit.locker, locker) then
                 away = away + 1
-            elseif not suit.claim and same_item(suit.locker, locker) then
+            elseif not suit.claim and not suit.away and same_item(suit.locker, locker) then
                 spares[#spares + 1] = suit
             end
         end
@@ -622,7 +626,8 @@ end
 -- After an F8 dismiss (SuitUp's indoor suits): puts a suit a bot wears straight into a locker on `sub`, the way tidy
 -- moves suits (no user, so no home changes). Its home when it has a claim, the home is on `sub` and has a slot left
 -- once each other suit of that home that is out holds one (the held-slots rule); else a suit locker on `sub` that is
--- nobody's home and takes it (lowest item ID first). Returns the locker, or nil when none took it: the suit stays on.
+-- no aboard suit's home and takes it (lowest item ID first). Returns the locker, or nil when none took it:
+-- the suit stays on.
 function HomeLocker.stow_worn_suit(suit, sub)
     local _, suits = survey()
     local claimed, entry = {}, nil
@@ -738,7 +743,7 @@ function HomeLocker.report()
         if suit.home ~= nil then
             homes_of[suit.home] = homes_of[suit.home] or {}
             table.insert(homes_of[suit.home], suit)
-        elseif suit.owner ~= nil then
+        elseif suit.owner ~= nil and not suit.away then
             homeless[#homeless + 1] = suit
         end
         if suit.locker ~= nil then
@@ -758,11 +763,13 @@ function HomeLocker.report()
         local homes = homes_of[locker] or {}
         local assigned = {}
         for _, suit in ipairs(homes) do
-            if suit.owner ~= nil then assigned[#assigned + 1] = suit end
+            if suit.claim then assigned[#assigned + 1] = suit end -- an away suit needs no slot
         end
         if #homes > 0 then
             local names = {}
-            for _, suit in ipairs(homes) do names[#names + 1] = describe(suit) end
+            for _, suit in ipairs(homes) do
+                names[#names + 1] = describe(suit) .. (suit.away and " (not aboard)" or "")
+            end
             local text = "   home of: " .. table.concat(names, "; ")
             if #assigned > capacity then
                 text = text .. "  <-- PROBLEM: " .. #assigned .. " assigned suits share " .. capacity
@@ -772,7 +779,7 @@ function HomeLocker.report()
             lines[#lines + 1] = text
         end
         for _, suit in ipairs(held_by[locker] or {}) do
-            local text = "   holds now: " .. describe(suit)
+            local text = "   holds now: " .. describe(suit) .. (suit.away and " (not aboard)" or "")
             if suit.claim and not same_item(suit.home, locker) then
                 text = text .. "  <-- its home is Locker " .. number_of[suit.home]
                 problems = problems + 1
@@ -795,10 +802,11 @@ end
 --  * An assigned suit with a home that sits in another listed locker, or lies loose, on its home's sub goes home
 --    when the home will have a slot for it once the suits this run takes out of it have left (so two suits in each
 --    other's homes swap). One that can't is left where it is, and its line says its home is full.
---  * A no-claim suit that is in the way in a home (in_the_way) moves to a locker on the same sub that is nobody's
---    home, or is dropped where it is when there is none.
+--  * A no-claim suit that is in the way in a home (in_the_way) moves to a locker on the same sub that is no
+--    aboard suit's home, or is dropped where it is when there is none.
 -- Worn and carried suits, suits in other containers and suits on another sub than their home are left alone (one in
--- a listed locker there gets a line and counts as could not go home). One suit's failed move never stops the others:
+-- a listed locker there gets a line and counts as could not go home). A suit that is not aboard
+-- (Ownership.away_reason) is left alone; an assigned one gets a line. One suit's failed move never stops the others:
 -- that suit goes back where it came from, or stays on the floor and its line says so. Returns the lines to print and
 -- the number of suits that changed place.
 function HomeLocker.tidy()
@@ -822,14 +830,17 @@ function HomeLocker.tidy()
     local in_way = in_the_way(lockers, suits)
     local movers, evicted, other_sub = {}, {}, {}
     for _, suit in ipairs(suits) do
-        local misplaced = suit.claim and not same_item(suit.locker, suit.home) and (suit.locker ~= nil or suit.loose)
-        if misplaced and same_sub(suit.sub, suit.home.Submarine) then
-            suit.going = true
-            movers[#movers + 1] = suit
-        elseif misplaced and suit.locker ~= nil then
-            other_sub[#other_sub + 1] = suit -- in a listed locker on another sub: stays, with a line
-        elseif in_way[suit] then
-            evicted[#evicted + 1] = suit
+        if not suit.away then
+            local misplaced = suit.claim and not same_item(suit.locker, suit.home)
+                and (suit.locker ~= nil or suit.loose)
+            if misplaced and same_sub(suit.sub, suit.home.Submarine) then
+                suit.going = true
+                movers[#movers + 1] = suit
+            elseif misplaced and suit.locker ~= nil then
+                other_sub[#other_sub + 1] = suit -- in a listed locker on another sub: stays, with a line
+            elseif in_way[suit] then
+                evicted[#evicted + 1] = suit
+            end
         end
     end
     table.sort(movers, by_id)
@@ -924,10 +935,18 @@ function HomeLocker.tidy()
             lines[#lines + 1] = describe(suit) .. ": " .. where(suit.locker) .. " to " .. where(target)
         end
     end
+    local away = 0
+    for _, suit in ipairs(suits) do
+        if suit.away and suit.owner ~= nil then
+            away = away + 1
+            lines[#lines + 1] = describe(suit) .. ": not aboard (" .. suit.away .. "), left alone"
+        end
+    end
     if #lines == 0 then return { "Nothing to tidy: every suit in a locker is where it belongs." }, 0 end
     local summary = "Tidied " .. moved .. (moved == 1 and " suit" or " suits")
     if stuck > 0 then summary = summary .. "; " .. stuck .. " could not go home (run assignedsuits homes)" end
     if left > 0 then summary = summary .. "; " .. left .. " left on the floor" end
+    if away > 0 then summary = summary .. "; " .. away .. " not aboard" end
     lines[#lines + 1] = summary .. "."
     return lines, moved + left
 end

@@ -421,6 +421,8 @@ local function record_tidy(kind, lines)
     local list = {}
     for _, line in ipairs(lines) do list[#list + 1] = tostring(line) end
     if #list == 0 or (#list == 1 and string.find(list[1], "^Nothing to tidy")) then return end
+    -- Nor when all it did was say which suits are not aboard (the automatic one runs every 15 seconds).
+    if string.find(list[#list], "^Tidied 0 suits; %d+ not aboard%.$") then return end
     add("tidy", kind .. " tidy", list[#list], { lines = list })
 end
 

@@ -5331,6 +5331,7 @@ test("watch: tidy runs that moved or could not move something, F8 presses refuse
     local AS, suits, lockers = w.AS, w.suits, w.lockers
     w.console("watch")
     w.console("tidy") -- nothing to tidy: no event
+    AS.Watch.tidy("auto", { "Suit -> Bob: not aboard (at Colony), left alone", "Tidied 0 suits; 1 not aboard." })
     movable(suits[3], { n = 0 })
     place(suits[3], lockers[11])
     w.console("tidy")
@@ -7026,8 +7027,10 @@ test("pressure gate: assignedsuits perf timing lines, error branches and turned-
 
     -- Gate turns itself off during the locker-suit timing loop: loop stops early and prints the turned-off line.
     local root_calls = 0
+    local in_gate_perf = false
     local flaky = w.make_pg_suit("Flaky Suit", nil, { container = w.locker })
     flaky.GetRootInventoryOwner = function()
+        if not in_gate_perf then return w.locker end
         root_calls = root_calls + 1
         -- Call 1: suit scan; call 2: warmup body; call 3: warmup best_pressure_tier; call 4: first timed loop call.
         if root_calls >= 4 then error("mid-loop failure") end
@@ -7036,7 +7039,16 @@ test("pressure gate: assignedsuits perf timing lines, error branches and turned-
     _G.Item.ItemList = { flaky }
     Ownership.invalidate_suit_index()
     w.AS.logs = {}
+    local real_gate_for_flaky = AI.perf_pressure_gate
+    AI.perf_pressure_gate = function(...)
+        in_gate_perf = true
+        local ok_g, res_g = pcall(real_gate_for_flaky, ...)
+        in_gate_perf = false
+        if not ok_g then error(res_g) end
+        return res_g
+    end
     Commands.console({ "perf" }, w.AS)
+    AI.perf_pressure_gate = real_gate_for_flaky
     assert_true(AI.pressure_gate_disabled, "gate disabled during loop")
     assert_true(root_calls < 20, "loop stopped immediately when gate disabled: " .. root_calls)
     assert_true(has_line(w.AS.logs,
@@ -7359,6 +7371,650 @@ test("deepdiving_index: built in one pass with suit_index, includes non-suit dee
     assert_eq(names_of(Ownership.deepdiving_index()), "Modded Light,ModzSwap,ModzUnlisted,one,spare,two",
         "keep_in_suit_index invalidated deepdiving_index")
     assert_eq(w.walks(), 1)
+end)
+
+-- Tests: suits not aboard (A1-A6) -----------------------------------------------------------------
+
+-- World helper for away_reason and away-suit integration tests.
+local function make_away_world(opts)
+    opts = opts or {}
+    local function away_sub(sopts)
+        local sub = make_sub(sopts.name or "Sub")
+        sub.ID = sopts.id or new_id()
+        sub.TeamID = sopts.team
+        if sopts.no_info then
+            sub.Info = nil
+        else
+            sub.Info = {
+                IsPlayer = sopts.is_player == true,
+                DisplayName = sopts.display_name,
+                Name = sopts.info_name,
+            }
+        end
+        return sub
+    end
+
+    local main_sub = away_sub({
+        name = "Barsuk", is_player = true, team = identifier("Team1"),
+        display_name = "Barsuk", info_name = "Barsuk",
+    })
+    local drone = away_sub({
+        name = "Drone", is_player = true, team = identifier("Team1"),
+        display_name = "Scout Drone", info_name = "ScoutDrone",
+    })
+    local enemy_sub = away_sub({
+        name = "Rival", is_player = true, team = identifier("Team2"),
+        display_name = "Rival Sub", info_name = "RivalSub",
+    })
+    local outpost = away_sub({
+        name = "Outpost", is_player = false, team = identifier("FriendlyNPC"),
+        display_name = identifier("Calypso Colony"), info_name = "Colony_01",
+    })
+    local wreck = away_sub({
+        name = "Wreck", is_player = false, team = identifier("None"),
+        display_name = nil, info_name = "Humpback_Wreck",
+    })
+    local unnamed_sub = away_sub({
+        name = "Unnamed", is_player = false, team = identifier("None"),
+        no_info = true,
+    })
+
+    _G.Submarine = { MainSub = main_sub, MainSubs = { main_sub } }
+    _G.LuaUserData = {
+        IsTargetType = function(obj, type_name)
+            return type_name == "Barotrauma.Character" and type(obj) == "table" and obj._is_char == true
+        end,
+    }
+
+    local function away_char(copts)
+        local ch = make_char(copts)
+        ch._is_char = true
+        ch.TeamID = copts.team ~= nil and copts.team or identifier("Team1")
+        ch.Submarine = copts.sub
+        return ch
+    end
+
+    local controlled = nil
+    if not opts.no_controlled then
+        controlled = away_char({
+            name = "Cooper", is_bot = false, job = "Captain", job_id = "captain", sub = main_sub,
+        })
+    end
+    _G.Character = { CharacterList = controlled and { controlled } or {}, Controlled = controlled }
+    _G.Game = { IsSingleplayer = opts.singleplayer ~= false }
+
+    local function away_suit(name, owner, sub, root_owner, root_container)
+        local suit = home_suit(name, owner)
+        suit.Submarine = sub
+        suit.RootContainer = root_container
+        suit.GetRootInventoryOwner = function()
+            if suit._root_owner ~= nil then return suit._root_owner end
+            if suit.RootContainer ~= nil then return suit.RootContainer end
+            return suit
+        end
+        suit._root_owner = root_owner
+        return suit
+    end
+
+    return {
+        main_sub = main_sub,
+        drone = drone,
+        enemy_sub = enemy_sub,
+        outpost = outpost,
+        wreck = wreck,
+        unnamed_sub = unnamed_sub,
+        controlled = controlled,
+        away_sub = away_sub,
+        away_char = away_char,
+        away_suit = away_suit,
+    }
+end
+
+test("away_reason: living crew, residents, enemy team and dead bodies (Rule 1)", function()
+    local w = make_away_world()
+    local crew = w.away_char({ name = BOT_NAME, sub = w.main_sub })
+    local crew_at_outpost = w.away_char({ name = "Bob", sub = w.outpost })
+    local crew_outside = w.away_char({ name = "Avril", sub = nil })
+    local resident = w.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), sub = w.outpost,
+    })
+    local enemy = w.away_char({
+        name = "Raider", on_player_team = true, team = identifier("Team2"), sub = w.enemy_sub,
+    })
+    local dead_aboard = w.away_char({ name = BOT_NAME, is_dead = true, sub = w.main_sub })
+    local dead_outpost = w.away_char({ name = BOT_NAME, is_dead = true, sub = w.outpost })
+    local dead_outside = w.away_char({ name = BOT_NAME, is_dead = true, sub = nil })
+    local dead_resident_aboard = w.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), is_dead = true, sub = w.main_sub,
+    })
+    local dead_resident_wreck = w.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), is_dead = true, sub = w.wreck,
+    })
+
+    -- Living crew: aboard wherever they are.
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.main_sub, crew)), "living crew on sub")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", "Bob", w.outpost, crew_at_outpost)),
+        "living crew at station is aboard")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", "Avril", nil, crew_outside)),
+        "living crew outside is aboard")
+
+    -- Living non-crew: resident at outpost, on crew sub, outside, unnamed sub, throwing sub read.
+    assert_eq(Ownership.away_reason(w.away_suit("Hardsuit", BOT_NAME, w.outpost, resident)),
+        "carried by Commoner, not crew, at Calypso Colony")
+    resident.Submarine = w.main_sub
+    assert_eq(Ownership.away_reason(w.away_suit("Hardsuit", BOT_NAME, w.main_sub, resident)),
+        "carried by Commoner, not crew", "resident on crew sub omits at <place>")
+    resident.Submarine = nil
+    assert_eq(Ownership.away_reason(w.away_suit("Hardsuit", BOT_NAME, nil, resident)),
+        "carried by Commoner, not crew", "resident outside omits at <place>")
+    resident.Submarine = w.unnamed_sub
+    assert_eq(Ownership.away_reason(w.away_suit("Hardsuit", BOT_NAME, w.unnamed_sub, resident)),
+        "carried by Commoner, not crew", "resident on unnamed sub omits at <place>")
+    local throwing_sub_resident = setmetatable({
+        _is_char = true, IsDead = false, IsOnPlayerTeam = false, Name = "Commoner",
+    }, {
+        __index = function(_, k)
+            if k == "Submarine" then error("sub read boom") end
+            return nil
+        end,
+    })
+    assert_eq(Ownership.away_reason(w.away_suit("Hardsuit", BOT_NAME, w.outpost, throwing_sub_resident)),
+        "carried by Commoner, not crew", "raising holder.Submarine still reports carried by non-crew")
+
+    -- Enemy player team while local_team is Team1.
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.enemy_sub, enemy)),
+        "carried by Raider, not crew, at Rival Sub")
+
+    -- Dead bodies: the place check runs on the body's submarine.
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.main_sub, dead_aboard)),
+        "dead crew aboard is aboard")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.outpost, dead_outpost)),
+        "on " .. BOT_NAME .. "'s body, at Calypso Colony")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, nil, dead_outside)),
+        "on " .. BOT_NAME .. "'s body, outside the sub")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.main_sub, dead_resident_aboard)),
+        "dead resident aboard is aboard")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.wreck, dead_resident_wreck)),
+        "on Commoner's body, at Humpback_Wreck")
+end)
+
+test("away_reason: places, crew subs, drone, root container, non-char Info guard and nil local_team", function()
+    local w = make_away_world()
+
+    -- Crew subs: MainSub, MainSubs entry (table and C# enumerable), docked crew drone.
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.main_sub)), "MainSub is aboard")
+    local second_main = w.away_sub({
+        name = "SecondMain", is_player = false, team = identifier("None"), display_name = "SecondMain",
+    })
+    _G.Submarine.MainSubs = { w.main_sub, second_main }
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, second_main)), "MainSubs table entry is aboard")
+    _G.Submarine.MainSubs = clr_enumerable({ w.main_sub, second_main })
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, second_main)), "MainSubs enumerable is aboard")
+    _G.Submarine.MainSubs = { w.main_sub }
+
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.drone)), "docked crew drone is aboard")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.enemy_sub)), "at Rival Sub",
+        "Team2 player sub is away when local_team is Team1")
+
+    -- Non-crew places: outpost, wreck, unnamed, nil submarine.
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.outpost)), "at Calypso Colony")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.wreck)), "at Humpback_Wreck")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.unnamed_sub)), "at another station or sub")
+    local blank_sub = w.away_sub({ name = "Blank", is_player = false, display_name = "  ", info_name = "" })
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, blank_sub)), "at another station or sub")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, nil)), "outside the sub")
+
+    -- Root container fallback when item.Submarine is nil; never reads Info on an Item locker.
+    local info_read_on_item = false
+    local function strict_locker(sub)
+        return setmetatable({ Submarine = sub }, {
+            __index = function(_, k)
+                if k == "Info" then
+                    info_read_on_item = true
+                    error("never read Info on an Item")
+                end
+                return nil
+            end,
+        })
+    end
+    local crew_locker = strict_locker(w.main_sub)
+    local station_locker = strict_locker(w.outpost)
+    local loose_crate = strict_locker(nil)
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, nil, crew_locker, crew_locker)),
+        "nil item sub falls back to crew root container")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, nil, station_locker, station_locker)),
+        "at Calypso Colony", "nil item sub falls back to station root container")
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, nil, loose_crate, loose_crate)),
+        "outside the sub", "nil item sub and nil root container sub is outside")
+    assert_false(info_read_on_item, "away_reason never reads Info on an Item")
+
+    -- nil local_team (multiplayer server): both Team1 and Team2 player subs and crews are aboard.
+    local mw = make_away_world({ no_controlled = true, singleplayer = false })
+    assert_nil(Ownership.local_team(), "precondition: local_team is nil")
+    assert_nil(Ownership.away_reason(mw.away_suit("Suit", BOT_NAME, mw.drone)), "Team1 player sub with nil local_team")
+    assert_nil(Ownership.away_reason(mw.away_suit("Suit", BOT_NAME, mw.enemy_sub)),
+        "Team2 player sub with nil local_team")
+    local npc_player_sub = mw.away_sub({
+        name = "NPCSub", is_player = true, team = identifier("FriendlyNPC"), display_name = "NPC Sub",
+    })
+    assert_eq(Ownership.away_reason(mw.away_suit("Suit", BOT_NAME, npc_player_sub)), "at NPC Sub",
+        "FriendlyNPC sub is away even when local_team is nil")
+    local t1_char = mw.away_char({ name = "A", team = identifier("Team1"), sub = mw.outpost })
+    local t2_char = mw.away_char({ name = "B", team = identifier("Team2"), sub = mw.outpost })
+    local npc_char = mw.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), sub = mw.outpost,
+    })
+    assert_nil(Ownership.away_reason(mw.away_suit("Suit", "A", mw.outpost, t1_char)))
+    assert_nil(Ownership.away_reason(mw.away_suit("Suit", "B", mw.outpost, t2_char)))
+    assert_eq(Ownership.away_reason(mw.away_suit("Suit", "A", mw.outpost, npc_char)),
+        "carried by Commoner, not crew, at Calypso Colony")
+end)
+
+test("away_reason: fail open on nil, removed and every failing read (Rule 3)", function()
+    local w = make_away_world()
+    local function throwing_prop(base, field)
+        return setmetatable(base or {}, {
+            __index = function(_, k)
+                if k == field then error("boom:" .. field) end
+                return nil
+            end,
+        })
+    end
+
+    assert_nil(Ownership.away_reason(nil), "nil item")
+    local removed = w.away_suit("Suit", BOT_NAME, w.outpost)
+    removed.Removed = true
+    assert_nil(Ownership.away_reason(removed), "removed item fails open")
+
+    -- item.Removed raises
+    local bad_removed = throwing_prop({
+        Submarine = w.outpost,
+        GetRootInventoryOwner = function(self) return self end,
+    }, "Removed")
+    assert_nil(Ownership.away_reason(bad_removed), "item.Removed raising fails open")
+
+    -- GetRootInventoryOwner raises
+    local bad_root = w.away_suit("Suit", BOT_NAME, w.outpost)
+    bad_root.GetRootInventoryOwner = function() error("boom:root") end
+    assert_nil(Ownership.away_reason(bad_root), "GetRootInventoryOwner raising fails open")
+
+    -- LuaUserData.IsTargetType raises
+    local real_lud = _G.LuaUserData
+    _G.LuaUserData = { IsTargetType = function() error("boom:type") end }
+    local resident = w.away_char({ name = "Commoner", on_player_team = false, sub = w.outpost })
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.outpost, resident)),
+        "IsTargetType raising fails open")
+    _G.LuaUserData = real_lud
+
+    -- holder.IsDead raises
+    local bad_dead = throwing_prop({ _is_char = true, IsOnPlayerTeam = false, Name = "Commoner" }, "IsDead")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.outpost, bad_dead)),
+        "holder.IsDead raising fails open")
+
+    -- holder.IsOnPlayerTeam raises
+    local bad_player = throwing_prop({ _is_char = true, IsDead = false, Name = "Commoner" }, "IsOnPlayerTeam")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.outpost, bad_player)),
+        "holder.IsOnPlayerTeam raising fails open")
+
+    -- holder.TeamID raises (with IsOnPlayerTeam = true)
+    local bad_char_team = throwing_prop({ _is_char = true, IsDead = false, IsOnPlayerTeam = true, Name = "X" },
+        "TeamID")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.outpost, bad_char_team)),
+        "holder.TeamID raising fails open")
+
+    -- dead holder.Submarine raises
+    local bad_body_sub = throwing_prop({ _is_char = true, IsDead = true, Name = "Bob" }, "Submarine")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, w.outpost, bad_body_sub)),
+        "dead holder.Submarine raising fails open")
+
+    -- item.Submarine raises
+    local bad_item_sub = throwing_prop({ Removed = false }, "Submarine")
+    bad_item_sub.GetRootInventoryOwner = function() return bad_item_sub end
+    assert_nil(Ownership.away_reason(bad_item_sub), "item.Submarine raising fails open")
+
+    -- item.Submarine is nil and item.RootContainer raises
+    local bad_rc = throwing_prop({ Removed = false, Submarine = nil }, "RootContainer")
+    bad_rc.GetRootInventoryOwner = function() return bad_rc end
+    assert_nil(Ownership.away_reason(bad_rc), "item.RootContainer raising fails open")
+
+    -- item.Submarine is nil and RootContainer.Submarine raises
+    local bad_rc_sub = throwing_prop({}, "Submarine")
+    local suit_bad_rc_sub = w.away_suit("Suit", BOT_NAME, nil, bad_rc_sub, bad_rc_sub)
+    assert_nil(Ownership.away_reason(suit_bad_rc_sub), "RootContainer.Submarine raising fails open")
+
+    -- Submarine global nil or MainSub/MainSubs raising
+    local outpost_suit = w.away_suit("Suit", BOT_NAME, w.outpost)
+    local real_sub = _G.Submarine
+    _G.Submarine = nil
+    assert_nil(Ownership.away_reason(outpost_suit), "nil Submarine global fails open")
+    _G.Submarine = throwing_prop({}, "MainSub")
+    assert_nil(Ownership.away_reason(outpost_suit), "Submarine.MainSub raising fails open")
+    _G.Submarine = throwing_prop({ MainSub = w.main_sub }, "MainSubs")
+    assert_nil(Ownership.away_reason(outpost_suit), "Submarine.MainSubs raising fails open")
+    _G.Submarine = { MainSub = w.main_sub, MainSubs = function() error("boom:iter") end }
+    assert_eq(Ownership.away_reason(outpost_suit), "at Calypso Colony",
+        "an unreadable MainSubs list does not hide a station: MainSub and Info still tell")
+    _G.Submarine = real_sub
+
+    -- sub.Info, info.IsPlayer, sub.TeamID raising
+    local bad_sub_info = throwing_prop({}, "Info")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, bad_sub_info)), "sub.Info raising fails open")
+    local bad_is_player = { Info = throwing_prop({}, "IsPlayer") }
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, bad_is_player)),
+        "sub.Info.IsPlayer raising fails open")
+    local bad_sub_team = throwing_prop({ Info = { IsPlayer = true, DisplayName = "X" } }, "TeamID")
+    assert_nil(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, bad_sub_team)),
+        "sub.TeamID raising on player sub fails open")
+
+    -- Info.DisplayName raising falls back to Info.Name; both raising falls back to generic label.
+    local bad_disp = { Info = throwing_prop({ IsPlayer = false, Name = "FallbackName" }, "DisplayName") }
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, bad_disp)), "at FallbackName")
+    local bad_both = {
+        Info = setmetatable({ IsPlayer = false }, {
+            __index = function(_, k)
+                if k == "DisplayName" or k == "Name" then error("boom:" .. k) end
+                return nil
+            end,
+        }),
+    }
+    assert_eq(Ownership.away_reason(w.away_suit("Suit", BOT_NAME, bad_both)), "at another station or sub")
+end)
+
+test("A2 + A3: collect_suits sets away in one pass; format_suits_list groups away suits and return", function()
+    local w = make_away_world()
+    local resident = w.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), sub = w.outpost,
+    })
+    local locker = make_locker("Diving Suit Locker", SUIT_LOCKER_TAGS, "Airlock")
+    locker.Submarine = w.main_sub
+    local aboard_suit = w.away_suit("Diving Suit", "Bob", w.main_sub)
+    local away_suit = w.away_suit("Hardsuit", BOT_NAME, w.outpost, resident)
+    local spare_aboard = w.away_suit("Spare Suit", nil, w.main_sub)
+    local stock_1 = w.away_suit("Station Suit 1", nil, w.outpost)
+    local stock_2 = w.away_suit("Station Suit 2", nil, w.outpost)
+
+    local AS = home_world({ locker }, { w.controlled })
+    HomeLocker.set_home(aboard_suit, locker)
+    HomeLocker.set_home(away_suit, locker)
+
+    -- One Item.ItemList walk for collect_suits (no extra pass for away_reason).
+    local walks = 0
+    local world_items = { aboard_suit, away_suit, spare_aboard, stock_1, stock_2 }
+    _G.Item.ItemList = nil
+    clr_property(_G.Item, "ItemList", function()
+        walks = walks + 1
+        return world_items
+    end)
+    Ownership.invalidate_suit_index()
+    local rows = Ownership.collect_suits()
+    assert_eq(walks, 1, "collect_suits reads ItemList once")
+
+    local lines = Commands.format_suits_list(rows, HomeLocker.home_label)
+    local joined = table.concat(lines, "\n")
+    assert_contains(joined, " - Diving Suit -> Bob [on floor] home: Diving Suit Locker (Airlock)")
+    assert_contains(joined, "Not aboard (the owner is kept):\n - Hardsuit -> " .. BOT_NAME
+        .. " [carried by Commoner, not crew, at Calypso Colony]")
+    assert_true(string.find(joined, "Hardsuit -> " .. BOT_NAME .. " [^\n]+ home:", 1, false) == nil,
+        "away suit line has no home:")
+    assert_eq(lines[#lines], "Unassigned diving suits: 1 (2 more not aboard)")
+
+    -- Only away assigned suits: no "No assigned diving suits." line.
+    local away_only = Commands.format_suits_list(Ownership.collect_suits({ away_suit, spare_aboard }),
+        HomeLocker.home_label)
+    assert_eq(away_only[1], "Not aboard (the owner is kept):")
+    assert_eq(away_only[2], " - Hardsuit -> " .. BOT_NAME .. " [carried by Commoner, not crew, at Calypso Colony]")
+    assert_eq(away_only[3], "Unassigned diving suits: 1")
+
+    -- Neither group has assigned suits: "No assigned diving suits." appears.
+    local none_assigned = Commands.format_suits_list(Ownership.collect_suits({ spare_aboard, stock_1 }))
+    assert_eq(none_assigned[1], "No assigned diving suits.")
+    assert_eq(none_assigned[2], "Unassigned diving suits: 1 (1 more not aboard)")
+
+    -- Suit comes back aboard: returns to the main list with its owner and home intact.
+    away_suit._root_owner = nil
+    away_suit.Submarine = w.main_sub
+    local back = Commands.format_suits_list(Ownership.collect_suits({ aboard_suit, away_suit, spare_aboard }),
+        HomeLocker.home_label)
+    local back_text = table.concat(back, "\n")
+    assert_true(string.find(back_text, "Not aboard", 1, true) == nil, "no Not aboard section once back")
+    assert_contains(back_text, " - Hardsuit -> " .. BOT_NAME .. " [on floor] home: Diving Suit Locker (Airlock)")
+    assert_eq(back[#back], "Unassigned diving suits: 1")
+    assert_eq(Ownership.get_suit_owner(away_suit), BOT_NAME, "owner tag kept")
+    assert_eq(AS.HomeLocker.find_home(away_suit), locker, "home tag kept")
+end)
+
+test("A4: picker counts away suits separately, keeps legacy shapes, and updates on return", function()
+    assert_eq(UI.format_suit_list({ "Exosuit", away = 1 }), "Exosuit (1 not aboard)")
+    assert_eq(UI.format_suit_list({ away = 1 }), "no suit (1 not aboard)")
+    assert_eq(UI.format_suit_list({ "Exosuit", "Diving Suit", "PUCS", away = 2 }),
+        "Exosuit, Diving Suit +1 (2 not aboard)")
+    assert_eq(UI.format_suit_list({ "Exosuit" }), "Exosuit", "legacy array without away still works")
+
+    -- Legacy rows without `away` keep the exact old shape.
+    local legacy = UI.suits_by_owner({ { name = "Exosuit", owner = "Bob" } }, Ownership)
+    assert_eq(#legacy["bob"], 1)
+    assert_eq(legacy["bob"][1], "Exosuit")
+    assert_nil(legacy["bob"].away)
+
+    local w = make_away_world()
+    local resident = w.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), sub = w.outpost,
+    })
+    local exo = w.away_suit("Exosuit", "Bob", w.main_sub)
+    local bob_away = w.away_suit("Hardsuit", "Bob", w.outpost, resident)
+    local artie_away = w.away_suit("Abyss Suit", BOT_NAME, w.outpost)
+    local free = w.away_suit("Diving Suit", nil, w.main_sub)
+    local crew = {
+        { name = "Bob", job = "Mechanic", is_bot = true },
+        { name = BOT_NAME, job = "Assistant", is_bot = true },
+        { name = "Cooper", job = "Captain", is_bot = false },
+    }
+
+    local by_owner = UI.suits_by_owner(Ownership.collect_suits({ exo, bob_away, artie_away, free }), Ownership)
+    local model = UI.build_picker_entries(free, crew, Ownership, nil, by_owner)
+    assert_eq(model.entries[1].label, "Bob (Mechanic) [Bot]" .. UI.SUIT_SEPARATOR .. "Exosuit (1 not aboard)")
+    assert_eq(model.entries[2].label, BOT_NAME .. " (Assistant) [Bot]" .. UI.SUIT_SEPARATOR .. "no suit (1 not aboard)")
+    assert_eq(model.entries[3].label, "Cooper (Captain)" .. UI.SUIT_SEPARATOR .. "no suit")
+
+    local bob_away2 = w.away_suit("PUCS", "Bob", w.outpost)
+    local two = UI.suits_by_owner(Ownership.collect_suits({ exo, bob_away, bob_away2 }), Ownership)
+    assert_eq(UI.format_suit_list(two["bob"]), "Exosuit (2 not aboard)", "every away suit is counted")
+
+    -- Both away suits come back aboard.
+    bob_away._root_owner = nil
+    bob_away.Submarine = w.main_sub
+    artie_away.Submarine = w.main_sub
+    local by_owner_back = UI.suits_by_owner(Ownership.collect_suits({ exo, bob_away, artie_away, free }), Ownership)
+    local model_back = UI.build_picker_entries(free, crew, Ownership, nil, by_owner_back)
+    assert_eq(model_back.entries[1].label, "Bob (Mechanic) [Bot]" .. UI.SUIT_SEPARATOR .. "Exosuit, Hardsuit")
+    assert_eq(model_back.entries[2].label, BOT_NAME .. " (Assistant) [Bot]" .. UI.SUIT_SEPARATOR .. "Abyss Suit")
+end)
+
+test("A5: away suits hold no home slot, tidy never moves them or station suits, and claim returns", function()
+    local w = make_away_world()
+    local resident = w.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), sub = w.outpost,
+    })
+
+    local locker_a = slotted(make_locker("Locker A", SUIT_LOCKER_TAGS, "Airlock"), 1)
+    local locker_b = slotted(make_locker("Locker B", SUIT_LOCKER_TAGS, "Airlock"), 1)
+    local station_locker = slotted(make_locker("Station Locker", SUIT_LOCKER_TAGS, "Dock"), 1)
+    locker_a.ID, locker_b.ID, station_locker.ID = 10, 20, 30
+    locker_a.Submarine, locker_b.Submarine = w.main_sub, w.main_sub
+    station_locker.Submarine = w.outpost
+
+    local bot = home_bot()
+    bot.Submarine = w.main_sub
+    local AS, hook = home_world({ locker_a, locker_b, station_locker }, { w.controlled, bot })
+    local before_fn = hook.patches["AssignedSuits.HomeLockerReserve"].fn
+    assert_true(before_fn ~= nil, "HomeLockerReserve patch installed")
+
+    local away_suit = w.away_suit("Hardsuit", BOT_NAME, w.outpost, resident)
+    local crew_with_station_home = w.away_suit("Combat Suit", "Bob", w.main_sub)
+    local spare = w.away_suit("Spare Suit", nil, w.main_sub)
+    local untagged_owned = w.away_suit("Untagged Owned", "Bob", w.main_sub)
+    local station_stock = w.away_suit("Station Suit", nil, w.outpost, station_locker, station_locker)
+    local away_in_station_locker = w.away_suit("Left Behind", "Avril", w.outpost, station_locker, station_locker)
+
+    -- Track GetRootInventoryOwner calls on suits without a token/owner: live_home_suits must not call away_reason.
+    local spare_root_calls, untagged_root_calls = 0, 0
+    local orig_spare_root = spare.GetRootInventoryOwner
+    spare.GetRootInventoryOwner = function()
+        spare_root_calls = spare_root_calls + 1
+        return orig_spare_root()
+    end
+    local orig_untagged_root = untagged_owned.GetRootInventoryOwner
+    untagged_owned.GetRootInventoryOwner = function()
+        untagged_root_calls = untagged_root_calls + 1
+        return orig_untagged_root()
+    end
+
+    -- Track Drop calls on station suits: tidy must never drop them.
+    local station_drops = 0
+    station_stock.Drop = function() station_drops = station_drops + 1 end
+    away_in_station_locker.Drop = function() station_drops = station_drops + 1 end
+
+    HomeLocker.set_home(away_suit, locker_a)
+    HomeLocker.set_home(crew_with_station_home, station_locker)
+    HomeLocker.set_home(away_in_station_locker, locker_b)
+    station_locker.OwnInventory.TryPutItem(station_stock)
+    station_stock.Container = station_locker
+    station_stock.ParentInventory = station_locker.OwnInventory
+
+    -- 1. Reservation (live_home_suits): locker_a is NOT reserved while away_suit is away.
+    local now = 10
+    HomeLocker.clock = function() return now end
+    _G.Item.ItemList = { away_suit, spare, untagged_owned }
+    Ownership.invalidate_suit_index()
+    local pt, _, values = find_ptable(bot, spare)
+    before_fn(nil, pt)
+    assert_nil(values.PreventExecution, "locker A is not reserved while its suit is away")
+    assert_eq(spare_root_calls, 0, "live_home_suits never calls away_reason on an untagged unassigned suit")
+    assert_eq(untagged_root_calls, 0, "live_home_suits never calls away_reason on a suit without a home token")
+
+    -- 2. Put spare in locker A while away_suit is away: stow_worn_suit can also use locker A, tidy leaves spare alone.
+    place(spare, locker_a)
+    _G.Item.ItemList = { away_suit, crew_with_station_home, spare, station_stock, away_in_station_locker }
+    Ownership.invalidate_suit_index()
+    local lines, moved = HomeLocker.tidy()
+    assert_eq(moved, 0, "tidy moves nothing while away_suit is away: " .. table.concat(lines, " / "))
+    assert_eq(spare.Container, locker_a, "spare stays in locker A while its owner's suit is away")
+    assert_eq(station_drops, 0, "tidy never drops a station suit or an away suit")
+    local tidy_text = table.concat(lines, "\n")
+    assert_true(string.find(tidy_text, "Nothing to tidy", 1, true) == nil, tidy_text)
+    assert_true(string.find(tidy_text, "Left Behind -> Avril: not aboard (at Calypso Colony), left alone", 1, true)
+        ~= nil, tidy_text)
+    assert_true(string.find(tidy_text, "Tidied 0 suits; 2 not aboard.", 1, true) ~= nil, tidy_text)
+    assert_true(string.find(tidy_text, "Station Suit", 1, true) == nil, "unowned station stock gets no line")
+    assert_eq(station_stock.Container, station_locker, "station stock stays in its locker")
+    local rep = table.concat(HomeLocker.report(), "\n")
+    assert_true(string.find(rep, "in the way", 1, true) == nil,
+        "report does not mark spare in away suit's locker or station stock as in the way: " .. rep)
+    assert_true(string.find(rep, "its home is Locker", 1, true) == nil,
+        "report does not mark away suit in station locker as misplaced: " .. rep)
+
+    -- stow_worn_suit treats locker A (whose only suit is away) as unclaimed when locker A is free.
+    spare.Container, spare.ParentInventory = nil, nil
+    local worn_pucs = w.away_suit("PUCS", nil, w.main_sub, bot)
+    _G.Item.ItemList = { away_suit, worn_pucs }
+    Ownership.invalidate_suit_index()
+    local stowed = HomeLocker.stow_worn_suit(worn_pucs, w.main_sub)
+    assert_eq(stowed, locker_a, "stow_worn_suit can use a locker whose only suit is away")
+    worn_pucs.Container, worn_pucs.ParentInventory = nil, nil
+
+    -- 3. away_suit returns aboard: reservation and tidy claim both come back without re-tagging.
+    local drops = { n = 0 }
+    movable(spare, drops)
+    away_suit._root_owner = nil
+    away_suit.Submarine = w.main_sub
+    away_suit.Container, away_suit.ParentInventory = nil, nil
+    _G.Item.ItemList = { away_suit, spare }
+    Ownership.invalidate_suit_index()
+
+    -- Reservation returns once cache expires.
+    now = now + HomeLocker.RESERVE_CACHE_SECONDS + 1
+    local pt2, _, values2 = find_ptable(bot, spare)
+    before_fn(nil, pt2)
+    assert_true(values2.PreventExecution, "locker A is reserved again once its suit returns")
+    assert_eq(values2.suitableContainer, locker_b, "bot routed to unreserved locker B")
+
+    -- Tidy evicts spare from locker A to locker B and puts away_suit back home in locker A.
+    place(spare, locker_a)
+    local _, moved_back = HomeLocker.tidy()
+    assert_eq(moved_back, 2, "tidy moves returning suit home and evicts spare")
+    assert_eq(away_suit.Container, locker_a, "returning suit went back to its home locker A")
+    assert_eq(spare.Container, locker_b, "spare moved out to unclaimed locker B")
+    assert_eq(Ownership.get_suit_owner(away_suit), BOT_NAME, "owner tag kept after return")
+    assert_eq(AS.HomeLocker.find_home(away_suit), locker_a, "home tag kept after return")
+end)
+
+test("A5: homes report counts no slot or missing home for an away suit, and does again on return", function()
+    local w = make_away_world()
+    local resident = w.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), sub = w.outpost,
+    })
+    local locker = slotted(make_locker("Locker A", SUIT_LOCKER_TAGS, "Airlock"), 1)
+    locker.ID, locker.Submarine = 10, w.main_sub
+    home_world({ locker }, { w.controlled })
+    local taken = w.away_suit("Taken Suit", BOT_NAME, w.outpost, resident)
+    local replacement = w.away_suit("New Suit", BOT_NAME, w.main_sub)
+    local taken_no_home = w.away_suit("Taken Spare", "Bob", w.outpost, resident)
+    HomeLocker.set_home(taken, locker)
+    HomeLocker.set_home(replacement, locker)
+    place(replacement, locker)
+    _G.Item.ItemList = { taken, replacement, taken_no_home }
+    Ownership.invalidate_suit_index()
+    local rep = table.concat(HomeLocker.report(), "\n")
+    assert_true(string.find(rep, "Taken Suit -> " .. BOT_NAME .. " (not aboard)", 1, true) ~= nil, rep)
+    assert_true(string.find(rep, "New Suit -> " .. BOT_NAME .. " (not aboard)", 1, true) == nil, rep)
+    assert_true(string.find(rep, "PROBLEM", 1, true) == nil, rep)
+    assert_true(string.find(rep, "No home yet", 1, true) == nil, rep)
+    assert_true(string.find(rep, "No mix-ups found.", 1, true) ~= nil, rep)
+
+    for _, suit in ipairs({ taken, taken_no_home }) do
+        suit._root_owner = nil
+        suit.Submarine = w.main_sub
+    end
+    rep = table.concat(HomeLocker.report(), "\n")
+    assert_true(string.find(rep, "PROBLEM: 2 assigned suits share 1 slot", 1, true) ~= nil, rep)
+    assert_true(string.find(rep, "No home yet: Taken Spare -> Bob", 1, true) ~= nil, rep)
+    assert_true(string.find(rep, "(not aboard)", 1, true) == nil, rep)
+end)
+
+test("A6: multiplayer one-suit cap skips away suits and counts them again on return", function()
+    stub_permissions()
+    local w = make_away_world()
+    local resident = w.away_char({
+        name = "Commoner", on_player_team = false, team = identifier("FriendlyNPC"), sub = w.outpost,
+    })
+    local bob = make_client(w.away_char({ name = "Bob", is_bot = false, job_id = "mechanic", sub = w.main_sub }))
+    local away_mine = w.away_suit("Hardsuit", "Bob", w.outpost, resident)
+    local free = w.away_suit("Diving Suit", nil, w.main_sub)
+
+    assert_eq(Net.count_other_suits("Bob", free, Ownership, { away_mine, free }), 0,
+        "away suit is not counted toward cap")
+    assert_true(Net.authorize(bob, free, "Bob", Ownership, { away_mine, free }),
+        "player whose only suit is away may claim another")
+
+    -- A suit its owner left outside or at a station still counts: dropping suits must not get round the cap.
+    away_mine._root_owner = nil
+    for _, place_sub in ipairs({ "outside", w.outpost }) do
+        away_mine.Submarine = place_sub ~= "outside" and place_sub or nil
+        assert_true(Ownership.away_reason(away_mine) ~= nil, "the suit is away")
+        local ok_claim, why = Net.authorize(bob, free, "Bob", Ownership, { away_mine, free })
+        assert_false(ok_claim, "a suit left off the sub still fills the cap")
+        assert_eq(why, Net.REFUSE_LIMIT)
+    end
+
+    -- Suit returns aboard: now counted toward cap again, with owner preserved.
+    away_mine._root_owner = nil
+    away_mine.Submarine = w.main_sub
+    assert_eq(Net.count_other_suits("Bob", free, Ownership, { away_mine, free }), 1,
+        "returned suit is counted again")
+    local ok, reason = Net.authorize(bob, free, "Bob", Ownership, { away_mine, free })
+    assert_false(ok)
+    assert_eq(reason, Net.REFUSE_LIMIT)
+    assert_eq(Ownership.get_suit_owner(away_mine), "Bob", "owner tag preserved")
 end)
 
 print(string.format("\nResults: %d/%d passed, %d failed", passed, total, failed))
