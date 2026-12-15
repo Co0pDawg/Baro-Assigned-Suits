@@ -179,14 +179,12 @@ function AI.check_item(objective, item, original, ownership)
 end
 
 -- True for a friendly NPC outside the crew who must leave the crew's assigned suits alone: a station resident, guard
--- or merchant. Two groups share their team and may take any suit: escort mission passengers (IsEscorted), and anyone
--- aboard a crew sub away from a friendly station, such as people rescued from an abandoned outpost. A crew sub or
--- level that can't be told counts as away, so nobody is refused a suit on a guess.
+-- or merchant. The game spawns them only in outpost levels. Two groups share their team and may take any suit: escort
+-- mission passengers (IsEscorted), and the hostages of an abandoned outpost, which is not a friendly one.
 local function is_resident(character, ownership)
     if ownership.team_of(character) ~= "FriendlyNPC" then return false end
     if character.IsEscorted == true then return false end
-    if _G.Level ~= nil and _G.Level.IsLoadedFriendlyOutpost == true then return true end
-    return ownership.is_crew_submarine(character.Submarine) == false
+    return _G.Level ~= nil and _G.Level.IsLoadedFriendlyOutpost == true
 end
 
 -- CheckItem After, for an item vanilla accepted: true when a resident's search must not take this suit because it is
@@ -201,7 +199,7 @@ function AI.blocks_resident(objective, item, ownership)
     local owner = ownership.get_suit_owner(item)
     if owner == nil or ownership.same_owner(owner, ownership.character_name(character)) then return false end
     local holder = item.GetRootInventoryOwner()
-    return holder == nil or not ownership.same_entity(holder, character)
+    return holder == nil or holder.ID ~= character.ID
 end
 
 -- HandlePotentialItems After: when the search found nothing usable and the tier gate rejected a suit, drop to the
@@ -696,6 +694,7 @@ function AI.install(AS, authoritative)
             if current == nil or string.sub(current, 1, 6) ~= "FAILED" then patches[name] = reason end
         end
         gate_off(why)
+        patches["ResidentGuard"] = "OFF: " .. why .. "; station residents can take assigned suits"
         AS.log("bot suit preference is off: " .. reason)
     end
     if not ready then
@@ -748,14 +747,15 @@ function AI.install(AS, authoritative)
         if not ok then AI.disable(AS, "FindTargetItemBefore", err) end
     end, Hook.HookMethodType.Before)
 
-    -- Independent of the bot tiers: it has its own setting and its own off switch. An error lets the resident have
-    -- the suit (vanilla's result).
+    -- Shares the CheckItem patch with the bot tiers, but has its own setting and its own off switch. An error lets
+    -- the resident have the suit (vanilla's result).
     local function resident_blocked(instance, item)
         if AI.resident_guard_disabled or AS.Config.protectFromResidents == false then return false end
         local ok, blocked = pcall(AI.blocks_resident, instance, item, AS.Ownership)
         if not ok then
             AI.resident_guard_disabled = true
-            patches["ResidentGuard"] = "OFF: disabled after an error; station residents can take assigned suits"
+            patches["ResidentGuard"] = "OFF: disabled after an error until the Lua reloads;"
+                .. " station residents can take assigned suits"
             AS.log_once("ResidentGuard", blocked)
             return false
         end

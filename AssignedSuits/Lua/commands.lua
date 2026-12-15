@@ -400,6 +400,10 @@ function Commands.console(args, AS)
                 .. " demoted=" .. tostring(gs.demoted or 0)
                 .. " depth=" .. tostring(gs.depth or 0)
         end
+        -- The setting alone would claim protection that a failed patch or an error has switched off.
+        local guard = AS.patches ~= nil and AS.patches["ResidentGuard"] or nil
+        local guard_state = AS.Config.protectFromResidents == false and "false"
+            or (guard ~= nil and guard ~= "on") and "OFF" or "true"
         AS.log("v" .. AS.VERSION .. " | hotkey=" .. Commands.key_label(AS, "picker")
             .. " | suitUpHotkey=" .. Commands.key_label(AS, "suit_up")
             .. " | botAI=" .. tostring(AS.Config.enableBotAI)
@@ -408,7 +412,7 @@ function Commands.console(args, AS)
             .. " | dismissIndoorSuits=" .. tostring(indoor_in_force(AS))
             .. " | rankForOtherMods=" .. tostring(AS.Config.rankForOtherMods ~= false)
             .. gate_segment
-            .. " | protectFromResidents=" .. tostring(AS.Config.protectFromResidents ~= false)
+            .. " | protectFromResidents=" .. guard_state
             .. " blocked=" .. tostring(AS.AI ~= nil and AS.AI.residents_blocked or 0))
         local patch_list = {}
         for k, v in pairs(AS.patches or {}) do

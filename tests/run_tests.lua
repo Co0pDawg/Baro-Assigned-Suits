@@ -890,25 +890,21 @@ end)
 local RESIDENT_NAME = "Jude Hebert"
 local function resident_scene()
     local AS, hook = install_ai()
-    local crew_sub = { ID = 9001, TeamID = "Team1", Info = { IsPlayer = true } }
-    local station = { ID = 9002, TeamID = "FriendlyNPC", Info = { IsPlayer = false, IsOutpost = true } }
-    _G.Submarine = { MainSub = crew_sub, MainSubs = { crew_sub } }
     _G.Level = { IsLoadedFriendlyOutpost = true }
     _G.Game = { IsSingleplayer = true }
     local resident = make_char({ name = RESIDENT_NAME, on_player_team = false })
-    resident.TeamID = "FriendlyNPC"
+    resident.TeamID = 3 -- as LuaCs gives it: the enum is not registered
     resident.IsEscorted = false
-    resident.Submarine = station
     local function suit(name, owner, holder)
         local s = make_suit(name, owner)
         s.GetRootInventoryOwner = function() return holder end
         return s
     end
-    return AS, hook, make_objective(resident), resident, suit, crew_sub, station
+    return AS, hook, make_objective(resident), resident, suit
 end
 
 local function end_resident_scene()
-    _G.Submarine, _G.Level, _G.Game = nil, nil, nil
+    _G.Level, _G.Game = nil, nil
 end
 
 test("residents: a search is refused the crew's assigned suits and nothing else", function()
@@ -922,6 +918,10 @@ test("residents: a search is refused the crew's assigned suits and nothing else"
     assert_nil(check_item(hook, obj, suit("worn", OTHER_NAME, resident)), "already on the resident")
     assert_nil(check_item(hook, obj, suit("former crew", RESIDENT_NAME, { ID = 77 })), "the resident's own suit")
     assert_eq(AS.AI.residents_blocked, 2, "only refusals count")
+    local crate = make_item({ name = "crate", tags = "crate" })
+    Ownership.add_tag(crate, Ownership.make_tag(OTHER_NAME))
+    crate.GetRootInventoryOwner = function() return nil end
+    assert_nil(check_item(hook, obj, crate), "not a diving suit")
     AS.Config.enableBotAI = false
     assert_false(check_item(hook, obj, assigned), "independent of the bot tiers")
     AS.Config.protectFromResidents = false
@@ -932,26 +932,20 @@ end)
 test("residents: who counts as one", function()
     local cases = {
         { "resident on the station", true, function() end },
-        { "resident who walked aboard at the station", true, function(c, crew_sub) c.Submarine = crew_sub end },
-        { "guard at a station passed on the way", true, function() _G.Level.IsLoadedFriendlyOutpost = false end },
+        { "team given as text", true, function(c) c.TeamID = "FriendlyNPC" end },
+        { "team given as a registered enum", true, function(c) c.TeamID = identifier("FriendlyNPC") end },
+        { "hostage at an abandoned outpost", false, function() _G.Level.IsLoadedFriendlyOutpost = false end },
+        { "no level", false, function() _G.Level = nil end },
         { "escort passenger", false, function(c) c.IsEscorted = true end },
-        { "rescued person aboard, away from a station", false, function(c, crew_sub)
-            c.Submarine = crew_sub
-            _G.Level.IsLoadedFriendlyOutpost = false
-        end },
-        { "unreadable sub, away from a station", false, function(c)
-            c.Submarine = setmetatable({}, { __index = function() error("no") end })
-            _G.Level.IsLoadedFriendlyOutpost = false
-        end },
-        { "bandit or pirate", false, function(c) c.TeamID = "None" end },
+        { "bandit or pirate", false, function(c) c.TeamID = 0 end },
         { "crew member", false, function(c)
-            c.TeamID = "Team1"
+            c.TeamID = 1
             c.IsOnPlayerTeam = true
         end },
     }
     for _, case in ipairs(cases) do
-        local _, hook, obj, resident, suit, crew_sub = resident_scene()
-        case[3](resident, crew_sub)
+        local _, hook, obj, resident, suit = resident_scene()
+        case[3](resident)
         local result = check_item(hook, obj, suit("assigned", OTHER_NAME, { ID = 77 }))
         if case[2] then assert_false(result, case[1]) else assert_nil(result, case[1]) end
         end_resident_scene()
@@ -970,8 +964,48 @@ test("residents: an error lets the suit go, turns only the guard off, and shows 
     assert_contains(AS.once[1], "ResidentGuard")
     assert_contains(AS.patches["ResidentGuard"], "OFF")
     assert_false(AI.disabled, "the bot tiers stay on")
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(table.concat(AS.logs, " | "), "protectFromResidents=OFF")
     assert_nil(check_item(hook, obj, suit("assigned", OTHER_NAME, nil)), "guard stays off")
     end_resident_scene()
+end)
+
+test("residents: the status says OFF when the guard could not be installed", function()
+    for _, method in ipairs({ "HandlePotentialItems", "CheckItem" }) do
+        local AS = install_ai(nil, method)
+        assert_contains(AS.patches["ResidentGuard"], "OFF", method)
+    end
+    local AS = install_ai("targetItem")
+    assert_contains(AS.patches["ResidentGuard"], "OFF: setup failed")
+    AS.logs = {}
+    Commands.console({ "status" }, AS)
+    assert_contains(table.concat(AS.logs, " | "), "protectFromResidents=OFF")
+end)
+
+test("teams come from the game as numbers: names, local_team and on_crew_team agree", function()
+    for value, name in pairs({ [0] = "None", [1] = "Team1", [2] = "Team2", [3] = "FriendlyNPC" }) do
+        assert_eq(Ownership.team_of({ TeamID = value }), name)
+    end
+    assert_nil(Ownership.team_of({}))
+    _G.Character = nil
+    _G.Game = { IsSingleplayer = true }
+    local team = Ownership.local_team()
+    assert_true(Ownership.on_crew_team({ IsOnPlayerTeam = true, TeamID = 1 }, team), "no controlled character")
+    assert_false(Ownership.on_crew_team({ IsOnPlayerTeam = true, TeamID = 2 }, team))
+    _G.Game = nil
+end)
+
+test("F8 picks its own team's bots when the game gives teams as numbers", function()
+    local AS = install_ai()
+    local crew, enemy = make_char({ name = "Crew" }), make_char({ name = "Enemy" })
+    crew.TeamID, enemy.TeamID = 1, 2
+    _G.Character = { CharacterList = { crew, enemy } }
+    _G.Game = { IsSingleplayer = true }
+    local bots = SuitUp.eligible_bots(AS, SuitUp.crew_team())
+    assert_eq(#bots, 1)
+    assert_eq(bots[1], crew)
+    _G.Character, _G.Game = nil, nil
 end)
 
 test("a failing engine read is logged once and changes nothing", function()
@@ -4958,6 +4992,7 @@ test("F8 orders only the pressing player's team: an AI submarine's crew (Team2) 
     assert_eq(SuitUp.crew_team({ TeamID = "Team2" }), "Team2", "a client with no character: its own team")
     _G.Character.Controlled = nil
     assert_eq(SuitUp.crew_team(nil), "Team1")
+    assert_eq(SuitUp.crew_team({ TeamID = 2 }), "Team2", "a number, as the game gives it")
     assert_eq(SuitUp.toggle(AS, { Character = { TeamID = "Team2" } }), "4 bots suiting up.")
     for _, bot in ipairs(mine) do assert_eq(#bot.set_order_calls, 2, "Team1 bots untouched by a Team2 press") end
     assert_eq(#enemy[1].set_order_calls, 1)

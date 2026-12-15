@@ -466,12 +466,18 @@ function Ownership.resolve_crew_member(query, crew_list)
     return nil, "not_found"
 end
 
--- A team as text, or nil when it can't be read.
+-- CharacterTeamType by value. LuaCs doesn't register this enum, so the game hands a TeamID to Lua as a number; it
+-- would come as an object that prints its name if another mod registered the enum.
+local TEAM_NAMES = { [0] = "None", [1] = "Team1", [2] = "Team2", [3] = "FriendlyNPC" }
+
+-- A team's name ("Team1", "FriendlyNPC", ...), or nil when it can't be read.
 function Ownership.team_of(owner)
     if owner == nil then return nil end
     local team = try_call(function() return owner.TeamID end)
     if team == nil then return nil end
-    return try_call(function() return tostring(team) end)
+    local text = try_call(function() return tostring(team) end)
+    if text == nil then return nil end
+    return TEAM_NAMES[tonumber(text)] or text
 end
 
 -- The crew's own team as text: the team of the character the player controls; with none, Team1 in singleplayer.
@@ -698,7 +704,7 @@ function Ownership.deepdiving_index()
 end
 
 -- Same game object: userdata equality, else the ID.
-function Ownership.same_entity(a, b)
+local function same_entity(a, b)
     if a == nil or b == nil then return false end
     if a == b then return true end
     local id_a = try_call(function() return a.ID end)
@@ -722,15 +728,15 @@ end
 -- True when `sub` is a crew submarine: Submarine.MainSub, any entry of Submarine.MainSubs, or a submarine whose
 -- Info.IsPlayer is true and whose TeamID is the crew's (local_team; either player team when local_team is nil).
 -- Returns false when positively not a crew submarine, or nil when a read raised so we fail open.
-function Ownership.is_crew_submarine(sub)
+local function is_crew_submarine(sub)
     local ok_main, main_sub = pcall(function() return _G.Submarine.MainSub end)
     if not ok_main then return nil end
-    if main_sub ~= nil and Ownership.same_entity(main_sub, sub) then return true end
+    if main_sub ~= nil and same_entity(main_sub, sub) then return true end
 
     local ok_mains, main_subs = pcall(function() return _G.Submarine.MainSubs end)
     if not ok_mains then return nil end
     for _, entry in ipairs(Ownership.to_array(main_subs)) do
-        if Ownership.same_entity(entry, sub) then return true end
+        if same_entity(entry, sub) then return true end
     end
 
     local ok_info, info = pcall(function() return sub.Info end)
@@ -756,7 +762,7 @@ end
 -- "at another station or sub".
 local function place_away_reason(sub)
     if sub == nil then return "outside the sub" end
-    local crew_sub = Ownership.is_crew_submarine(sub)
+    local crew_sub = is_crew_submarine(sub)
     if crew_sub ~= false then return nil end
     local place = submarine_name(sub)
     if place ~= nil then return "at " .. place end
@@ -801,7 +807,7 @@ function Ownership.away_reason(item)
         local holder_name = Ownership.character_name(root_owner) or "someone"
         local reason = "carried by " .. holder_name .. ", not crew"
         local ok_sub, holder_sub = pcall(function() return root_owner.Submarine end)
-        if ok_sub and holder_sub ~= nil and Ownership.is_crew_submarine(holder_sub) == false then
+        if ok_sub and holder_sub ~= nil and is_crew_submarine(holder_sub) == false then
             local place = submarine_name(holder_sub)
             if place ~= nil then
                 reason = reason .. ", at " .. place
