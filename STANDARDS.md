@@ -37,7 +37,7 @@ Rules for Lua scripts run by the MoonSharp interpreter, including mods loaded th
 - Build a table in one constructor, with a trailing comma on every field, using `key =` syntax for identifier keys and dot access for known fields. [7]
 - Share code between files with `require` and a dotted path, which runs a file once and returns its cached result. [8]
 - Give `require` a unique path such as `"AuthorName.ModName.Script"`; a bare `"Script"` can resolve to a file in a different enabled mod. [8]
-- Put scripts that must run only while the mod is enabled in `Lua/Autorun`; `ForcedAutorun` runs even when the mod is disabled. [8] When the mod has a `ModConfig.xml`, the folder no longer decides: LuaCs runs only the Lua files listed there with `IsAutorun="true"`, so list every new script that LuaCs itself must run. A module that a listed script loads with `dofile` needs no entry (in this repo only `init.lua` is listed).
+- Put start-up scripts in `Lua/Autorun`. `Lua/ForcedAutorun` is no different: LuaCs runs both only while the mod is enabled (LuaCs source, `ModConfigService.cs`, checked 2026-12-15; the manual [8] is out of date). When the mod has a `ModConfig.xml`, the folder no longer decides: LuaCs runs only the Lua files listed there with `IsAutorun="true"`, so list every new script that LuaCs itself must run. A module that a listed script loads with `dofile` needs no entry (in this repo only `init.lua` is listed).
 - Expose at most one global table named after the mod, and keep everything else `local`; prefer returning values through `require` over cross-file globals. [8]
 - Write Autorun top-level code so that running it again (`cl_reloadlua` on a client or in single player, `reloadlua` on a server, re-executes every script) does not duplicate hooks or state. [8]
 
@@ -66,7 +66,7 @@ Rules for Lua scripts run by the MoonSharp interpreter, including mods loaded th
 - Try a short snippet with the `cl_lua` console command (single player or client; `lua` on a server) before putting it in a file. [8]
 
 ### Security
-- Load chunks you did not write with `loadsafe` or `loadfilesafe`, which default to a sandboxed environment, not with `load`. [2]
+- Do not load Lua chunks you did not write. LuaCs has no `loadsafe` or `loadfilesafe`, and its `load` runs the chunk in the shared environment unless you pass an environment table (LuaCs source, `LuaScriptManagementService.cs`, checked 2026-12-15).
 - Do not `require` or `dofile` a path built from untrusted input, since `require` searches every enabled mod. [8]
 
 ### Review checklist
@@ -74,7 +74,7 @@ Rules for Lua scripts run by the MoonSharp interpreter, including mods loaded th
 - [ ] Every variable is declared `local`, and engine globals are declared as read-only in `.luacheckrc`.
 - [ ] No Lua 5.3 or 5.4 syntax (`//`, bitwise operators, `<const>`, `<close>`) and no weak tables.
 - [ ] Loops use explicit `pairs` or `ipairs`, and no `#` is applied to a table that can have holes.
-- [ ] `require` paths are unique to the mod, and `Autorun` versus `ForcedAutorun` is chosen on purpose, and with a `ModConfig.xml` every script is listed there.
+- [ ] `require` paths are unique to the mod, and start-up scripts are in `Lua/Autorun`, and with a `ModConfig.xml` every script is listed there.
 - [ ] Each `Hook.Patch` names a fully qualified class, passes `parameterTypes` for overloaded methods, and has an `identifier`.
 - [ ] Patch callbacks return a value only when they mean to replace the original result, and `PreventExecution` is justified.
 - [ ] Code that differs between client and server is gated on `CLIENT`, `SERVER` or `Game.IsSingleplayer`.
