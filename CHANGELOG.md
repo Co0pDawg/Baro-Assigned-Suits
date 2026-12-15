@@ -1,9 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Removed a freeze of about 0.1 seconds that came back every time a bot put something away in a busy outpost. The lists of diving suits and suit lockers were rebuilt from every item in the world whenever the number of items changed, which at a station that makes and uses items is all the time. Now only new items are read.
-
 ## 1.0.1
 
 - Bots' suit ranking (own, then unassigned, then other crew members' suits) now also reaches other AI mods that pick a diving suit in their own code and ask the game whether a suit holds the depth's pressure (such as Crew Initiative, Workshop 3852883015), while every deep-diving suit a bot could take (any suit nobody is holding, in any condition, on the sub or a docked crew sub, except disposable ones and ones marked to be ignored) holds the pressure at the bot's depth with 250 m to spare (deeper than that, the other mod chooses by its own rules); Crew Initiative's security gear pick scores armour first and uses the pressure answer only as a bonus. Works with the LuaCs Lua sandbox on.
@@ -12,6 +8,7 @@
 - Suits that are not aboard (worn by a station resident or other non-crew character, left at a station or wreck, on a body off the sub, or loose outside) are no longer shown or counted as available suits while keeping their owner and home tags for when they come back: `assignedsuits` and `!suits` list them under `Not aboard (the owner is kept):` with no `home:` and count off-sub unassigned suits as `(M more not aboard)`; F7 counts them as `(N not aboard)`; home lockers hold no slot for them and `assignedsuits tidy` says where an assigned one is, and never moves it or a station's suit; and multiplayer's one-suit cap skips a suit that someone outside the crew has taken. Once you leave a station, suits left there are not loaded and appear in neither list.
 - Station residents no longer take the crew's assigned suits, for example off your docked sub when their station floods; they can still take unassigned suits and the station's own. Escort passengers and the hostages of an abandoned outpost may still take any suit. Turn it off with `protectFromResidents` in `AssignedSuits.json` (default `true`, applies on `assignedsuits reload`); `assignedsuits` shows `blocked=N`, which goes up each time a search passes over an assigned suit (several times per search), or `protectFromResidents=OFF` when the protection could not start or stopped after an error.
 - The crew's team is now read correctly when no character is controlled in singleplayer (bot ranking, the picker and F8), and for docked crew subs on a server: LuaCs gives a team as a number, which the mod compared with a name.
+- Removed a freeze of about 0.1 seconds that came back every time a bot put something away in a busy outpost. The lists of diving suits and suit lockers were rebuilt from every item in the world whenever the number of items changed, which at a station that makes and uses items is all the time. Now only new items are read.
 
 ## 1.0.0
 
