@@ -6438,7 +6438,83 @@ test("tracked indexes: init turns tracking on with its item.created hook", funct
     _G.Item.ItemList[1] = suit
     hook_by_id(_G.Hook, "AssignedSuits.IndexItemCreated")(suit)
     assert_eq(AS.Ownership.suit_index()[1], suit)
+    assert_eq(AS.patches["NewItems"], "on")
 end)
+
+test("tracked indexes: init's hook feeds the locker list too", tracked_world(function(w)
+    run_init(false)
+    local hook = hook_by_id(_G.Hook, "AssignedSuits.IndexItemCreated")
+    _G.Item.ItemList, _G.Item.ContainerItems = counted_list(w.items), nil
+    local stats
+    _G.Item.ContainerItems, stats = counted_list(w.containers)
+    AssignedSuits.HomeLocker.authoritative = true
+    AssignedSuits.HomeLocker.report()
+    local walks = stats.walks
+    local locker = make_locker("Locker C")
+    locker.ID = 9003
+    w.items[#w.items + 1], w.containers[#w.containers + 1] = locker, locker
+    hook(locker)
+    assert_contains(table.concat(AssignedSuits.HomeLocker.report(), "\n"), "Locker C")
+    assert_eq(stats.walks, walks, "the container list is not read again")
+end))
+
+test("tracked indexes: a new container that got a removed home locker's ID still takes other items", tracked_world(
+    function(w)
+    -- Both suits are out of their homes, so A and B are held for them.
+    w.one.Container, w.two.Container = nil, nil
+    w.reserve()
+    table.remove(w.containers, 2)
+    table.remove(w.items, 6)
+    w.a.Removed = true
+    local cabinet = make_locker("Cabinet C", CABINET_TAGS)
+    cabinet.ID = w.a.ID -- the game gives out the lowest free ID
+    cabinet.pref = { true, true, false }
+    w.crate.can_put = false
+    w.create(cabinet, true)
+    w.now = w.now + HomeLocker.RESERVE_CACHE_SECONDS
+    local ptable, _, values = find_ptable(w.bot, w.spare, nil, nil)
+    w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, ptable)
+    assert_true(values.ReturnValue, "control: B is held, so the mod chooses")
+    assert_eq(values.suitableContainer, cabinet)
+end))
+
+test("tracked indexes: assigning a suit that is still queued does not rebuild the list", tracked_world(function(w)
+    local suit = make_suit("fresh")
+    w.create(suit, false)
+    Ownership.set_suit_owner(suit, BOT_NAME)
+    Ownership.keep_in_suit_index(suit)
+    assert_eq(suit_names(), "fresh,one,spare,two")
+    assert_list({ w.walks() }, { 0, 0 })
+end))
+
+test("tracked indexes: a missed suit is found although earlier items were made and used up", tracked_world(function(w)
+    for i = 1, 5 do
+        local bar = make_item({ name = "Bar " .. i, tags = "smallitem" })
+        w.create(bar, false)
+        suit_names()
+        bar.Removed = true
+        table.remove(w.items)
+        suit_names()
+    end
+    w.walks()
+    w.items[#w.items + 1] = home_suit("missed")
+    assert_eq(suit_names(), "missed,one,spare,two")
+end))
+
+test("tracked indexes: a suit removed before its first read is never listed; an unreadable item is kept for safety",
+    tracked_world(function(w)
+    local gone = home_suit("gone")
+    w.create(gone, false)
+    gone.Removed = true
+    table.remove(w.items)
+    assert_eq(#Ownership.suit_index(), 3)
+    local odd = make_item({ name = "odd" })
+    odd.HasTag = function() error("cannot read") end
+    w.create(odd, false)
+    local found = false
+    for _, item in ipairs(Ownership.deepdiving_index()) do found = found or item == odd end
+    assert_true(found, "the pressure gate still sees it")
+end))
 
 -- Tests: PressureGate (ranking diving suits for other AI mods such as Crew Initiative) ----------------------
 

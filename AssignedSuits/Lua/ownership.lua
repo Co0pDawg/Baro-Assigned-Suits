@@ -623,8 +623,7 @@ end
 --
 -- A rebuild reads every item, 60 to 125 ms on a big outpost, and the count there changes all the time as things are
 -- made and used up. So once the item.created hook is on (created_items_tracked), new items are queued and only those
--- are read; a lower count no longer rebuilds (callers skip removed items), and a higher one than the queue explains
--- still does.
+-- are read; a lower count only drops the removed items, and a higher one than the queue explains rebuilds.
 Ownership.SUIT_INDEX_SECONDS = 300
 Ownership.MAX_CREATED_ITEMS = 2000
 Ownership.created_items_tracked = false
@@ -654,23 +653,55 @@ end
 function Ownership.queue_created_item(index, item)
     if index == nil then return nil end
     index.created_count = (index.created_count or 0) + 1
-    index.created = index.created or {}
-    index.created[#index.created + 1] = item
-    if #index.created > Ownership.MAX_CREATED_ITEMS then return nil end
+    index.created = index.created or { n = 0 }
+    index.created.n = index.created.n + 1
+    index.created[index.created.n] = item
+    if index.created.n > Ownership.MAX_CREATED_ITEMS then return nil end
     return index
 end
 
--- Takes the items queued on `index` since its last read (nil when there are none).
-function Ownership.take_created_items(index)
-    local created = index.created
-    index.created = nil
-    return created
-end
-
--- Whether `index`, built when its list had index.count entries, still covers a list that now has `count`.
+-- Whether `index`, last matched to its list at index.count entries, still covers a list that now has `count`.
 function Ownership.index_is_current(index, count)
     if not Ownership.created_items_tracked then return count == index.count end
     return count <= index.count + (index.created_count or 0)
+end
+
+-- `list` (with its length in n) without the items that no longer exist: a new table, as a caller may still be walking
+-- the old one.
+local function without_removed(list)
+    local out = { n = 0 }
+    for i = 1, list.n do
+        local item = list[i]
+        if try_call(function() return item.Removed end) ~= true then
+            out.n = out.n + 1
+            out[out.n] = item
+        end
+    end
+    return out
+end
+
+-- Appends to a list that keeps its length in n (see to_array).
+function Ownership.append(list, item)
+    list.n = list.n + 1
+    list[list.n] = item
+end
+
+-- Brings a current index up to date: drops removed items from the lists named in `names` (the game gives a removed
+-- item's ID to the next new one, and some callers compare by ID) and passes each queued item to add(index, item).
+-- `fresh` means `count` was read just now: the index then matches the list at that count, so only a creation missed
+-- since this read could hide behind a removal.
+function Ownership.update_index(index, count, fresh, names, add)
+    local created = index.created
+    if created == nil and count == index.count then return end
+    for _, name in ipairs(names) do index[name] = without_removed(index[name]) end
+    index.created = nil
+    if created ~= nil then
+        for i = 1, created.n do
+            local item = created[i]
+            if try_call(function() return item.Removed end) ~= true then add(index, item) end
+        end
+    end
+    if fresh then index.count, index.created_count = count, 0 end
 end
 
 function Ownership.note_created_item(item)
@@ -692,6 +723,9 @@ end
 function Ownership.keep_in_suit_index(item)
     local cache = suit_index_cache
     if cache == nil then return end
+    for _, queued in ipairs(cache.created or {}) do
+        if queued == item then return end -- the next read lists it
+    end
     local id = try_call(function() return item.ID end)
     for _, suit in ipairs(cache.suits) do
         if suit == item or (id ~= nil and try_call(function() return suit.ID end) == id) then return end
@@ -704,9 +738,11 @@ local function add_to_suit_index(cache, item)
     -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
     local ok, is_dd, hit = pcall(prefilter_item, item)
     -- An item whose HasTag raises goes in too, so the pressure gate's safety check sees it and fails safe.
-    if not ok or is_dd then cache.deepdiving[#cache.deepdiving + 1] = item end
-    if (not ok or hit) and Ownership.is_diving_suit(item) then cache.suits[#cache.suits + 1] = item end
+    if not ok or is_dd then Ownership.append(cache.deepdiving, item) end
+    if (not ok or hit) and Ownership.is_diving_suit(item) then Ownership.append(cache.suits, item) end
 end
+
+local SUIT_LISTS = { "suits", "deepdiving" }
 
 local function suit_cache()
     local list = _G.Item ~= nil and _G.Item.ItemList or nil
@@ -715,22 +751,23 @@ local function suit_cache()
     local cache = suit_index_cache
     if cache ~= nil and Ownership.index_is_current(cache, count) and now >= cache.at
         and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
-        for _, item in ipairs(Ownership.take_created_items(cache) or {}) do add_to_suit_index(cache, item) end
+        Ownership.update_index(cache, count, suit_count_state.mode == "Count" or values ~= nil, SUIT_LISTS,
+            add_to_suit_index)
         return cache
     end
-    cache = { suits = {}, deepdiving = {}, count = count, at = now }
+    cache = { suits = { n = 0 }, deepdiving = { n = 0 }, count = count, at = now }
     for _, item in ipairs(values or Ownership.to_array(list)) do add_to_suit_index(cache, item) end
     suit_index_cache = cache
     return cache
 end
 
--- The diving-suit items, in Item.ItemList order. Removed items may be in it; callers check. Do not change the list.
+-- The diving-suit items, oldest first. Removed items may be in it; callers check. Do not change the list.
 -- Raises when Item.ItemList can't be read.
 function Ownership.suit_index()
     return suit_cache().suits
 end
 
--- Every item whose HasTag("deepdiving") is true, in Item.ItemList order, built in the same pass and under the same
+-- Every item whose HasTag("deepdiving") is true, oldest first, built in the same pass and under the same
 -- cache rules as suit_index. Removed items may be in it; callers check. Do not change the list.
 function Ownership.deepdiving_index()
     return suit_cache().deepdiving

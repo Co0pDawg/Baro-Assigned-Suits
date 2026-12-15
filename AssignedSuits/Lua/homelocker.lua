@@ -66,8 +66,8 @@ local function container_items()
     return each(_G.Item.ContainerItems)
 end
 
--- The containers survey and reserved_homes look at: each one that is a suit locker or carries a suithome tag, in
--- Item.ContainerItems order, kept between calls. Rebuilt when there is none, when the container count changed
+-- The containers survey and reserved_homes look at: each one that is a suit locker or carries a suithome tag,
+-- oldest first, kept between calls. Rebuilt when there is none, when the container count changed
 -- (Ownership.list_size: Item.ContainerItems.Count, else the length of one read; with item.created on, new items are
 -- read on their own instead, see Ownership.index_is_current), when LOCKER_INDEX_SECONDS have passed, or after
 -- invalidate_locker_index (set_home, clear_homes, round start and end, assignedsuits reload). Callers read the tags
@@ -86,11 +86,17 @@ function HomeLocker.note_created_item(item)
     locker_index = ownership().queue_created_item(locker_index, item)
 end
 
+local LOCKER_LISTS = { "containers" }
+
 -- A suit locker, or a container carrying a suithome tag.
 local function is_locker_candidate(container)
     local tags = ownership().try(function() return container.Tags end)
     return (type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true) ~= nil)
         or HomeLocker.is_locker(container)
+end
+
+local function add_to_locker_index(index, container)
+    if is_locker_candidate(container) then ownership().append(index.containers, container) end
 end
 
 local function locker_candidates()
@@ -100,19 +106,14 @@ local function locker_candidates()
     local cache = locker_index
     if cache ~= nil and ownership().index_is_current(cache, count) and now >= cache.at
         and now - cache.at < HomeLocker.LOCKER_INDEX_SECONDS then
-        for _, item in ipairs(ownership().take_created_items(cache) or {}) do
-            if is_locker_candidate(item) then cache.containers[#cache.containers + 1] = item end
-        end
+        ownership().update_index(cache, count, locker_count_state.mode == "Count" or values ~= nil, LOCKER_LISTS,
+            add_to_locker_index)
         return cache.containers
     end
-    local containers = {}
-    for _, container in ipairs(values or each(coll)) do
-        if is_locker_candidate(container) then
-            containers[#containers + 1] = container
-        end
-    end
-    locker_index = { containers = containers, count = count, at = now }
-    return containers
+    cache = { containers = { n = 0 }, count = count, at = now }
+    for _, container in ipairs(values or each(coll)) do add_to_locker_index(cache, container) end
+    locker_index = cache
+    return cache.containers
 end
 
 -- Same item: userdata equality, else the session ID (fine for comparing; never stored).
