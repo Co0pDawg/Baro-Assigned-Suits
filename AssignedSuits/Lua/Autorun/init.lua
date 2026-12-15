@@ -143,6 +143,19 @@ end)
 if not index_ok then
     AS.log("could not add the round hooks that refresh the suit and locker lists: " .. tostring(index_err))
 end
+-- New items are added to both indexes one at a time. Without this hook a changed item count rebuilds them.
+local created_ok, created_err = pcall(function()
+    Hook.Add("item.created", "AssignedSuits.IndexItemCreated", function(item)
+        AS.Ownership.note_created_item(item)
+        AS.HomeLocker.note_created_item(item)
+    end)
+end)
+AS.Ownership.created_items_tracked = created_ok
+AS.patches["NewItems"] = created_ok and "on" or ("FAILED: " .. tostring(created_err))
+if not created_ok then
+    AS.log("could not add the hook for new items, so bots putting things away in a busy outpost may cause hitches: "
+        .. tostring(created_err))
+end
 
 AS.log("loaded (v" .. AS.VERSION .. ", "
     .. (authoritative and client and "singleplayer" or (authoritative and "server" or "client"))

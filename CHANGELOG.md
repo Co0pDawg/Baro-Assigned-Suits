@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Removed a freeze of about 0.1 seconds that came back every time a bot put something away in a busy outpost. The lists of diving suits and suit lockers were rebuilt from every item in the world whenever the number of items changed, which at a station that makes and uses items is all the time. Now only new items are read.
+
 ## 1.0.1
 
 - Bots' suit ranking (own, then unassigned, then other crew members' suits) now also reaches other AI mods that pick a diving suit in their own code and ask the game whether a suit holds the depth's pressure (such as Crew Initiative, Workshop 3852883015), while every deep-diving suit a bot could take (any suit nobody is holding, in any condition, on the sub or a docked crew sub, except disposable ones and ones marked to be ignored) holds the pressure at the bot's depth with 250 m to spare (deeper than that, the other mod chooses by its own rules); Crew Initiative's security gear pick scores armour first and uses the pressure answer only as a bonus. Works with the LuaCs Lua sandbox on.

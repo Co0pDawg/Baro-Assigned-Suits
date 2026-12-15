@@ -66,11 +66,12 @@ local function container_items()
     return each(_G.Item.ContainerItems)
 end
 
--- The containers survey and reserved_homes look at: each one that is a suit locker or carries a suithome tag, in
--- Item.ContainerItems order, kept between calls. Rebuilt when there is none, when the container count changed
--- (Ownership.list_size: Item.ContainerItems.Count, else the length of one read), when LOCKER_INDEX_SECONDS have
--- passed, or after invalidate_locker_index (set_home, clear_homes, round start and end, assignedsuits reload). Callers
--- read the tags fresh. A home tag is always in the raw Tags string (Item.Tags is the instance tag set), so every
+-- The containers survey and reserved_homes look at: each one that is a suit locker or carries a suithome tag,
+-- oldest first, kept between calls. Rebuilt when there is none, when the container count changed
+-- (Ownership.list_size: Item.ContainerItems.Count, else the length of one read; with item.created on, new items are
+-- read on their own instead, see Ownership.index_is_current), when LOCKER_INDEX_SECONDS have passed, or after
+-- invalidate_locker_index (set_home, clear_homes, round start and end, assignedsuits reload). Callers read the tags
+-- fresh. A home tag is always in the raw Tags string (Item.Tags is the instance tag set), so every
 -- container carrying one is a candidate.
 HomeLocker.LOCKER_INDEX_SECONDS = 300
 local locker_index = nil
@@ -81,25 +82,38 @@ function HomeLocker.invalidate_locker_index()
     locker_count_state = {}
 end
 
+function HomeLocker.note_created_item(item)
+    locker_index = ownership().queue_created_item(locker_index, item)
+end
+
+local LOCKER_LISTS = { "containers" }
+
+-- A suit locker, or a container carrying a suithome tag.
+local function is_locker_candidate(container)
+    local tags = ownership().try(function() return container.Tags end)
+    return (type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true) ~= nil)
+        or HomeLocker.is_locker(container)
+end
+
+local function add_to_locker_index(index, container)
+    if is_locker_candidate(container) then ownership().append(index.containers, container) end
+end
+
 local function locker_candidates()
     local coll = _G.Item ~= nil and _G.Item.ContainerItems or nil
     local count, values = ownership().list_size(coll, locker_count_state, each)
     local now = HomeLocker.clock()
     local cache = locker_index
-    if cache ~= nil and cache.count == count and now >= cache.at
+    if cache ~= nil and ownership().index_is_current(cache, count) and now >= cache.at
         and now - cache.at < HomeLocker.LOCKER_INDEX_SECONDS then
+        ownership().update_index(cache, count, locker_count_state.mode == "Count" or values ~= nil, LOCKER_LISTS,
+            add_to_locker_index)
         return cache.containers
     end
-    local containers = {}
-    for _, container in ipairs(values or each(coll)) do
-        local tags = ownership().try(function() return container.Tags end)
-        if (type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true))
-            or HomeLocker.is_locker(container) then
-            containers[#containers + 1] = container
-        end
-    end
-    locker_index = { containers = containers, count = count, at = now }
-    return containers
+    cache = { containers = { n = 0 }, count = count, at = now }
+    for _, container in ipairs(values or each(coll)) do add_to_locker_index(cache, container) end
+    locker_index = cache
+    return cache.containers
 end
 
 -- Same item: userdata equality, else the session ID (fine for comparing; never stored).
