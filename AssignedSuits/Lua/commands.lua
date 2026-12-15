@@ -90,21 +90,38 @@ function Commands.format_suits_list(suits, home_of)
         return { "No diving suits found." }
     end
     local lines = {}
+    local away_lines = {}
     local unassigned = 0
+    local unassigned_away = 0
     for _, s in ipairs(suits) do
         if s.owner ~= nil then
-            local line = " - " .. s.name .. " -> " .. s.owner .. " [" .. (s.location or "unknown") .. "]"
-            local home = home_of ~= nil and try_call(home_of, s.item) or nil
-            if home ~= nil then line = line .. " home: " .. home end
-            lines[#lines + 1] = line
+            if s.away then
+                away_lines[#away_lines + 1] = " - " .. s.name .. " -> " .. s.owner .. " [" .. tostring(s.away) .. "]"
+            else
+                local line = " - " .. s.name .. " -> " .. s.owner .. " [" .. (s.location or "unknown") .. "]"
+                local home = home_of ~= nil and try_call(home_of, s.item) or nil
+                if home ~= nil then line = line .. " home: " .. home end
+                lines[#lines + 1] = line
+            end
+        elseif s.away then
+            unassigned_away = unassigned_away + 1
         else
             unassigned = unassigned + 1
         end
     end
-    if #lines == 0 then
+    if #away_lines > 0 then
+        lines[#lines + 1] = "Not aboard (the owner is kept):"
+        for _, line in ipairs(away_lines) do
+            lines[#lines + 1] = line
+        end
+    elseif #lines == 0 then
         lines[#lines + 1] = "No assigned diving suits."
     end
-    lines[#lines + 1] = "Unassigned diving suits: " .. unassigned
+    local count_line = "Unassigned diving suits: " .. unassigned
+    if unassigned_away > 0 then
+        count_line = count_line .. " (" .. unassigned_away .. " more not aboard)"
+    end
+    lines[#lines + 1] = count_line
     return lines
 end
 

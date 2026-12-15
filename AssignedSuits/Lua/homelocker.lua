@@ -369,16 +369,18 @@ local function home_tokens(container)
     return out
 end
 
--- token -> the suit carrying suithomeid:<token>, for suits that still exist and have an owner (one pass over the suit
--- index, reading each suit's Tags string once; only suits get a suithomeid tag, through set_home).
+-- token -> the suit carrying suithomeid:<token>, for suits that still exist, have an owner and are aboard (one pass
+-- over the suit index, reading each suit's Tags string once; only suits get a suithomeid tag, through set_home).
 local function live_home_suits()
     local suits = {}
     if _G.Item == nil then return suits end
-    for _, item in ipairs(ownership().suit_index()) do
-        local tags = ownership().try(function() return item.Tags end)
+    local own = ownership()
+    for _, item in ipairs(own.suit_index()) do
+        local tags = own.try(function() return item.Tags end)
         if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.SUIT_PREFIX, 1, true) then
             local token = HomeLocker.get_token(item)
-            if token ~= nil and item.Removed ~= true and ownership().get_suit_owner(item) ~= nil then
+            if token ~= nil and item.Removed ~= true and own.get_suit_owner(item) ~= nil
+                and own.away_reason(item) == nil then
                 suits[token] = item
             end
         end
@@ -558,7 +560,7 @@ local function survey()
     for _, suit in ipairs(suits) do
         local token = HomeLocker.get_token(suit.item)
         suit.home = token ~= nil and by_token[token] or nil
-        suit.claim = suit.home ~= nil and suit.owner ~= nil
+        suit.claim = suit.home ~= nil and suit.owner ~= nil and not suit.away
         if suit.home ~= nil and not contains_item(homes, suit.home) then homes[#homes + 1] = suit.home end
     end
     local lockers = {}
@@ -599,7 +601,7 @@ local function in_the_way(lockers, suits)
         for _, suit in ipairs(suits) do
             if suit.claim and same_item(suit.home, locker) and not same_item(suit.locker, locker) then
                 away = away + 1
-            elseif not suit.claim and same_item(suit.locker, locker) then
+            elseif not suit.claim and not suit.away and same_item(suit.locker, locker) then
                 spares[#spares + 1] = suit
             end
         end
@@ -738,7 +740,7 @@ function HomeLocker.report()
         if suit.home ~= nil then
             homes_of[suit.home] = homes_of[suit.home] or {}
             table.insert(homes_of[suit.home], suit)
-        elseif suit.owner ~= nil then
+        elseif suit.owner ~= nil and not suit.away then
             homeless[#homeless + 1] = suit
         end
         if suit.locker ~= nil then
@@ -758,11 +760,13 @@ function HomeLocker.report()
         local homes = homes_of[locker] or {}
         local assigned = {}
         for _, suit in ipairs(homes) do
-            if suit.owner ~= nil then assigned[#assigned + 1] = suit end
+            if suit.claim then assigned[#assigned + 1] = suit end -- an away suit needs no slot
         end
         if #homes > 0 then
             local names = {}
-            for _, suit in ipairs(homes) do names[#names + 1] = describe(suit) end
+            for _, suit in ipairs(homes) do
+                names[#names + 1] = describe(suit) .. (suit.away and " (not aboard)" or "")
+            end
             local text = "   home of: " .. table.concat(names, "; ")
             if #assigned > capacity then
                 text = text .. "  <-- PROBLEM: " .. #assigned .. " assigned suits share " .. capacity
@@ -822,14 +826,17 @@ function HomeLocker.tidy()
     local in_way = in_the_way(lockers, suits)
     local movers, evicted, other_sub = {}, {}, {}
     for _, suit in ipairs(suits) do
-        local misplaced = suit.claim and not same_item(suit.locker, suit.home) and (suit.locker ~= nil or suit.loose)
-        if misplaced and same_sub(suit.sub, suit.home.Submarine) then
-            suit.going = true
-            movers[#movers + 1] = suit
-        elseif misplaced and suit.locker ~= nil then
-            other_sub[#other_sub + 1] = suit -- in a listed locker on another sub: stays, with a line
-        elseif in_way[suit] then
-            evicted[#evicted + 1] = suit
+        if not suit.away then
+            local misplaced = suit.claim and not same_item(suit.locker, suit.home)
+                and (suit.locker ~= nil or suit.loose)
+            if misplaced and same_sub(suit.sub, suit.home.Submarine) then
+                suit.going = true
+                movers[#movers + 1] = suit
+            elseif misplaced and suit.locker ~= nil then
+                other_sub[#other_sub + 1] = suit -- in a listed locker on another sub: stays, with a line
+            elseif in_way[suit] then
+                evicted[#evicted + 1] = suit
+            end
         end
     end
     table.sort(movers, by_id)

@@ -697,6 +697,144 @@ function Ownership.deepdiving_index()
     return suit_cache().deepdiving
 end
 
+-- Same game object: userdata equality, else the ID.
+local function same_entity(a, b)
+    if a == nil or b == nil then return false end
+    if a == b then return true end
+    local id_a = try_call(function() return a.ID end)
+    return id_a ~= nil and id_a == try_call(function() return b.ID end)
+end
+
+-- Readable name of a submarine: Info.DisplayName, then Info.Name, else nil.
+local function submarine_name(sub)
+    if sub == nil then return nil end
+    local display = try_call(function()
+        local info = sub.Info
+        if info ~= nil and info.DisplayName ~= nil then return tostring(info.DisplayName) end
+        return nil
+    end)
+    if display ~= nil then
+        local trimmed = Ownership.trim(display)
+        if trimmed ~= "" then return trimmed end
+    end
+    local name = try_call(function()
+        local info = sub.Info
+        if info ~= nil and info.Name ~= nil then return tostring(info.Name) end
+        return nil
+    end)
+    if name ~= nil then
+        local trimmed = Ownership.trim(name)
+        if trimmed ~= "" then return trimmed end
+    end
+    return nil
+end
+
+-- True when `sub` is a crew submarine: Submarine.MainSub, any entry of Submarine.MainSubs, or a submarine whose
+-- Info.IsPlayer is true and whose TeamID is the crew's (local_team; either player team when local_team is nil).
+-- Returns false when positively not a crew submarine, or nil when a read raised so we fail open.
+local function is_crew_submarine(sub)
+    local ok_main, main_sub = pcall(function() return _G.Submarine.MainSub end)
+    if not ok_main then return nil end
+    if main_sub ~= nil and same_entity(main_sub, sub) then return true end
+
+    local ok_mains, main_subs = pcall(function() return _G.Submarine.MainSubs end)
+    if not ok_mains then return nil end
+    for _, entry in ipairs(Ownership.to_array(main_subs)) do
+        if same_entity(entry, sub) then return true end
+    end
+
+    local ok_info, info = pcall(function() return sub.Info end)
+    if not ok_info then return nil end
+    if info == nil then return false end
+
+    local ok_player, is_player = pcall(function() return info.IsPlayer end)
+    if not ok_player then return nil end
+    if is_player ~= true then return false end
+
+    local sub_team = Ownership.team_of(sub)
+    if sub_team == nil then return nil end
+
+    local local_team = Ownership.local_team()
+    if local_team ~= nil then
+        return sub_team == local_team
+    end
+    return sub_team == "Team1" or sub_team == "Team2"
+end
+
+-- Rule 2 of away_reason: nil on a crew sub (or indeterminate), else "outside the sub", "at <name>" or
+-- "at another station or sub".
+local function place_away_reason(sub)
+    if sub == nil then return "outside the sub" end
+    local crew_sub = is_crew_submarine(sub)
+    if crew_sub ~= false then return nil end
+    local place = submarine_name(sub)
+    if place ~= nil then return "at " .. place end
+    return "at another station or sub"
+end
+
+-- Returns nil when the suit is aboard (or removed, or any read raises), else a short text explaining why it is away.
+function Ownership.away_reason(item)
+    if item == nil then return nil end
+    local ok_rem, removed = pcall(function() return item.Removed end)
+    if not ok_rem or removed == true then return nil end
+
+    local ok_owner, root_owner = pcall(function() return item.GetRootInventoryOwner() end)
+    if not ok_owner then return nil end
+
+    local is_char = false
+    if root_owner ~= nil and root_owner ~= item then
+        local ok_type, res = pcall(function()
+            return _G.LuaUserData.IsTargetType(root_owner, "Barotrauma.Character")
+        end)
+        if not ok_type then return nil end
+        is_char = res == true
+    end
+
+    if is_char then
+        local ok_dead, is_dead = pcall(function() return root_owner.IsDead end)
+        if not ok_dead then return nil end
+        if is_dead == true then
+            local ok_sub, body_sub = pcall(function() return root_owner.Submarine end)
+            if not ok_sub then return nil end
+            local reason = place_away_reason(body_sub)
+            if reason == nil then return nil end
+            local body_name = Ownership.character_name(root_owner) or "someone"
+            return "on " .. body_name .. "'s body, " .. reason
+        end
+
+        local ok_player, on_player_team = pcall(function() return root_owner.IsOnPlayerTeam end)
+        if not ok_player or on_player_team == nil then return nil end
+        if Ownership.on_crew_team(root_owner, Ownership.local_team()) then return nil end
+
+        local holder_name = Ownership.character_name(root_owner) or "someone"
+        local reason = "carried by " .. holder_name .. ", not crew"
+        local ok_sub, holder_sub = pcall(function() return root_owner.Submarine end)
+        if ok_sub and holder_sub ~= nil and is_crew_submarine(holder_sub) == false then
+            local place = submarine_name(holder_sub)
+            if place ~= nil then
+                reason = reason .. ", at " .. place
+            end
+        end
+        return reason
+    end
+
+    local ok_sub, sub = pcall(function() return item.Submarine end)
+    if not ok_sub then return nil end
+    if sub == nil then
+        local ok_rc, root = pcall(function() return item.RootContainer end)
+        if not ok_rc then return nil end
+        if root == nil and root_owner ~= nil and root_owner ~= item then
+            root = root_owner
+        end
+        if root ~= nil then
+            local ok_rsub, rsub = pcall(function() return root.Submarine end)
+            if not ok_rsub then return nil end
+            sub = rsub
+        end
+    end
+    return place_away_reason(sub)
+end
+
 local function suit_row(item)
     return {
         item = item,
@@ -704,6 +842,7 @@ local function suit_row(item)
         name = Ownership.item_display_name(item),
         owner = Ownership.get_suit_owner(item),
         location = Ownership.suit_location_hint(item),
+        away = Ownership.away_reason(item),
     }
 end
 

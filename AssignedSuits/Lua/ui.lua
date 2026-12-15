@@ -183,27 +183,45 @@ function UI.format_tooltip_text(base_text, owner_name)
     return base .. "\n" .. line
 end
 
--- Suit names per owner (normalized name -> list), from one pass over Ownership.collect_suits().
+-- Suit names per owner (normalized name -> list of aboard suit names, with .away count when any suit is not aboard),
+-- from one pass over Ownership.collect_suits().
 function UI.suits_by_owner(suits, ownership)
     ownership = ownership or get_ownership()
     local by_owner = {}
     for _, entry in ipairs(suits or {}) do
         local key = ownership.normalize_name(entry.owner)
         if key ~= "" then
-            by_owner[key] = by_owner[key] or {}
-            local names = by_owner[key]
-            names[#names + 1] = entry.name
+            local bucket = by_owner[key]
+            if bucket == nil then
+                bucket = {}
+                by_owner[key] = bucket
+            end
+            if entry.away then
+                bucket.away = (bucket.away or 0) + 1
+            else
+                bucket[#bucket + 1] = entry.name
+            end
         end
     end
     return by_owner
 end
 
--- "no suit", "Exosuit", "Exosuit, Diving Suit", or "Exosuit, Diving Suit +1" for three or more.
-function UI.format_suit_list(names)
+-- "no suit", "Exosuit", "Exosuit, Diving Suit", or "Exosuit, Diving Suit +1" for three or more,
+-- with " (N not aboard)" when any of the member's suits are away.
+function UI.format_suit_list(names, away)
     names = names or {}
-    if #names == 0 then return "no suit" end
-    local text = table.concat({ names[1], names[2] }, ", ")
-    if #names > 2 then text = text .. " +" .. (#names - 2) end
+    local away_count = away
+    if away_count == nil then away_count = names.away or 0 end
+    local text
+    if #names == 0 then
+        text = "no suit"
+    else
+        text = table.concat({ names[1], names[2] }, ", ")
+        if #names > 2 then text = text .. " +" .. (#names - 2) end
+    end
+    if away_count > 0 then
+        text = text .. " (" .. away_count .. " not aboard)"
+    end
     return text
 end
 
