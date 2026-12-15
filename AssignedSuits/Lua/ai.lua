@@ -178,6 +178,32 @@ function AI.check_item(objective, item, original, ownership)
     return false
 end
 
+-- True for a friendly NPC outside the crew who must leave the crew's assigned suits alone: a station resident, guard
+-- or merchant. Two groups share their team and may take any suit: escort mission passengers (IsEscorted), and anyone
+-- aboard a crew sub away from a friendly station, such as people rescued from an abandoned outpost. A crew sub or
+-- level that can't be told counts as away, so nobody is refused a suit on a guess.
+local function is_resident(character, ownership)
+    if ownership.team_of(character) ~= "FriendlyNPC" then return false end
+    if character.IsEscorted == true then return false end
+    if _G.Level ~= nil and _G.Level.IsLoadedFriendlyOutpost == true then return true end
+    return ownership.is_crew_submarine(character.Submarine) == false
+end
+
+-- CheckItem After, for an item vanilla accepted: true when a resident's search must not take this suit because it is
+-- assigned to someone else. A suit the resident already has on them stays theirs to use: CheckItem also runs on the
+-- searcher's own inventory.
+function AI.blocks_resident(objective, item, ownership)
+    local character = objective.character
+    if character == nil or character.IsOnPlayerTeam ~= false then return false end
+    ownership = ownership or get_ownership()
+    if not is_resident(character, ownership) then return false end
+    if not ownership.is_diving_suit(item) then return false end
+    local owner = ownership.get_suit_owner(item)
+    if owner == nil or ownership.same_owner(owner, ownership.character_name(character)) then return false end
+    local holder = item.GetRootInventoryOwner()
+    return holder == nil or not ownership.same_entity(holder, character)
+end
+
 -- HandlePotentialItems After: when the search found nothing usable and the tier gate rejected a suit, drop to the
 -- next tier and restart the search. A lower tier can only let in suits the gate rejected, so with no rejection the
 -- empty result is vanilla's own and is left alone. Returns the new tier, or nil when nothing changed.
@@ -613,6 +639,8 @@ function AI.install(AS, authoritative)
     AI.clear_state()
     AI.disabled = false
     AI.pressure_gate_disabled = false
+    AI.resident_guard_disabled = false
+    AI.residents_blocked = 0
     AI.diving_gear_type = nil
     if not authoritative then return end
 
@@ -720,15 +748,38 @@ function AI.install(AS, authoritative)
         if not ok then AI.disable(AS, "FindTargetItemBefore", err) end
     end, Hook.HookMethodType.Before)
 
+    -- Independent of the bot tiers: it has its own setting and its own off switch. An error lets the resident have
+    -- the suit (vanilla's result).
+    local function resident_blocked(instance, item)
+        if AI.resident_guard_disabled or AS.Config.protectFromResidents == false then return false end
+        local ok, blocked = pcall(AI.blocks_resident, instance, item, AS.Ownership)
+        if not ok then
+            AI.resident_guard_disabled = true
+            patches["ResidentGuard"] = "OFF: disabled after an error; station residents can take assigned suits"
+            AS.log_once("ResidentGuard", blocked)
+            return false
+        end
+        if blocked then AI.residents_blocked = AI.residents_blocked + 1 end
+        return blocked
+    end
+
     local gating = patch("CheckItem", "CheckItem", { "Barotrauma.Item" }, function(instance, ptable)
+        -- Runs for every item a search looks at; vanilla has already turned most of them down.
+        local original = ptable.OriginalReturnValue
+        if original ~= true then return end
+        local item = ptable["item"]
+        if resident_blocked(instance, item) then return false end
         if AS.Config.enableBotAI == false then return end
-        local ok, result = pcall(AI.check_item, instance, ptable["item"], ptable.OriginalReturnValue, AS.Ownership)
+        local ok, result = pcall(AI.check_item, instance, item, original, AS.Ownership)
         if not ok then
             AI.disable(AS, "CheckItem", result)
             return
         end
         if result == false then return false end
     end, Hook.HookMethodType.After)
+
+    patches["ResidentGuard"] = gating and "on"
+        or "OFF: CheckItem patch failed; station residents can take assigned suits"
 
     if not (searching and gating) then
         AI.disable(AS, "install", "a bot AI patch failed to install")

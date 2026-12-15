@@ -407,7 +407,9 @@ function Commands.console(args, AS)
             .. " | homeLockers=" .. tostring(AS.Config.homeLockers == true)
             .. " | dismissIndoorSuits=" .. tostring(indoor_in_force(AS))
             .. " | rankForOtherMods=" .. tostring(AS.Config.rankForOtherMods ~= false)
-            .. gate_segment)
+            .. gate_segment
+            .. " | protectFromResidents=" .. tostring(AS.Config.protectFromResidents ~= false)
+            .. " blocked=" .. tostring(AS.AI ~= nil and AS.AI.residents_blocked or 0))
         local patch_list = {}
         for k, v in pairs(AS.patches or {}) do
             patch_list[#patch_list + 1] = k .. "=" .. tostring(v)

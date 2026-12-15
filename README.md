@@ -82,6 +82,7 @@ The mod writes `AssignedSuits.json` in the game's save folder (`Game.SaveFolder`
 | `enableTooltip` | `true` | Shows `Assigned to:` in suit tooltips and the world HUD. |
 | `enableBotAI` | `true` | Applies the bot tiers. |
 | `rankForOtherMods` | `true` | Applies the suit ranking when other AI mods ask the game whether a diving suit holds the depth's pressure (such as Crew Initiative). Applies after `assignedsuits reload`; in multiplayer only the server's file counts. |
+| `protectFromResidents` | `true` | Station residents, guards and merchants looking for a diving suit leave assigned suits alone; they can still take unassigned ones and the station's own. Escort passengers, and people aboard your sub away from a friendly station, may take any suit. Applies after `assignedsuits reload`; in multiplayer only the server's file counts. |
 | `debug` | `false` | Extra logging. |
 | `dismissIndoorSuits` | `true` | An F8 dismiss also takes off suits that can be worn indoors. In singleplayer the Mod Settings checkbox decides instead, unless the page can't be read. Change it in game with `assignedsuits indoorsuits on\|off`. In multiplayer only the server's file counts. |
 | `homeLockers` | `false` | Bots put an assigned suit back in its home locker. Change it in game with `assignedsuits homelockers on\|off`. In multiplayer only the server's file counts; a client's setting changes nothing. |
