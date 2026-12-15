@@ -466,12 +466,18 @@ function Ownership.resolve_crew_member(query, crew_list)
     return nil, "not_found"
 end
 
--- A team as text, or nil when it can't be read.
+-- CharacterTeamType by value. LuaCs doesn't register this enum, so the game hands a TeamID to Lua as a number; it
+-- would come as an object that prints its name if another mod registered the enum.
+local TEAM_NAMES = { [0] = "None", [1] = "Team1", [2] = "Team2", [3] = "FriendlyNPC" }
+
+-- A team's name ("Team1", "FriendlyNPC", ...), or nil when it can't be read.
 function Ownership.team_of(owner)
     if owner == nil then return nil end
     local team = try_call(function() return owner.TeamID end)
     if team == nil then return nil end
-    return try_call(function() return tostring(team) end)
+    local text = try_call(function() return tostring(team) end)
+    if text == nil then return nil end
+    return TEAM_NAMES[tonumber(text)] or text
 end
 
 -- The crew's own team as text: the team of the character the player controls; with none, Team1 in singleplayer.

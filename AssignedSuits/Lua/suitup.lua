@@ -156,12 +156,7 @@ end
 -- requesting client's character or the client itself (multiplayer), else Team1. IsOnPlayerTeam alone is true for
 -- Team2 as well, which is the crew of an AI submarine in a sub-versus-sub mission.
 function SuitUp.crew_team(sender)
-    local function team_of(owner)
-        if owner == nil then return nil end
-        local team = try_call(function() return owner.TeamID end)
-        if team == nil then return nil end
-        return try_call(function() return tostring(team) end)
-    end
+    local team_of = get_ownership().team_of
     return team_of(sender ~= nil and try_call(function() return sender.Character end) or nil)
         or team_of(sender)
         or team_of(try_call(function() return _G.Character.Controlled end))
@@ -177,9 +172,9 @@ function SuitUp.eligible_bots(AS, team)
     local singleplayer = try_call(function() return _G.Game.IsSingleplayer end) == true
     local out = {}
     for _, character in ipairs(AS.Ownership.to_array(try_call(function() return _G.Character.CharacterList end))) do
-        local own_team = try_call(function() return character.TeamID end)
+        local own_team = AS.Ownership.team_of(character)
         if try_call(function() return character.IsOnPlayerTeam end) == true
-            and (team == nil or own_team == nil or try_call(function() return tostring(own_team) end) == team) then
+            and (team == nil or own_team == nil or own_team == team) then
             if character ~= controlled then
                 if AS.AI.is_bot(character) then out[#out + 1] = character end
             elseif singleplayer and try_call(function() return character.IsDead end) == false then
