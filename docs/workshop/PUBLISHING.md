@@ -6,7 +6,7 @@ The in-game steps for Barotrauma 1.15.38.1. One package:
 |---|---|---|---|
 | `Assigned Suits` | `AssignedSuits` | `description.bbcode` | `preview.png` (drawn by `tools/make_preview.py`) |
 
-`modversion` is 1.0.0. UI names in quotes are the game's English texts, cited as `EnglishVanilla.xml:<line>`
+`modversion` is 1.0.1. UI names in quotes are the game's English texts, cited as `EnglishVanilla.xml:<line>`
 (in `<Barotrauma>/Content/Texts/English/`). Names marked *(Steam)* are Steam's own web pages, not game texts.
 
 ## Before you start
@@ -46,8 +46,8 @@ The in-game steps for Barotrauma 1.15.38.1. One package:
 | "Preview Image", "Browse..." | `EnglishVanilla.xml:205-206` | `docs/workshop/preview.png` |
 | "Title" | `EnglishVanilla.xml:201` | Leave it: `Assigned Suits` |
 | "Description" | `EnglishVanilla.xml:202` | Paste all of `docs/workshop/description.bbcode` |
-| "Mod version" | `EnglishVanilla.xml:283` | Check it reads `1.0.0`, the filelist's `modversion` |
-| "Change note" | `EnglishVanilla.xml:211` | `First release. Assign diving suits to crew members; bots take their own suit first, F8 suits up the crew, and suits go back to their home lockers. Needs LuaCsForBarotrauma (Lua For Barotrauma). For Barotrauma 1.15.38.1.` |
+| "Mod version" | `EnglishVanilla.xml:283` | Check it reads `1.0.1`, the filelist's `modversion` |
+| "Change note" | `EnglishVanilla.xml:211` | `1.0.1: bots sent out by Crew Initiative orders now follow suit ownership too (own suit, then an unassigned one, then another crew member's), while every usable suit aboard holds the pressure. New setting rankForOtherMods. For Barotrauma 1.15.38.1.` |
 | "Tags" | `EnglishVanilla.xml:9471-9472` | "Gameplay mechanics", "QOL" |
 | "Visibility" | `EnglishVanilla.xml:259`, `263` | "Hidden" |
 
@@ -73,7 +73,7 @@ make the game publish a new Workshop item instead of updating this one.
 2. The game installs the Workshop copy right after the publish, so it should already be listed. Subscribe to the
    Hidden item on Steam only if it is missing (the owner can see Hidden items).
 3. Enable it with Lua For Barotrauma, start a round and open the console (F3): the line
-   `[AssignedSuits] loaded (v1.0.0, singleplayer)` appears and no red line mentions `AssignedSuits`. Run
+   `[AssignedSuits] loaded (v1.0.1, singleplayer)` appears and no red line mentions `AssignedSuits`. Run
    `assignedsuits`: no patch shows `OFF` or `FAILED`. Press F7 on a suit and F8 once each way.
 4. Disable the Workshop copy and enable the LocalMods copy again for development.
 

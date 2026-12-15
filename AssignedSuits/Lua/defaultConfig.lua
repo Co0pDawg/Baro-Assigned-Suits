@@ -7,6 +7,7 @@ local function default_config()
         suitUpHotkey = "F8",
         enableTooltip = true,
         enableBotAI = true,
+        rankForOtherMods = true,
         debug = false,
         homeLockers = false,
     }

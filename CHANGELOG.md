@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- Bots' suit ranking (own, then unassigned, then other crew members' suits) now also reaches other AI mods that pick a diving suit in their own code and ask the game whether a suit holds the depth's pressure (such as Crew Initiative, Workshop 3852883015), while every deep-diving suit a bot could take (any suit nobody is holding, in any condition, on the sub or a docked crew sub, except disposable ones and ones marked to be ignored) holds the pressure at the bot's depth with 250 m to spare (deeper than that, the other mod chooses by its own rules); Crew Initiative's security gear pick scores armour first and uses the pressure answer only as a bonus. Works with the LuaCs Lua sandbox on.
+- Added the `rankForOtherMods` setting in `AssignedSuits.json` (default `true`, applies on `assignedsuits reload`) and `PressureGate asked=N demoted=N depth=N` counters in `assignedsuits` status output.
+- `assignedsuits perf` now times the pressure-protection gate as well (worn suit, locker suit with warm cache, and cold best-tier scan, in microseconds).
+
 ## 1.0.0
 
 First release, for Barotrauma 1.15.38.1 with LuaCsForBarotrauma (Lua For Barotrauma, Workshop 2559634234).
