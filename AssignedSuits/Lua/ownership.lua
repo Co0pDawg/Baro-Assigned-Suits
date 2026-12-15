@@ -692,7 +692,10 @@ end
 -- since this read could hide behind a removal.
 function Ownership.update_index(index, count, fresh, names, add)
     local created = index.created
-    if created == nil and count == index.count then return end
+    if created == nil and count == index.count then
+        if fresh then index.created_count = 0 end -- items made and used up between two fresh counts
+        return
+    end
     for _, name in ipairs(names) do index[name] = without_removed(index[name]) end
     index.created = nil
     if created ~= nil then

@@ -6364,10 +6364,12 @@ end)
 
 -- indexed_world with created-item tracking on (init.lua's item.created hook). w.create(item, is_container) is the game
 -- creating an item: it joins the lists and the event fires.
-local function tracked_world(fn)
+local function tracked_world(fn, opts)
     return function()
-        local w = indexed_world()
+        local w = indexed_world(opts)
         Ownership.created_items_tracked = true
+        local check_seconds = Ownership.ENUMERATION_CHECK_SECONDS
+        Ownership.ENUMERATION_CHECK_SECONDS = 1 -- as in the game
         w.create = function(item, is_container)
             w.items[#w.items + 1] = item
             if is_container then w.containers[#w.containers + 1] = item end
@@ -6379,6 +6381,7 @@ local function tracked_world(fn)
         w.passes.items, w.passes.crate = 0, 0
         local ok, err = pcall(fn, w)
         Ownership.created_items_tracked = false
+        Ownership.ENUMERATION_CHECK_SECONDS = check_seconds
         if not ok then error(err, 0) end
     end
 end
@@ -6500,6 +6503,44 @@ test("tracked indexes: a missed suit is found although earlier items were made a
     w.items[#w.items + 1] = home_suit("missed")
     assert_eq(suit_names(), "missed,one,spare,two")
 end))
+
+-- Count can't be read: the lists are counted at most once a second, so reads in between see an old count.
+test("tracked indexes, counting by enumeration: items made and used up cause no rebuild", tracked_world(function(w)
+    for i = 1, 12 do
+        local box = make_item({ name = "Box " .. i, tags = "smallitem" })
+        w.create(box, true)
+        w.homes() -- old count: the new item is read, the count catches up later
+        w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
+        w.homes()
+        if i % 3 == 0 then
+            box.Removed = true
+            table.remove(w.items)
+            table.remove(w.containers)
+            w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
+            w.homes()
+        end
+    end
+    assert_list({ w.passes.items, w.passes.crate }, { 0, 0 })
+end, { no_count = true }))
+
+test("tracked indexes, counting by enumeration: a missed suit and locker are found at the next count", tracked_world(
+    function(w)
+    local box = make_item({ name = "Box", tags = "smallitem" })
+    w.create(box, true)
+    w.homes()
+    box.Removed = true
+    table.remove(w.items)
+    table.remove(w.containers)
+    w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
+    w.homes()
+    local locker = make_locker("Locker M")
+    locker.ID = 9003
+    w.items[#w.items + 1] = home_suit("missed")
+    w.containers[#w.containers + 1] = locker
+    w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
+    assert_eq(suit_names(), "missed,one,spare,two")
+    assert_contains(w.homes(), "Locker M")
+end, { no_count = true }))
 
 test("tracked indexes: a suit removed before its first read is never listed; an unreadable item is kept for safety",
     tracked_world(function(w)
