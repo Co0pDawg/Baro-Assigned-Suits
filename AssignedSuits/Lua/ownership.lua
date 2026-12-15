@@ -617,10 +617,17 @@ function Ownership.list_size(list, state, enumerate)
 end
 
 -- The diving suits and deepdiving items in Item.ItemList, kept between calls (a modded sub has thousands of items).
--- Rebuilt when there is none, when the item count changed (list_size), when SUIT_INDEX_SECONDS have passed, or after
--- invalidate_suit_index (round start and end, assignedsuits reload, assigning a suit the index lacks). Seconds come
--- from Ownership.clock (MoonSharp's os.clock is wall time since load).
+-- Rebuilt when there is none, when the item count changed (index_is_current), when SUIT_INDEX_SECONDS have passed, or
+-- after invalidate_suit_index (round start and end, assignedsuits reload, assigning a suit the index lacks). Seconds
+-- come from Ownership.clock (MoonSharp's os.clock is wall time since load).
+--
+-- A rebuild reads every item, 60 to 125 ms on a big outpost, and the count there changes all the time as things are
+-- made and used up. So once the item.created hook is on (created_items_tracked), new items are queued and only those
+-- are read; a lower count no longer rebuilds (callers skip removed items), and a higher one than the queue explains
+-- still does.
 Ownership.SUIT_INDEX_SECONDS = 300
+Ownership.MAX_CREATED_ITEMS = 2000
+Ownership.created_items_tracked = false
 Ownership.clock = os.clock
 local suit_index_cache = nil
 local suit_count_state = {}
@@ -639,6 +646,35 @@ local function prefilter_item(item)
         if item.HasTag(PREFILTER_TAGS[i]) ~= false then return false, true end
     end
     return false, false
+end
+
+-- item.created, for an index (the suits here, the suit lockers in homelocker.lua): queues `item` for its next read.
+-- The item's tags may not be loaded yet, so nothing is read here. Returns the index to keep, or nil when the queue is
+-- too long to be worth keeping (a rebuild is due then).
+function Ownership.queue_created_item(index, item)
+    if index == nil then return nil end
+    index.created_count = (index.created_count or 0) + 1
+    index.created = index.created or {}
+    index.created[#index.created + 1] = item
+    if #index.created > Ownership.MAX_CREATED_ITEMS then return nil end
+    return index
+end
+
+-- Takes the items queued on `index` since its last read (nil when there are none).
+function Ownership.take_created_items(index)
+    local created = index.created
+    index.created = nil
+    return created
+end
+
+-- Whether `index`, built when its list had index.count entries, still covers a list that now has `count`.
+function Ownership.index_is_current(index, count)
+    if not Ownership.created_items_tracked then return count == index.count end
+    return count <= index.count + (index.created_count or 0)
+end
+
+function Ownership.note_created_item(item)
+    suit_index_cache = Ownership.queue_created_item(suit_index_cache, item)
 end
 
 function Ownership.invalidate_suit_index()
@@ -663,30 +699,27 @@ function Ownership.keep_in_suit_index(item)
     Ownership.invalidate_suit_index()
 end
 
+-- Adds `item` to the index lists it belongs in.
+local function add_to_suit_index(cache, item)
+    -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
+    local ok, is_dd, hit = pcall(prefilter_item, item)
+    -- An item whose HasTag raises goes in too, so the pressure gate's safety check sees it and fails safe.
+    if not ok or is_dd then cache.deepdiving[#cache.deepdiving + 1] = item end
+    if (not ok or hit) and Ownership.is_diving_suit(item) then cache.suits[#cache.suits + 1] = item end
+end
+
 local function suit_cache()
     local list = _G.Item ~= nil and _G.Item.ItemList or nil
     local count, values = Ownership.list_size(list, suit_count_state)
     local now = Ownership.clock()
     local cache = suit_index_cache
-    if cache ~= nil and cache.count == count and now >= cache.at and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
+    if cache ~= nil and Ownership.index_is_current(cache, count) and now >= cache.at
+        and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
+        for _, item in ipairs(Ownership.take_created_items(cache) or {}) do add_to_suit_index(cache, item) end
         return cache
     end
-    local suits, sn = {}, 0
-    local deepdiving, dn = {}, 0
-    for _, item in ipairs(values or Ownership.to_array(list)) do
-        -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
-        local ok, is_dd, hit = pcall(prefilter_item, item)
-        -- An item whose HasTag raises goes in too, so the pressure gate's safety check sees it and fails safe.
-        if not ok or is_dd then
-            dn = dn + 1
-            deepdiving[dn] = item
-        end
-        if (not ok or hit) and Ownership.is_diving_suit(item) then
-            sn = sn + 1
-            suits[sn] = item
-        end
-    end
-    cache = { suits = suits, deepdiving = deepdiving, count = count, at = now }
+    cache = { suits = {}, deepdiving = {}, count = count, at = now }
+    for _, item in ipairs(values or Ownership.to_array(list)) do add_to_suit_index(cache, item) end
     suit_index_cache = cache
     return cache
 end

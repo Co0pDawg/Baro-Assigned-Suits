@@ -6362,6 +6362,84 @@ test("indexes: a round start or end drops both, so a new round's list of the sam
     end
 end)
 
+-- indexed_world with created-item tracking on (init.lua's item.created hook). w.create(item, is_container) is the game
+-- creating an item: it joins the lists and the event fires.
+local function tracked_world(fn)
+    return function()
+        local w = indexed_world()
+        Ownership.created_items_tracked = true
+        w.create = function(item, is_container)
+            w.items[#w.items + 1] = item
+            if is_container then w.containers[#w.containers + 1] = item end
+            Ownership.note_created_item(item)
+            HomeLocker.note_created_item(item)
+        end
+        w.homes()
+        w.walks()
+        w.passes.items, w.passes.crate = 0, 0
+        local ok, err = pcall(fn, w)
+        Ownership.created_items_tracked = false
+        if not ok then error(err, 0) end
+    end
+end
+
+test("tracked indexes: items made and used up never walk the lists again", tracked_world(function(w)
+    for i = 1, 20 do
+        w.create(make_item({ name = "Bar " .. i, tags = "smallitem" }), i % 2 == 0)
+        if i % 3 == 0 then
+            table.remove(w.items, 1)
+            table.remove(w.containers, 1)
+        end
+        w.reserve()
+        w.homes()
+    end
+    assert_list({ w.walks() }, { 0, 0 }, "no list is walked")
+    assert_list({ w.passes.items, w.passes.crate }, { 0, 0 }, "no old item is read")
+    assert_eq(suit_names(), "one,spare,two")
+end))
+
+test("tracked indexes: a new suit and a new locker are seen at once, tags read after the event", tracked_world(
+    function(w)
+    local suit, locker = home_suit("new"), make_locker("Locker C")
+    locker.ID = 9003
+    local get_tags, loaded = locker.GetTags, false
+    locker.GetTags = function()
+        assert_true(loaded, "tags are not read while the item is being created")
+        return get_tags()
+    end
+    w.create(suit, false)
+    w.create(locker, true)
+    loaded = true
+    assert_eq(suit_names(), "new,one,spare,two")
+    assert_contains(w.homes(), "Locker 3: Locker C")
+    assert_eq(suit_names(), "new,one,spare,two", "listed once")
+    assert_list({ w.walks() }, { 0, 0 })
+end))
+
+test("tracked indexes: a longer list the event did not explain, the time limit and a full queue still rebuild",
+    tracked_world(function(w)
+    w.items[#w.items + 1] = home_suit("missed")
+    assert_eq(suit_names(), "missed,one,spare,two")
+    assert_list({ w.walks() }, { 1, 0 })
+    w.now = w.now + Ownership.SUIT_INDEX_SECONDS
+    suit_names()
+    assert_list({ w.walks() }, { 1, 0 }, "the time limit")
+    for i = 1, Ownership.MAX_CREATED_ITEMS + 1 do Ownership.note_created_item(w.items[i % 4 + 1]) end
+    assert_eq(suit_names(), "missed,one,spare,two", "nothing listed twice")
+    assert_list({ w.walks() }, { 1, 0 }, "a full queue")
+end))
+
+test("tracked indexes: init turns tracking on with its item.created hook", function()
+    local AS = run_init(false)
+    assert_true(AS.Ownership.created_items_tracked)
+    _G.Item = { ItemList = {}, ContainerItems = {} }
+    assert_eq(#AS.Ownership.suit_index(), 0)
+    local suit = make_suit("made later")
+    _G.Item.ItemList[1] = suit
+    hook_by_id(_G.Hook, "AssignedSuits.IndexItemCreated")(suit)
+    assert_eq(AS.Ownership.suit_index()[1], suit)
+end)
+
 -- Tests: PressureGate (ranking diving suits for other AI mods such as Crew Initiative) ----------------------
 
 local function make_pressure_world(opts)
