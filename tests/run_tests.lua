@@ -3988,6 +3988,75 @@ test("reserved scan: two bots share one frame budget, and each gets its turn", f
     assert_eq(gained[bot2], 2, "and so does bot 2's")
 end)
 
+test("reserved scan: one job per bot and item, each with its own answer", function()
+    local w = reserved_world()
+    local second, bot2 = home_suit("second spare"), home_bot()
+    -- B takes the second spare only.
+    w.b.OwnInventory.CanBePut = function(item) return item == second end
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local function ask(bot, item)
+        local pt, _, values = find_ptable(bot, item, nil, nil)
+        w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, pt)
+        return values
+    end
+    ask(w.bot, w.spare)
+    ask(w.bot, second)
+    assert_eq(HomeLocker.open_scans(), 2, "one bot, two items")
+    ask(bot2, w.spare)
+    assert_eq(HomeLocker.open_scans(), 3, "two bots, one item")
+    for _ = 1, 20 do scan_think(w) end
+    local first = ask(w.bot, w.spare)
+    assert_true(first.ReturnValue)
+    assert_nil(first.suitableContainer, "nothing takes the first spare")
+    assert_eq(ask(w.bot, second).suitableContainer, w.b, "the second goes to B")
+    assert_eq(HomeLocker.open_scans(), 1, "the other bot's job is still there")
+end)
+
+test("reserved scan: no container is not answered from a list of ignored containers that no longer holds", function()
+    local w = reserved_world()
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    run_before(w, w.spare, { w.b })
+    for _ = 1, 10 do scan_think(w) end
+    local _, values = run_before(w, w.spare, {})
+    assert_false(values.ReturnValue, "B is not ignored any more: the scan starts over instead of dropping the item")
+    _, values = search_until_done(w, w.spare, {})
+    assert_eq(values.suitableContainer, w.b)
+    -- Only once: a list that keeps changing still gets an answer.
+    run_before(w, w.spare, { w.b })
+    for _ = 1, 10 do scan_think(w) end
+    run_before(w, w.spare, { w.a })
+    w.b.can_put = false
+    for _ = 1, 10 do scan_think(w) end
+    _, values = run_before(w, w.spare, {})
+    assert_true(values.ReturnValue, "the second answer stands")
+    assert_nil(values.suitableContainer)
+end)
+
+test("reserved scan: a container removed after it was scored gets no path check", function()
+    local c = make_locker("Locker C", CABINET_TAGS)
+    c.restricted = true
+    local w = reserved_world({ c })
+    local checked = {}
+    _G.LuaUserData = { IsTargetType = function(obj) return obj.is_human == true end }
+    _G.Submarine = { GetRelativeSimPosition = function(_, to) return to end }
+    w.bot.AIController = { is_human = true, PathSteering = { PathFinder = {
+        FindPath = function(_, target)
+            checked[target] = true
+            return { Unreachable = false }
+        end,
+    } } }
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    run_before(w, w.spare)
+    scan_think(w) -- reads the list
+    scan_think(w) -- scores every container
+    assert_nil(next(checked), "control: no path check yet")
+    c.Removed = true
+    local _, values = search_until_done(w, w.spare)
+    assert_eq(values.suitableContainer, w.b)
+    assert_nil(checked[c], "C was the best, but is gone")
+    assert_true(checked[w.b], "control: B was checked")
+end)
+
 test("reserved scan: a long scan is kept for as long as the bot keeps asking", function()
     local w = crowded_world(600)
     HomeLocker.SCAN_BUDGET_SECONDS = 0
@@ -4018,12 +4087,12 @@ test("reserved scan: jobs are dropped when abandoned, removed, out of reach of t
     scan_think(w)
     assert_eq(HomeLocker.open_scans(), 0, "abandoned")
     -- The bot or the item is removed.
-    for _, field in ipairs({ "bot", "spare" }) do
+    for _, case in ipairs({ { "bot", "Removed" }, { "spare", "Removed" }, { "bot", "IsDead" } }) do
         w = reserved_world()
         open(w)
-        w[field].Removed = true
+        w[case[1]][case[2]] = true
         scan_think(w)
-        assert_eq(HomeLocker.open_scans(), 0, field .. " removed")
+        assert_eq(HomeLocker.open_scans(), 0, case[1] .. " " .. case[2])
     end
     -- No reserved locker could take the item any more: the job goes and vanilla runs.
     w = reserved_world()

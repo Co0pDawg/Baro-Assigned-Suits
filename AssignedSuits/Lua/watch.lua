@@ -336,12 +336,12 @@ local function record_find_after(ptable)
     rec.hooks.after = rec.hooks.after + 1
     local pending, searching = rec.pending, rec.searching
     rec.pending, rec.searching = nil, false
-    if searching then return end
     local item = ptable["containableItem"]
     if item == nil then return end
-    if pending ~= nil and pending.id ~= id_of(item) then pending = nil end
     local is_suit = own().is_diving_suit(item)
     if is_suit then rec.hooks.suits = rec.hooks.suits + 1 end
+    if searching then return end
+    if pending ~= nil and pending.id ~= id_of(item) then pending = nil end
     local owner = is_suit and own().get_suit_owner(item) or nil
     local outcome
     local fields = nil
@@ -368,7 +368,8 @@ local function record_find_after(ptable)
     add("find", who, suit .. ": " .. outcome, fields, "find|" .. who .. "|" .. suit .. "|" .. outcome)
 end
 
--- FindSuitableContainer After, after the home override ran: one event per call on a diving suit.
+-- FindSuitableContainer After, after the home override ran: one event per answered call on a diving
+-- suit (none while the reservation's scan is still searching).
 function Watch.find_after(ptable)
     if not Watch.active then return end
     guard(record_find_after, ptable)

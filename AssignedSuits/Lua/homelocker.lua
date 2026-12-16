@@ -597,8 +597,29 @@ end
 -- The winner still passes vanilla's filters and score against what holds now: not removed, not ignored, not reserved.
 local function still_suitable(job, container, ignored, reserved)
     if container.Removed == true or contains_item(reserved, container) then return false end
-    local factor = passes_find_item(container, job.item, job.bot, ignored)
-    return factor ~= false and priority_score(container, job.item, job.bot) > 0
+    return passes_find_item(container, job.item, job.bot, ignored) ~= false
+        and passes_priority(container, job.item, job.bot)
+end
+
+-- True when `was` holds a container that `now` does not.
+local function has_dropped(was, now)
+    for _, container in ipairs(was) do
+        if not contains_item(now, container) then return true end
+    end
+    return false
+end
+
+-- "No container" makes a bot drop the item, so it must not rest on containers that were ignored or reserved when the
+-- scan began and are not any more (or that only another caller ignores): then the scan starts over, once.
+local function restart_once(job, ignored, reserved)
+    if job.restarted or not (has_dropped(job.ignored, ignored) or has_dropped(job.reserved, reserved)) then
+        return false
+    end
+    job.restarted = true
+    job.ignored, job.reserved = ignored, reserved
+    job.heap, job.size = {}, 0
+    job.phase = "list"
+    return true
 end
 
 -- Runs `job` within the budget and checks its winner. True and the container (nil: none) once it has an answer that
@@ -607,15 +628,20 @@ local function settle(job, AS, start, budget, ignored, reserved)
     while true do
         run_job(job, AS, start, budget, false)
         if job.phase ~= "done" then return false end
-        if job.winner == nil or still_suitable(job, job.winner, ignored, reserved) then return true, job.winner end
-        job.winner = nil
-        job.phase = "path"
+        if job.winner == nil then
+            if not restart_once(job, ignored, reserved) then return true, nil end
+        elseif still_suitable(job, job.winner, ignored, reserved) then
+            return true, job.winner
+        else
+            job.winner = nil
+            job.phase = "path"
+        end
     end
 end
 
 -- think: advances the open scans with what is left of this frame's budget, at least one step a frame, starting with
--- a different job each frame. Drops jobs nobody asked about for SCAN_IDLE_SECONDS, or whose bot or item was removed,
--- and every job when home lockers or the reservation are off.
+-- a different job each frame. Drops jobs nobody asked about for SCAN_IDLE_SECONDS, or whose bot died or whose bot or
+-- item was removed, and every job when home lockers or the reservation are off.
 function HomeLocker.scan_tick(AS)
     if scan == nil then return end
     if HomeLocker.disabled or HomeLocker.reserve_off or not enabled(AS) then
@@ -626,7 +652,8 @@ function HomeLocker.scan_tick(AS)
     local index = 1
     while index <= scan.n do
         local job = scan.jobs[index]
-        if job.bot.Removed == true or job.item.Removed == true or start - job.asked >= HomeLocker.SCAN_IDLE_SECONDS then
+        if job.bot.Removed == true or job.bot.IsDead == true or job.item.Removed == true
+            or start - job.asked >= HomeLocker.SCAN_IDLE_SECONDS then
             remove_job(index)
         else
             index = index + 1
@@ -644,13 +671,14 @@ function HomeLocker.scan_tick(AS)
 end
 
 -- Before HumanAIController.FindSuitableContainer (static, 5 parameters): bots keep other items out of an assigned
--- suit's home. When no reserved locker could take the item, vanilla runs untouched; so does an assigned suit (its
--- home, when usable, comes from the After hook; otherwise vanilla's pick stands, even another suit's home). Otherwise
--- vanilla is skipped and this bot's scan for this item runs within the frame budget (see SCAN_BUDGET_SECONDS); the
--- think hook carries it on. Until it has an answer the call returns false, vanilla's own "still searching", with the
--- out slot left null. Then, once: the best other container, or none (true with the out slot left null, so the
--- unequip paths drop the item and cleanup abandons it), and the job is dropped. Writes only suitableContainer and the
--- return value, never itemIndex or ignoredItems. Every write comes last, so a throw writes nothing.
+-- suit's home. When no reserved locker could take the item, vanilla runs untouched; so does an assigned suit that has
+-- a home (the home, when usable, comes from the After hook; otherwise vanilla's pick stands, even another suit's
+-- home). Otherwise vanilla is skipped and this bot's scan for this item runs within the frame budget (see
+-- SCAN_BUDGET_SECONDS); the think hook carries it on. Until it has an answer the call returns false, vanilla's own
+-- "still searching", with the out slot left null. Then, once: the best other container, or none (true with the out
+-- slot left null, so the unequip paths drop the item and cleanup abandons it), and the job is dropped. Writes only
+-- suitableContainer and the return value, never itemIndex or ignoredItems. Every write comes last, so a throw writes
+-- nothing.
 function HomeLocker.before_find(ptable, AS)
     if not enabled(AS) then
         scan = nil
@@ -1308,10 +1336,6 @@ function HomeLocker.install(AS, authoritative)
     local reserving, reserve_err = pcall(function()
         Hook.Add("think", "AssignedSuits.HomeLockerScan", function()
             if scan == nil then return end
-            if scan.n == 0 then
-                scan = nil -- the last job was answered or dropped in the Before patch
-                return
-            end
             local done, scan_err = pcall(HomeLocker.scan_tick, AS)
             if not done then reserve_failed(scan_err) end
         end)
