@@ -32,6 +32,7 @@ local STUB_GLOBALS = {
 }
 
 local REAL_CLOCK = HomeLocker.clock
+local SCAN_BUDGET = HomeLocker.SCAN_BUDGET_SECONDS
 local REAL_WATCH_CLOCK = Watch.clock
 local REAL_SUITUP_CLOCK = SuitUp.clock
 local REAL_OWNERSHIP_CLOCK = Ownership.clock
@@ -57,6 +58,8 @@ local function reset_globals()
     HomeLocker.reserve_off = false
     HomeLocker.auto_tidy_broken = false
     HomeLocker.cancel_tidy()
+    HomeLocker.drop_scans()
+    HomeLocker.SCAN_BUDGET_SECONDS = SCAN_BUDGET
     HomeLocker.clock = REAL_CLOCK
     HomeLocker.invalidate_locker_index()
     Ownership.clock = REAL_OWNERSHIP_CLOCK
@@ -3039,7 +3042,7 @@ test("auto-tidy: a failed hook install shows FAILED, logs it, and leaves the res
     _G.Hook = make_hook()
     local add = _G.Hook.Add
     _G.Hook.Add = function(event, id, fn)
-        if event == "think" then error("no think") end
+        if id == "AssignedSuits.AutoTidy" then error("no think") end
         return add(event, id, fn)
     end
     HomeLocker.install(AS, true)
@@ -3556,14 +3559,16 @@ test("reserved home: the home's own suit is exempt and still goes home through t
     local chain = run_chain(w, w.mechanic_suit, nil, w.b)
     assert_eq(#chain.before, 0, "A is not reserved against its own suit")
     assert_eq(chain.slot, w.a, "the After hook sends it home")
-    -- With another suit's home that could take it, the Before patch chooses (A is no reservation for it), and the
-    -- After hook still sends it home.
+    -- With another suit's home that could take it, an assigned suit still starts no scan: vanilla runs, and the After
+    -- hook sends it home.
     local other_suit = home_suit("other", OTHER_NAME)
     HomeLocker.set_home(other_suit, w.b)
     w.items[#w.items + 1] = other_suit
     w.tick()
     chain = run_chain(w, w.mechanic_suit, nil, w.b)
-    assert_true(chain.prevented)
+    assert_eq(#chain.before, 0, "an assigned suit never starts a scan")
+    assert_false(chain.prevented)
+    assert_eq(HomeLocker.open_scans(), 0)
     assert_eq(chain.slot, w.a)
     assert_true(chain.result)
 end)
@@ -3759,6 +3764,351 @@ test("reserved home: a failed Before patch install switches off only the reserva
     assert_false(HomeLocker.disabled)
     assert_true(_G.Hook.patches["AssignedSuits.HomeLockerContainer"] ~= nil, "the After hook is installed")
     assert_contains(AS.logs[#AS.logs], "home locker reservation is off")
+
+    -- The scan's think hook failing to install leaves the Before patch out too: it never runs without its scans.
+    AS = make_env({}, {})
+    AS.Config.homeLockers = true
+    _G.Hook = make_hook()
+    local add = _G.Hook.Add
+    _G.Hook.Add = function(event, id, fn)
+        if id == "AssignedSuits.HomeLockerScan" then error("no scan hook") end
+        return add(event, id, fn)
+    end
+    HomeLocker.install(AS, true)
+    assert_contains(AS.patches["HomeLockerReserve"], "FAILED: ")
+    assert_contains(AS.patches["HomeLockerReserve"], "no scan hook")
+    assert_nil(_G.Hook.patches["AssignedSuits.HomeLockerReserve"], "no Before patch without the scan hook")
+    assert_eq(AS.patches["HomeLockers"], "on")
+    assert_eq(AS.patches["HomeLockerAutoTidy"], "on")
+end)
+
+-- Tests: G2. the reservation's scan, spread over frames -------------------------------------------------------------
+
+-- The world's scan think hook (one frame of it).
+local function scan_think(w)
+    for _, add in ipairs(w.hook.adds) do
+        if add.id == "AssignedSuits.HomeLockerScan" then return add.fn() end
+    end
+    error("no scan think hook")
+end
+
+-- reserved_world with `count` more cabinets of mixed scores, distances and a few unreachable ones, all on the same
+-- layout for the same count; B is full, so only the cabinets compete. Paths are checked (a HumanAIController).
+local function crowded_world(count)
+    local extra, unreachable = {}, {}
+    for i = 1, count do
+        local c = make_locker("Cabinet " .. i, CABINET_TAGS)
+        local kind = i % 5
+        if kind == 0 then
+            c.restricted = true
+        elseif kind == 1 then
+            c.pref = { true, true, false }
+        elseif kind == 2 then
+            c.pref = { true, true, true }
+        elseif kind == 3 then
+            c.pref = { false, false, false }
+        else
+            c.pref = { false, true, false } -- scores 0
+        end
+        c.WorldPosition = { X = (i * 7919) % 9500, Y = 0 }
+        if i % 7 == 0 then c.can_put = false end
+        if i % 11 == 0 or i % 30 == 0 then unreachable[c] = true end -- 30, 60, 90 and 120 are the nearest 10s
+        extra[#extra + 1] = c
+    end
+    local w = reserved_world(extra)
+    w.b.can_put = false
+    w.extra = extra
+    w.path_checks = 0
+    _G.LuaUserData = { IsTargetType = function(obj) return obj.is_human == true end }
+    _G.Submarine = { GetRelativeSimPosition = function(_, to) return to end }
+    w.bot.AIController = { is_human = true, PathSteering = { PathFinder = {
+        FindPath = function(_, target)
+            w.path_checks = w.path_checks + 1
+            return { Unreachable = unreachable[target] == true }
+        end,
+    } } }
+    return w
+end
+
+-- Calls the Before patch, with one think frame after each "still searching", until it answers; returns the answer's
+-- writes and values and the number of calls.
+local function search_until_done(w, item, ignored)
+    for calls = 1, 1000 do
+        local writes, values = run_before(w, item, ignored)
+        assert_true(values.PreventExecution, "prevented while a reserved locker could take the item")
+        if values.ReturnValue == true then return writes, values, calls end
+        assert_false(values.ReturnValue, "still searching")
+        assert_list(writes, { "ReturnValue", "PreventExecution" }, "still searching writes no slot")
+        assert_nil(values.suitableContainer, "still searching leaves the out slot null")
+        scan_think(w)
+    end
+    error("the scan never finished")
+end
+
+test("reserved scan: spread over frames, it picks what one call picks, then answers once and drops the job",
+    function()
+    -- One call (the clock stands still, so the first slice finishes the job).
+    local w = crowded_world(120)
+    local writes, values = run_before(w, w.spare)
+    assert_list(writes, { "suitableContainer", "ReturnValue", "PreventExecution" })
+    local one_call = values.suitableContainer
+    local index_of = {}
+    for i, c in ipairs(w.extra) do index_of[c] = i end
+    assert_true(index_of[one_call] ~= nil, "control: a cabinet wins")
+    assert_eq(HomeLocker.open_scans(), 0, "an answered job is dropped")
+    assert_eq(w.path_checks, 5, "control: the four best cabinets are unreachable")
+    assert_eq(one_call, w.extra[5], "control: so the fifth best wins")
+
+    -- Over frames: no budget, so each frame's think takes one step and the Before calls none.
+    w = crowded_world(120)
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local spread, calls
+    writes, spread, calls = search_until_done(w, w.spare)
+    assert_list(writes, { "suitableContainer", "ReturnValue", "PreventExecution" })
+    assert_eq(w.extra[index_of[one_call]], spread.suitableContainer, "the same cabinet as the one call")
+    assert_true(calls > 120 / HomeLocker.SCAN_CHUNK, "it took one call per step: " .. calls)
+    assert_eq(HomeLocker.open_scans(), 0, "answered once, then dropped")
+    assert_eq(spread.itemIndex, 0, "itemIndex untouched")
+    -- The next call starts a new search.
+    local _, again = run_before(w, w.spare)
+    assert_false(again.ReturnValue, "a new job: still searching")
+    assert_eq(HomeLocker.open_scans(), 1)
+end)
+
+test("reserved scan: still searching is false with a null slot, through Harmony and the After hook", function()
+    local w = reserved_world()
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local chain = run_chain(w, w.spare, nil, w.a)
+    assert_true(chain.prevented)
+    assert_false(chain.result, "vanilla's own still-searching answer")
+    assert_nil(chain.slot, "the caller's slot stays null (cleanup reads it even on false)")
+    assert_eq(#chain.after, 0, "the After hook leaves a spare alone")
+    assert_eq(HomeLocker.open_scans(), 1)
+    for _ = 1, 10 do scan_think(w) end
+    chain = run_chain(w, w.spare, nil, w.a)
+    assert_true(chain.result)
+    assert_eq(chain.slot, w.b)
+    assert_eq(HomeLocker.open_scans(), 0)
+end)
+
+test("reserved scan: a winner that fills, is removed, becomes ignored or reserved gives way to the next", function()
+    local changes = {
+        fills = function(_, c) c.can_put = false end,
+        removed = function(_, c) c.Removed = true end,
+        ignored = function() end,
+        reserved = function(w, c)
+            local other = home_suit("other", OTHER_NAME)
+            HomeLocker.set_home(other, c)
+            w.items[#w.items + 1] = other
+            w.tick()
+        end,
+    }
+    for _, name in ipairs({ "fills", "removed", "ignored", "reserved" }) do
+        for _, when in ipairs({ "after the list was read", "after the scan finished" }) do
+            local label = name .. ", " .. when
+            local c = make_locker("Locker C", CABINET_TAGS)
+            c.restricted = true -- outscores B
+            local w = reserved_world({ c })
+            HomeLocker.SCAN_BUDGET_SECONDS = 0
+            local _, first = run_before(w, w.spare)
+            assert_false(first.ReturnValue, label .. ": still searching")
+            scan_think(w)
+            if when == "after the scan finished" then
+                for _ = 1, 4 do scan_think(w) end
+            end
+            changes[name](w, c)
+            for _ = 1, 10 do
+                local ignored = name == "ignored" and clr_enumerable({ c }) or nil -- a fresh one-shot list per call
+                local _, values = run_before(w, w.spare, ignored)
+                if values.ReturnValue == true then
+                    assert_eq(values.suitableContainer, w.b, label .. ": the next best")
+                    break
+                end
+                scan_think(w)
+            end
+            assert_eq(HomeLocker.open_scans(), 0, label .. ": answered")
+            assert_false(HomeLocker.reserve_off, label)
+        end
+    end
+    -- Control: unchanged, C wins.
+    local c = make_locker("Locker C", CABINET_TAGS)
+    c.restricted = true
+    local w = reserved_world({ c })
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local _, values = search_until_done(w, w.spare)
+    assert_eq(values.suitableContainer, c)
+end)
+
+test("reserved scan: two bots share one frame budget, and each gets its turn", function()
+    local extra = {}
+    for i = 1, 200 do extra[i] = make_locker("Cabinet " .. i, CABINET_TAGS) end
+    local w = reserved_world(extra)
+    local bot2 = home_bot()
+    local spare2 = home_suit("spare 2")
+    local filtered = {}
+    -- Each container a bot filters costs 0.1 ms of the test clock, so one step of SCAN_CHUNK costs up to `step`.
+    for _, bot in ipairs({ w.bot, bot2 }) do
+        filtered[bot] = 0
+        bot.IsAllowedToInteractWithItemsOnSub = function()
+            filtered[bot] = filtered[bot] + 1
+            w.now = w.now + 0.0001
+            return true
+        end
+    end
+    local budget = HomeLocker.SCAN_BUDGET_SECONDS
+    local step = HomeLocker.SCAN_CHUNK * 0.0001 + 1e-9
+    -- Frame 1: bot 1 asks, then bot 2.
+    local _, one = run_before(w, w.spare)
+    assert_false(one.ReturnValue)
+    assert_true(w.now >= budget and w.now < budget + step, "bot 1's slice fills the frame budget: " .. w.now)
+    local pt, _, two = find_ptable(bot2, spare2, nil, nil)
+    local t = w.now
+    w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, pt)
+    assert_false(two.ReturnValue)
+    assert_eq(filtered[bot2], 0, "nothing left for bot 2 this frame")
+    assert_eq(w.now, t)
+    assert_eq(HomeLocker.open_scans(), 2)
+    local before = filtered[w.bot] + filtered[bot2]
+    scan_think(w)
+    assert_eq(filtered[w.bot] + filtered[bot2] - before, HomeLocker.SCAN_CHUNK,
+        "a spent frame still takes one step, for both bots together")
+    -- Later frames: one budget for both bots, and the job that goes first changes each frame.
+    local gained = { [w.bot] = 0, [bot2] = 0 }
+    for _ = 1, 4 do
+        local was = { [w.bot] = filtered[w.bot], [bot2] = filtered[bot2] }
+        t = w.now
+        scan_think(w)
+        assert_true(w.now - t >= budget - 1e-9 and w.now - t < budget + step, "one budget per frame for both: "
+            .. (w.now - t))
+        for bot, n in pairs(was) do
+            if filtered[bot] > n then gained[bot] = gained[bot] + 1 end
+        end
+    end
+    assert_eq(gained[w.bot], 2, "bot 1's job goes first every other frame")
+    assert_eq(gained[bot2], 2, "and so does bot 2's")
+end)
+
+test("reserved scan: a long scan is kept for as long as the bot keeps asking", function()
+    local w = crowded_world(600)
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    run_before(w, w.spare)
+    while w.now < HomeLocker.SCAN_IDLE_SECONDS + 2 do
+        w.now = w.now + 1
+        local _, values = run_before(w, w.spare)
+        assert_false(values.ReturnValue, "control: still searching")
+        scan_think(w)
+        assert_eq(HomeLocker.open_scans(), 1, "asked about every second, so it is not abandoned")
+    end
+end)
+
+test("reserved scan: jobs are dropped when abandoned, removed, out of reach of the round, or switched off", function()
+    local function open(w)
+        HomeLocker.SCAN_BUDGET_SECONDS = 0
+        run_before(w, w.spare)
+        assert_eq(HomeLocker.open_scans(), 1, "control: a job is open")
+    end
+    -- Nobody asks for SCAN_IDLE_SECONDS.
+    local w = reserved_world()
+    open(w)
+    w.now = HomeLocker.SCAN_IDLE_SECONDS - 0.1
+    scan_think(w)
+    assert_eq(HomeLocker.open_scans(), 1, "asked recently enough")
+    run_before(w, w.spare)
+    w.now = w.now + HomeLocker.SCAN_IDLE_SECONDS
+    scan_think(w)
+    assert_eq(HomeLocker.open_scans(), 0, "abandoned")
+    -- The bot or the item is removed.
+    for _, field in ipairs({ "bot", "spare" }) do
+        w = reserved_world()
+        open(w)
+        w[field].Removed = true
+        scan_think(w)
+        assert_eq(HomeLocker.open_scans(), 0, field .. " removed")
+    end
+    -- No reserved locker could take the item any more: the job goes and vanilla runs.
+    w = reserved_world()
+    open(w)
+    w.a.can_put = false
+    local writes = run_before(w, w.spare)
+    assert_eq(#writes, 0, "vanilla runs")
+    assert_eq(HomeLocker.open_scans(), 0, "not wanted any more")
+    -- Round end, install, clear_homes.
+    w = reserved_world()
+    open(w)
+    for _, add in ipairs(w.hook.adds) do
+        if add.event == "roundEnd" and add.id == "AssignedSuits.HomeLockerScanRoundEnd" then add.fn() end
+    end
+    assert_eq(HomeLocker.open_scans(), 0, "round end")
+    open(w)
+    HomeLocker.install(w.AS, true)
+    assert_eq(HomeLocker.open_scans(), 0, "install")
+    w = reserved_world()
+    open(w)
+    HomeLocker.clear_homes()
+    assert_eq(HomeLocker.open_scans(), 0, "clear_homes")
+    -- The setting off, home lockers disabled, the reservation off.
+    w = reserved_world()
+    open(w)
+    w.AS.Config.homeLockers = false
+    scan_think(w)
+    assert_eq(HomeLocker.open_scans(), 0, "setting off (think)")
+    w.AS.Config.homeLockers = true
+    open(w)
+    w.AS.Config.homeLockers = false
+    run_before(w, w.spare)
+    assert_eq(HomeLocker.open_scans(), 0, "setting off (Before)")
+    w.AS.Config.homeLockers = true
+    open(w)
+    HomeLocker.disable(w.AS, "test", "boom")
+    assert_eq(HomeLocker.open_scans(), 0, "home lockers disabled")
+    HomeLocker.disabled = false
+    open(w)
+    HomeLocker.reserve_off = true
+    scan_think(w)
+    assert_eq(HomeLocker.open_scans(), 0, "reservation off")
+end)
+
+test("reserved scan: with no job the think hook reads nothing", function()
+    local w = reserved_world()
+    HomeLocker.clock = function() error("clock read") end
+    clr_property(_G.Item, "ContainerItems", function() error("containers read") end)
+    w.AS.Config = setmetatable({}, { __index = function() error("config read") end })
+    scan_think(w)
+    assert_false(HomeLocker.reserve_off)
+    assert_eq(w.AS.patches["HomeLockerReserve"], "on")
+end)
+
+test("reserved scan: an error in a job or the think hook switches off only the reservation", function()
+    for _, where in ipairs({ "think", "Before" }) do
+        local c = make_locker("Locker C", CABINET_TAGS)
+        local w = reserved_world({ c })
+        SuitUp.install(w.AS, true)
+        HomeLocker.SCAN_BUDGET_SECONDS = 0
+        run_before(w, w.spare)
+        scan_think(w) -- reads the list
+        c.IsInteractable = function() error("container broke") end
+        local writes
+        if where == "think" then
+            scan_think(w)
+        else
+            HomeLocker.SCAN_BUDGET_SECONDS = 1
+            writes = run_before(w, w.spare)
+            assert_eq(#writes, 0, where .. ": nothing written")
+        end
+        assert_true(HomeLocker.reserve_off, where)
+        assert_contains(w.AS.patches["HomeLockerReserve"], "OFF: disabled after an error")
+        assert_contains(w.AS.patches["HomeLockerReserve"], "container broke")
+        assert_eq(#w.AS.once, 1, where .. ": logged once")
+        assert_eq(HomeLocker.open_scans(), 0, where .. ": every job dropped")
+        assert_false(HomeLocker.disabled, where .. ": home lockers stay on")
+        assert_eq(w.AS.patches["HomeLockers"], "on")
+        assert_false(SuitUp.disabled)
+        -- Vanilla runs from then on; the After hook's home override still works.
+        assert_eq(#run_before(w, w.spare), 0, where .. ": vanilla")
+        local chain = run_chain(w, w.mechanic_suit, nil, w.b)
+        assert_eq(chain.slot, w.a, where .. ": the home override still works")
+        HomeLocker.reserve_off = false
+    end
 end)
 
 -- Tests: H. reset and help ---------------------------------------------------------------------------------------
@@ -5324,6 +5674,32 @@ test("watch: every put-away outcome and the first filter an unusable home fails,
     })
     assert_true(has_line(section(lines, "Abnormal:"), "spare #" .. w.spare.ID .. " was dropped by a reservation"))
     assert_false(has_line(section(lines, "Abnormal:"), "diverted"))
+end)
+
+test("watch: while the reservation's scan is still searching nothing is recorded as its answer; the answer once",
+    function()
+    local w = reserved_world()
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local searching = 0
+    for _ = 1, 20 do
+        local chain = run_chain(w, w.spare, nil, w.a)
+        if chain.result == true then break end
+        searching = searching + 1
+        scan_think(w)
+    end
+    assert_true(searching > 1, "control: several still-searching calls")
+    local lines = Watch.report()
+    local timeline = section(lines, "Timeline:")
+    assert_false(has_line(timeline, "no container"), "still searching is not \"no container\"")
+    assert_false(has_line(timeline, "vanilla pick"), "nor a pick of vanilla's, which never ran")
+    assert_false(has_line(section(lines, "Abnormal:"), "dropped by a reservation"))
+    local diverted = 0
+    for _, line in ipairs(timeline) do
+        if string.find(line, "diverted from a reserved home to Locker B", 1, true) then diverted = diverted + 1 end
+    end
+    assert_eq(diverted, 1, "the answer, once")
 end)
 
 test("watch: each suit put in a container, who put it there, and whether it is the suit's home", function()

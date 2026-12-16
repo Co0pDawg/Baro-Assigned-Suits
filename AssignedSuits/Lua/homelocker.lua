@@ -28,6 +28,8 @@ local STATUS_KEYS = {
     "HomeLockerAutoTidy",
 }
 local reserve_cache = nil
+-- The reservation's open container scans (see before_find), or nil when there are none and the frame budget is reset.
+local scan = nil
 local HEX = "0123456789abcdef"
 
 local function ownership()
@@ -220,6 +222,7 @@ end
 
 function HomeLocker.disable(AS, context, err)
     HomeLocker.disabled = true
+    scan = nil
     for _, name in ipairs(STATUS_KEYS) do
         local current = AS.patches[name]
         if current == nil or current == "on" then
@@ -468,41 +471,198 @@ local function contains_item(list, item)
     return false
 end
 
--- Vanilla's choice without the reserved containers: its filters and score times distance (ties go to the earlier
--- container), then the path check. Nil when none is left.
-local function best_unreserved(item, character, ignored_items, reserved, AS)
-    local ignored = each(ignored_items)
-    local candidates = {}
-    for index, container in ipairs(container_items()) do
-        if not contains_item(reserved, container) then
-            local factor = passes_find_item(container, item, character, ignored)
-            local score = factor and priority_score(container, item, character) * factor or 0
-            if score > 0 then
-                candidates[#candidates + 1] = { container = container, score = score, index = index }
-            end
-        end
-    end
-    table.sort(candidates, function(a, b)
-        if a.score ~= b.score then return a.score > b.score end
-        return a.index < b.index
-    end)
-    for _, candidate in ipairs(candidates) do
-        if reachable(candidate.container, character, AS) then return candidate.container end
+-- The reservation's choice is vanilla's without the reserved containers: its filters and score times distance (ties
+-- go to the earlier container), then the path check, best first. With hundreds of containers that took up to 129 ms
+-- in one call, so it runs as a scan job per bot and item, spread over frames. Steps: read the container list; filter
+-- and score SCAN_CHUNK containers; take the best candidate left and check its path. The candidates are kept in a heap
+-- in that order, so the sort is spread over the steps too (one table.sort of 400 took 24 ms on MoonSharp). The steps
+-- of all jobs share one budget of SCAN_BUDGET_SECONDS per frame (between two think calls), read with HomeLocker.clock
+-- between steps.
+HomeLocker.SCAN_BUDGET_SECONDS = 0.002
+HomeLocker.SCAN_CHUNK = 8
+-- A job nobody asked about for this long is dropped. A bot waiting for an answer asks every frame
+-- (HumanAIController.Update runs UnequipUnnecessaryItems each frame while findItemState is set), and otherwise every
+-- reaction time (GetReactionTime: 0.225 to 0.375 s).
+HomeLocker.SCAN_IDLE_SECONDS = 3
+
+-- Drops every open scan and the frame budget; nothing is kept for later.
+function HomeLocker.drop_scans()
+    scan = nil
+end
+
+-- The number of open scans.
+function HomeLocker.open_scans()
+    return scan ~= nil and scan.n or 0
+end
+
+local function find_job(character, item)
+    if scan == nil then return nil end
+    for index = 1, scan.n do
+        local job = scan.jobs[index]
+        if same_item(job.bot, character) and same_item(job.item, item) then return job, index end
     end
     return nil
 end
 
+local function remove_job(index)
+    table.remove(scan.jobs, index)
+    scan.n = scan.n - 1
+end
+
+-- Candidate order: the higher score first, ties to the earlier container (indexes are unique, so the order is total).
+local function is_better(a, b)
+    if a.score ~= b.score then return a.score > b.score end
+    return a.index < b.index
+end
+
+-- A binary heap of candidates in job.heap[1..job.size], the best on top.
+local function heap_push(job, candidate)
+    local heap = job.heap
+    job.size = job.size + 1
+    local at = job.size
+    heap[at] = candidate
+    while at > 1 do
+        local parent = math.floor(at / 2)
+        if not is_better(heap[at], heap[parent]) then break end
+        heap[at], heap[parent] = heap[parent], heap[at]
+        at = parent
+    end
+end
+
+local function heap_pop(job)
+    local heap, size = job.heap, job.size
+    if size == 0 then return nil end
+    local top = heap[1]
+    heap[1] = heap[size]
+    heap[size] = nil
+    size = size - 1
+    job.size = size
+    local at = 1
+    while true do
+        local best, left = at, at * 2
+        if left <= size and is_better(heap[left], heap[best]) then best = left end
+        if left + 1 <= size and is_better(heap[left + 1], heap[best]) then best = left + 1 end
+        if best == at then break end
+        heap[at], heap[best] = heap[best], heap[at]
+        at = best
+    end
+    return top
+end
+
+-- One step of a job; its phase becomes "done" with job.winner set (nil: no container) when it has an answer.
+local function scan_step(job, AS)
+    if job.phase == "list" then
+        job.containers = container_items() -- read once: the game hands back a one-shot iterator
+        job.cursor = 1
+        job.phase = "filter"
+    elseif job.phase == "filter" then
+        local containers = job.containers
+        local last = math.min(job.cursor + HomeLocker.SCAN_CHUNK - 1, #containers)
+        for index = job.cursor, last do
+            local container = containers[index]
+            if container.Removed ~= true and not contains_item(job.reserved, container) then
+                local factor = passes_find_item(container, job.item, job.bot, job.ignored)
+                local score = factor and priority_score(container, job.item, job.bot) * factor or 0
+                if score > 0 then heap_push(job, { container = container, score = score, index = index }) end
+            end
+        end
+        job.cursor = last + 1
+        if job.cursor > #containers then
+            job.containers = nil
+            job.phase = "path"
+        end
+    elseif job.phase == "path" then
+        local candidate = heap_pop(job)
+        if candidate == nil then
+            job.phase = "done"
+        elseif candidate.container.Removed ~= true and reachable(candidate.container, job.bot, AS) then
+            job.winner = candidate.container
+            job.phase = "done"
+        end
+    end
+end
+
+-- Runs steps of `job` until it has an answer or `budget` seconds have passed since `start`; with at_least_one, one
+-- step even when that time is already up. Returns the number of steps.
+local function run_job(job, AS, start, budget, at_least_one)
+    local steps = 0
+    while job.phase ~= "done" do
+        if (steps > 0 or not at_least_one) and HomeLocker.clock() - start >= budget then break end
+        scan_step(job, AS)
+        steps = steps + 1
+    end
+    return steps
+end
+
+-- The winner still passes vanilla's filters and score against what holds now: not removed, not ignored, not reserved.
+local function still_suitable(job, container, ignored, reserved)
+    if container.Removed == true or contains_item(reserved, container) then return false end
+    local factor = passes_find_item(container, job.item, job.bot, ignored)
+    return factor ~= false and priority_score(container, job.item, job.bot) > 0
+end
+
+-- Runs `job` within the budget and checks its winner. True and the container (nil: none) once it has an answer that
+-- holds; a winner that no longer does gives way to the next candidate. False while it is still running.
+local function settle(job, AS, start, budget, ignored, reserved)
+    while true do
+        run_job(job, AS, start, budget, false)
+        if job.phase ~= "done" then return false end
+        if job.winner == nil or still_suitable(job, job.winner, ignored, reserved) then return true, job.winner end
+        job.winner = nil
+        job.phase = "path"
+    end
+end
+
+-- think: advances the open scans with what is left of this frame's budget, at least one step a frame, starting with
+-- a different job each frame. Drops jobs nobody asked about for SCAN_IDLE_SECONDS, or whose bot or item was removed,
+-- and every job when home lockers or the reservation are off.
+function HomeLocker.scan_tick(AS)
+    if scan == nil then return end
+    if HomeLocker.disabled or HomeLocker.reserve_off or not enabled(AS) then
+        scan = nil
+        return
+    end
+    local start = HomeLocker.clock()
+    local index = 1
+    while index <= scan.n do
+        local job = scan.jobs[index]
+        if job.bot.Removed == true or job.item.Removed == true or start - job.asked >= HomeLocker.SCAN_IDLE_SECONDS then
+            remove_job(index)
+        else
+            index = index + 1
+        end
+    end
+    local budget = HomeLocker.SCAN_BUDGET_SECONDS - scan.spent
+    local at_least_one = true
+    for offset = 0, scan.n - 1 do
+        local job = scan.jobs[(scan.turn + offset - 1) % scan.n + 1]
+        if run_job(job, AS, start, budget, at_least_one) > 0 then at_least_one = false end
+    end
+    scan.turn = scan.turn + 1
+    scan.spent = 0
+    if scan.n == 0 then scan = nil end
+end
+
 -- Before HumanAIController.FindSuitableContainer (static, 5 parameters): bots keep other items out of an assigned
--- suit's home. When no reserved locker could take the item, vanilla runs untouched; so does an assigned suit with a
--- home it can't use right now (vanilla's pick stands, even another suit's home). Otherwise the choice is made here
--- and vanilla is skipped: the best other container, or none (true with the out slot left null, so the unequip paths
--- drop the item and cleanup abandons it). Writes only suitableContainer and the return value, never itemIndex or
--- ignoredItems. Every write comes last, so a throw writes nothing.
+-- suit's home. When no reserved locker could take the item, vanilla runs untouched; so does an assigned suit (its
+-- home, when usable, comes from the After hook; otherwise vanilla's pick stands, even another suit's home). Otherwise
+-- vanilla is skipped and this bot's scan for this item runs within the frame budget (see SCAN_BUDGET_SECONDS); the
+-- think hook carries it on. Until it has an answer the call returns false, vanilla's own "still searching", with the
+-- out slot left null. Then, once: the best other container, or none (true with the out slot left null, so the
+-- unequip paths drop the item and cleanup abandons it), and the job is dropped. Writes only suitableContainer and the
+-- return value, never itemIndex or ignoredItems. Every write comes last, so a throw writes nothing.
 function HomeLocker.before_find(ptable, AS)
-    if not enabled(AS) then return end
+    if not enabled(AS) then
+        scan = nil
+        return
+    end
     local item = ptable["containableItem"]
     local character = ptable["character"]
     if item == nil or character == nil then return end
+    if ownership().is_diving_suit(item) and ownership().get_suit_owner(item) ~= nil
+        and HomeLocker.get_token(item) ~= nil then
+        return
+    end
     local reserved = reserved_against(item)
     local wanted = false
     for _, container in ipairs(reserved) do
@@ -512,13 +672,31 @@ function HomeLocker.before_find(ptable, AS)
             break
         end
     end
-    if not wanted then return end
-    local ignored = each(ptable["ignoredItems"]) -- read once: it may be a one-shot iterator
-    if ownership().is_diving_suit(item) and ownership().get_suit_owner(item) ~= nil
-        and HomeLocker.get_token(item) ~= nil and usable_home(item, character, ignored, AS) == nil then
+    local job, index = find_job(character, item)
+    if not wanted then
+        if job ~= nil then remove_job(index) end
         return
     end
-    local best = best_unreserved(item, character, ignored, reserved, AS)
+    local ignored = each(ptable["ignoredItems"]) -- read once: it may be a one-shot iterator
+    local start = HomeLocker.clock()
+    if scan == nil then scan = { jobs = {}, n = 0, spent = 0, turn = 1 } end
+    if job == nil then
+        job = {
+            bot = character, item = item, ignored = ignored, reserved = reserved, phase = "list", heap = {}, size = 0,
+        }
+        scan.n = scan.n + 1
+        scan.jobs[scan.n] = job
+        index = scan.n
+    end
+    job.asked = start
+    local found, best = settle(job, AS, start, HomeLocker.SCAN_BUDGET_SECONDS - scan.spent, ignored, reserved)
+    scan.spent = scan.spent + (HomeLocker.clock() - start)
+    if not found then
+        ptable.ReturnValue = false
+        ptable.PreventExecution = true
+        return
+    end
+    remove_job(index)
     if best ~= nil then ptable["suitableContainer"] = best end
     ptable.ReturnValue = true
     ptable.PreventExecution = true
@@ -1021,6 +1199,7 @@ function HomeLocker.clear_homes()
     end
     reserve_cache = nil
     locker_index = nil
+    scan = nil
     HomeLocker.cancel_tidy()
     return cleared
 end
@@ -1055,6 +1234,7 @@ function HomeLocker.install(AS, authoritative)
     HomeLocker.auto_tidy_broken = false
     reserve_cache = nil
     locker_index = nil
+    scan = nil
     if not authoritative then return end
     local patches = AS.patches
 
@@ -1117,24 +1297,37 @@ function HomeLocker.install(AS, authoritative)
         AS.log("automatic tidy is off: could not add its hooks: " .. tostring(tidy_err))
     end
 
-    -- Reserved homes: a throw or a failed install switches off only this; home lockers stay on.
+    -- Reserved homes: a throw or a failed install switches off only this; home lockers stay on. The scan hooks go
+    -- first, so the patch is never on without them.
+    local function reserve_failed(why)
+        HomeLocker.reserve_off = true
+        scan = nil
+        AS.patches["HomeLockerReserve"] = "OFF: disabled after an error: " .. tostring(why)
+        AS.log_once("HomeLockerReserve", why)
+    end
     local reserving, reserve_err = pcall(function()
+        Hook.Add("think", "AssignedSuits.HomeLockerScan", function()
+            if scan == nil then return end
+            if scan.n == 0 then
+                scan = nil -- the last job was answered or dropped in the Before patch
+                return
+            end
+            local done, scan_err = pcall(HomeLocker.scan_tick, AS)
+            if not done then reserve_failed(scan_err) end
+        end)
+        Hook.Add("roundEnd", "AssignedSuits.HomeLockerScanRoundEnd", function() scan = nil end)
         Hook.Patch("AssignedSuits.HomeLockerReserve", "Barotrauma.HumanAIController", "FindSuitableContainer",
             function(_, ptable)
                 if HomeLocker.reserve_off then return end
                 local done, find_err = pcall(HomeLocker.before_find, ptable, AS)
-                if not done then
-                    HomeLocker.reserve_off = true
-                    AS.patches["HomeLockerReserve"] = "OFF: disabled after an error: " .. tostring(find_err)
-                    AS.log_once("HomeLockerReserve", find_err)
-                end
+                if not done then reserve_failed(find_err) end
                 AS.Watch.find_before(ptable)
             end, Hook.HookMethodType.Before)
     end)
     patches["HomeLockerReserve"] = reserving and "on" or ("FAILED: " .. tostring(reserve_err))
     if not reserving then
-        AS.log("home locker reservation is off: could not patch HumanAIController.FindSuitableContainer: "
-            .. tostring(reserve_err))
+        AS.log("home locker reservation is off: could not add its scan hooks or patch "
+            .. "HumanAIController.FindSuitableContainer: " .. tostring(reserve_err))
     end
 end
 

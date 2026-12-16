@@ -100,6 +100,7 @@ local function finish(reason)
     local ok, t = pcall(function() return Watch.clock() - rec.started end)
     rec.ended = ok and t or rec.last_t
     rec.pending = nil
+    rec.searching = false
 end
 
 local function stop_by_itself(reason)
@@ -299,7 +300,14 @@ end
 local function record_find_before(ptable)
     rec.hooks.before = rec.hooks.before + 1
     rec.pending = nil
+    rec.searching = false
     if try(function() return ptable.PreventExecution end) ~= true then return end
+    -- False is "still searching" (the reservation's scan runs on): only its final answer is recorded, once, so
+    -- record_find_after skips this call too.
+    if try(function() return ptable.ReturnValue end) ~= true then
+        rec.searching = true
+        return
+    end
     local slot = ptable["suitableContainer"]
     rec.pending = { id = id_of(ptable["containableItem"]), to = slot ~= nil and place_label(slot) or false }
 end
@@ -326,8 +334,9 @@ end
 
 local function record_find_after(ptable)
     rec.hooks.after = rec.hooks.after + 1
-    local pending = rec.pending
-    rec.pending = nil
+    local pending, searching = rec.pending, rec.searching
+    rec.pending, rec.searching = nil, false
+    if searching then return end
     local item = ptable["containableItem"]
     if item == nil then return end
     if pending ~= nil and pending.id ~= id_of(item) then pending = nil end
