@@ -7123,6 +7123,11 @@ test("background rebuild: an old index is served while the think hook reads the 
     local suits, dd = index_names(Ownership.suit_index()), index_names(Ownership.deepdiving_index())
     assert_eq(suits, "one,spare,before,missed,during,after", "each once, oldest first, the removed one gone")
     assert_eq(dd, suits)
+    for _ = 1, 5 do
+        w.think()
+        Ownership.suit_index()
+    end
+    assert_list({ w.walks() }, { 0, 0 }, "a finished rebuild is new: no other follows it")
     Ownership.invalidate_suit_index()
     assert_eq(index_names(Ownership.suit_index()), suits, "the same as a rebuild in one call")
     assert_eq(index_names(Ownership.deepdiving_index()), dd)
@@ -7153,6 +7158,28 @@ test("background rebuild: one list read a frame and nothing else in it; an inval
     assert_eq(Ownership.stage("suit list copy").count, 1)
     assert_eq(Ownership.stage("locker list copy").count, 1)
     assert_true(Ownership.stage("suit list chunk").count >= 1)
+end))
+
+test("background rebuild: a container that becomes a home behind the walk is listed after the swap", tracked_world(
+    function(w)
+    Ownership.background = true
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    Ownership.INDEX_CHUNK = 1
+    local cabinet = make_locker("Cabinet", CABINET_TAGS) -- no suit locker: only a home tag lists it
+    table.insert(w.containers, 1, cabinet)
+    table.insert(w.items, 1, cabinet)
+    HomeLocker.invalidate_locker_index()
+    HomeLocker.locker_list()
+    w.now = w.now + HomeLocker.LOCKER_INDEX_SECONDS
+    HomeLocker.locker_list() -- old: a rebuild is asked for
+    w.think()
+    w.think() -- the walk passes the cabinet
+    assert_true(HomeLocker.set_home(w.one, cabinet))
+    for _ = 1, 40 do
+        HomeLocker.locker_list()
+        w.think()
+    end
+    assert_true(HomeLocker.find_home(w.one) == cabinet, "the new home is found")
 end))
 
 test("think hook: drains a waiting queue a chunk a frame; a caller that asks drains the rest", tracked_world(
