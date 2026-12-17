@@ -140,10 +140,11 @@ end
 local function start_round()
     drop_indexes()
     local built, build_err = pcall(AS.Ownership.suit_index)
-    if built and AS.HomeLocker.authoritative and not AS.HomeLocker.disabled then
-        built, build_err = pcall(AS.HomeLocker.locker_list)
-    end
     if not built then AS.log_once("IndexRoundStart", build_err) end
+    if AS.HomeLocker.authoritative and not AS.HomeLocker.disabled then
+        built, build_err = pcall(AS.HomeLocker.locker_list)
+        if not built then AS.log_once("LockerIndexRoundStart", build_err) end
+    end
     AS.Ownership.reset_stages()
 end
 local index_ok, index_err = pcall(function()

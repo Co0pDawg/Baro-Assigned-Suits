@@ -623,8 +623,8 @@ Ownership.clock = os.clock
 -- Stage timers for `assignedsuits perf`: count, total and worst milliseconds of each stage since round start.
 Ownership.STAGES = {
     "suit list copy", "suit list chunk", "locker list copy", "locker list chunk", "synchronous suit build",
-    "synchronous locker build", "reservation sync build", "reservation step", "scan list", "scan filter",
-    "scan path", "settle",
+    "synchronous locker build", "suit queue drain", "locker queue drain",
+    "reservation sync build", "reservation step", "scan list", "scan filter", "scan path", "settle",
 }
 -- Set while perf runs its own timings, which must not count.
 Ownership.stages_paused = false
@@ -679,10 +679,17 @@ function Ownership.append(list, item)
 end
 
 -- One read of a list property as (values, count): the table MoonSharp made (a new one on every read, so nobody else
--- holds it) as it is, and any other shape (a live userdata list, an iterator) read into a table with to_array.
+-- holds it) as it is, and any other shape (an iterator) read into a table. Raises when that read fails, so that half a
+-- list is never kept as an index.
 local function snapshot(list)
-    if type(list) ~= "table" then list = Ownership.to_array(list) end
-    return list, #list
+    if type(list) == "table" then return list, #list end
+    local out, n = {}, 0
+    if list == nil then return out, n end
+    for value in list do
+        n = n + 1
+        out[n] = value
+    end
+    return out, n
 end
 
 local function new_data(spec, now)
@@ -721,6 +728,7 @@ local function drain(spec, data, now, deadline)
         for i = at, stop do
             local item = queue[i]
             queue[i] = nil
+            queue.first = i + 1
             if try_call(function() return item.Removed end) ~= true then spec.add(data, item) end
         end
         at = stop + 1
@@ -729,15 +737,14 @@ local function drain(spec, data, now, deadline)
             if t >= deadline then break end
         end
     end
-    queue.first = at
     if at > queue.n then data.queue = nil end
+    Ownership.stage_add(spec.drain_stage, spec.clock() - now)
     return t
 end
 
--- Reads the list and builds the index from it at once.
-local function build_now(ix, now)
+-- Builds the index from one read of its list, at once.
+local function build_from(ix, now, values, count)
     local spec = ix.spec
-    local values, count = snapshot(spec.read())
     local data = new_data(spec, now)
     for i = 1, count do
         local item = values[i]
@@ -747,6 +754,10 @@ local function build_now(ix, now)
     ix.data, ix.job, ix.checked = data, nil, now
     Ownership.stage_add(spec.build_stage, spec.clock() - now)
     return data
+end
+
+local function build_now(ix, now)
+    return build_from(ix, now, snapshot(ix.spec.read()))
 end
 
 -- Without the item.created hook: the list is read at most once every ENUMERATION_CHECK_SECONDS (see above).
@@ -763,15 +774,7 @@ local function fallback_get(ix)
         Ownership.stage_add(spec.copy_stage, spec.clock() - now)
         return data
     end
-    data = new_data(spec, now)
-    for i = 1, count do
-        local item = values[i]
-        if item ~= nil then spec.add(data, item) end
-    end
-    data.count = count
-    ix.data, ix.checked = data, now
-    Ownership.stage_add(spec.build_stage, spec.clock() - now)
-    return data
+    return build_from(ix, now, values, count)
 end
 
 -- The index `ix` ({ spec = ... }; see SUIT_SPEC for the fields) as it stands now: its lists by spec.lists name.
@@ -816,18 +819,23 @@ function Ownership.index_drop(ix)
     ix.data, ix.job, ix.checked = nil, nil, nil
 end
 
+-- Whether `item` waits in the queue of `data`: the next read lists it.
+local function is_queued(data, item)
+    local queue = data.queue
+    if queue == nil then return false end
+    for i = queue.first, queue.n do
+        if queue[i] == item then return true end
+    end
+    return false
+end
+
 -- After `item` changed so that it now belongs in the index (a container got a home tag): adds it when the index has
 -- neither listed nor queued it, and drops a rebuild under way, which may have passed it already.
 function Ownership.index_keep(ix, item)
     local data = ix.data
     if data == nil then return end
     ix.job = nil
-    local queue = data.queue
-    if queue ~= nil then
-        for i = queue.first, queue.n do
-            if queue[i] == item then return end
-        end
-    end
+    if is_queued(data, item) then return end
     local id = try_call(function() return item.ID end)
     local list = data[ix.spec.lists[1]]
     for i = 1, list.n do
@@ -840,7 +848,8 @@ function Ownership.index_keep(ix, item)
     ix.spec.add(data, item)
 end
 
--- Background rebuild, first frame: reads the list (nothing else runs in that frame); items made from now on also go
+-- Background rebuild, first frame: reads the list (only a step of a worker a search waits for runs
+-- before it in that frame); items made from now on also go
 -- to job.pending.
 local function copy_step(ix)
     local spec = ix.spec
@@ -997,6 +1006,7 @@ local SUIT_SPEC = {
     copy_stage = "suit list copy",
     chunk_stage = "suit list chunk",
     build_stage = "synchronous suit build",
+    drain_stage = "suit queue drain",
 }
 local suit_ix = { spec = SUIT_SPEC }
 Ownership.register_index(1, suit_ix)
@@ -1015,17 +1025,15 @@ end
 function Ownership.keep_in_suit_index(item)
     local data = suit_ix.data
     if data == nil then return end
-    local queue = data.queue
-    if queue ~= nil then
-        for i = queue.first, queue.n do
-            if queue[i] == item then return end -- the next read lists it
-        end
-    end
+    if is_queued(data, item) then return end
     local id = try_call(function() return item.ID end)
     local suits = data.suits
     for i = 1, suits.n do
         local suit = suits[i]
-        if suit == item or (id ~= nil and try_call(function() return suit.ID end) == id) then return end
+        if suit == item or (id ~= nil and try_call(function() return suit.ID end) == id
+            and try_call(function() return suit.Removed end) ~= true) then
+            return
+        end
     end
     Ownership.invalidate_suit_index()
 end

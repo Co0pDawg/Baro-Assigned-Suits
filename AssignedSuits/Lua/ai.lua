@@ -116,6 +116,7 @@ end
 -- (Submarine.GetEntities), without copying every item of the sub into a Lua table (10 to 40 ms on a big one).
 function AI.deepdiving_on_sub(sub, ownership)
     local out, n = {}, 0
+    if sub == nil then return out end -- a bot outside: no suit counts, and vanilla's search runs as it is
     local list = ownership.deepdiving_index()
     for i = 1, list.n do
         local item = list[i]

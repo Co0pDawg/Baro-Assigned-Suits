@@ -69,11 +69,11 @@ local function container_items()
 end
 
 -- The containers survey, set_home and reserved_homes look at: each one that is a suit locker or carries a suithome
--- tag, oldest first, kept between calls by Ownership.index_get (no read of Item.ContainerItems while the index stands;
--- new containers come from item.created; rebuilt in the background every LOCKER_INDEX_SECONDS, and at once after
--- invalidate_locker_index: clear_homes, round start and end, assignedsuits reload). set_home adds its locker. Callers
--- read the tags fresh. A home tag is always in the raw Tags string (Item.Tags is the instance tag set), so every
--- container carrying one is a candidate.
+-- tag, oldest first except for a container set_home adds (at the end; no caller needs the order), kept between calls by
+-- Ownership.index_get: with the item.created and think hooks on, Item.ContainerItems is not read while the index
+-- stands; it is rebuilt in the background every LOCKER_INDEX_SECONDS, and at once after invalidate_locker_index
+-- (clear_homes, round start and end, assignedsuits reload). Callers read the tags fresh. A home tag is
+-- always in the raw Tags string (Item.Tags is the instance tag set), so every container carrying one is a candidate.
 HomeLocker.LOCKER_INDEX_SECONDS = 300
 
 -- A suit locker, or a container carrying a suithome tag.
@@ -97,6 +97,7 @@ local locker_ix = {
         copy_stage = "locker list copy",
         chunk_stage = "locker list chunk",
         build_stage = "synchronous locker build",
+        drain_stage = "locker queue drain",
     },
 }
 
@@ -120,7 +121,7 @@ end
 
 -- Drops the locker index and the reserved homes built on it (round start and end, a reload, clear_homes).
 function HomeLocker.invalidate_locker_index()
-    locker_ix.data, locker_ix.job, locker_ix.checked = nil, nil, nil
+    ownership().index_drop(locker_ix)
     reset_reserved()
 end
 
@@ -469,10 +470,10 @@ local function build_reserved()
     return join_homes(tagged, suits)
 end
 
--- Seconds: a set this old is refreshed; with the think hook it is still served until RESERVE_MAX_SECONDS while the
--- refresh runs, RESERVE_STEP containers or suits per step. The think hook keeps refreshing for RESERVE_IDLE_SECONDS
--- after the last ask, then drops the set. A search that finds no set to serve waits for the refresh at most
--- RESERVE_WAIT_SECONDS; then the set is built in its call.
+-- Seconds: a set RESERVE_CACHE_SECONDS old is refreshed; with the think hook it is still served until
+-- RESERVE_MAX_SECONDS while the refresh runs, RESERVE_STEP containers or suits per step. The think hook keeps
+-- refreshing for RESERVE_IDLE_SECONDS after the last ask, then drops the set. A search that finds no set to serve waits
+-- for the refresh at most RESERVE_WAIT_SECONDS; then the set is built in its call.
 HomeLocker.RESERVE_MAX_SECONDS = 2
 HomeLocker.RESERVE_IDLE_SECONDS = 5
 HomeLocker.RESERVE_WAIT_SECONDS = 1
@@ -576,11 +577,22 @@ function HomeLocker.reserved_homes()
     return reserved_homes(false)
 end
 
--- waiting: a search waits for the set, so background_tick gives it a step first, every frame.
+-- What an error in the refresh does: install sets it to switch off the reservation.
+local on_reserve_error = nil
+
+-- waiting: a search waits for the set, so background_tick gives it a step first, every frame. An error switches off
+-- only the reservation, not the upkeep of the indexes.
 local RESERVE_WORKER = {
     busy = function() return reserve_job ~= nil or reserve_asked ~= nil end,
     waiting = function() return reserve_wait ~= nil end,
-    run = reserve_tick,
+    run = function(deadline)
+        local done, result = pcall(reserve_tick, deadline)
+        if done then return result end
+        reset_reserved()
+        if on_reserve_error == nil then error(result, 0) end
+        on_reserve_error(result)
+        return nil
+    end,
     stop = function() reserve_job, reserve_wait = nil, nil end,
 }
 
@@ -1516,6 +1528,7 @@ function HomeLocker.install(AS, authoritative)
         AS.patches["HomeLockerReserve"] = "OFF: disabled after an error: " .. tostring(why)
         AS.log_once("HomeLockerReserve", why)
     end
+    on_reserve_error = reserve_failed
     local reserving, reserve_err = pcall(function()
         Hook.Add("think", "AssignedSuits.HomeLockerScan", function()
             if scan == nil then return end
