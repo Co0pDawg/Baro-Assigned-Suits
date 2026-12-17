@@ -131,19 +131,31 @@ if not watch_ok then
     AS.log("watch is off: " .. tostring(watch_err))
 end
 -- The suit and locker indexes hold the old round's items: a round start or end drops both (clients too, for the
--- picker and list).
+-- picker and list). A round start then builds them in its hook, inside the loading time (on the server or in
+-- singleplayer for the locker index), and restarts the stage timers of assignedsuits perf.
 local function drop_indexes()
     AS.Ownership.invalidate_suit_index()
     AS.HomeLocker.invalidate_locker_index()
 end
+local function start_round()
+    drop_indexes()
+    local built, build_err = pcall(AS.Ownership.suit_index)
+    if not built then AS.log_once("IndexRoundStart", build_err) end
+    if AS.HomeLocker.authoritative and not AS.HomeLocker.disabled then
+        built, build_err = pcall(AS.HomeLocker.locker_list)
+        if not built then AS.log_once("LockerIndexRoundStart", build_err) end
+    end
+    AS.Ownership.reset_stages()
+end
 local index_ok, index_err = pcall(function()
-    Hook.Add("roundStart", "AssignedSuits.IndexRoundStart", drop_indexes)
+    Hook.Add("roundStart", "AssignedSuits.IndexRoundStart", start_round)
     Hook.Add("roundEnd", "AssignedSuits.IndexRoundEnd", drop_indexes)
 end)
 if not index_ok then
     AS.log("could not add the round hooks that refresh the suit and locker lists: " .. tostring(index_err))
 end
--- New items are added to both indexes one at a time. Without this hook a changed item count rebuilds them.
+-- New items are added to both indexes one at a time. Without this hook the lists are read again, at most once a
+-- second, to find a changed item count.
 local created_ok, created_err = pcall(function()
     Hook.Add("item.created", "AssignedSuits.IndexItemCreated", function(item)
         AS.Ownership.note_created_item(item)
@@ -155,6 +167,24 @@ AS.patches["NewItems"] = created_ok and "on" or ("FAILED: " .. tostring(created_
 if not created_ok then
     AS.log("could not add the hook for new items, so bots putting things away in a busy outpost may cause hitches: "
         .. tostring(created_err))
+end
+-- The indexes' background work (Ownership.background_tick): old indexes rebuilt a little each frame, new items read,
+-- the reserved homes refreshed. An error stops only that: the calls that ask then do the work themselves.
+local upkeep_ok, upkeep_err = pcall(function()
+    Hook.Add("think", "AssignedSuits.IndexUpkeep", function()
+        if not AS.Ownership.background then return end
+        local done, tick_err = pcall(AS.Ownership.background_tick)
+        if not done then
+            AS.Ownership.stop_background()
+            AS.patches["IndexUpkeep"] = "OFF: " .. tostring(tick_err)
+            AS.log_once("IndexUpkeep", tick_err)
+        end
+    end)
+end)
+AS.Ownership.background = upkeep_ok
+AS.patches["IndexUpkeep"] = upkeep_ok and "on" or ("FAILED: " .. tostring(upkeep_err))
+if not upkeep_ok then
+    AS.log("could not add the think hook that keeps the suit and locker lists up to date: " .. tostring(upkeep_err))
 end
 
 AS.log("loaded (v" .. AS.VERSION .. ", "

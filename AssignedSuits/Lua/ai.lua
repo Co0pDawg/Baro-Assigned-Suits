@@ -112,6 +112,22 @@ local function is_held_by_other(item, bot_id)
     end) == true
 end
 
+-- The deepdiving items on `sub` and the crew subs docked to it: what sub.GetItems(true) holds of them, by the same test
+-- (Submarine.GetEntities), without copying every item of the sub into a Lua table (10 to 40 ms on a big one).
+function AI.deepdiving_on_sub(sub, ownership)
+    local out, n = {}, 0
+    if sub == nil then return out end -- a bot outside: no suit counts, and vanilla's search runs as it is
+    local list = ownership.deepdiving_index()
+    for i = 1, list.n do
+        local item = list[i]
+        if item.Removed ~= true and sub.IsEntityFoundOnThisSub(item, true) == true then
+            n = n + 1
+            out[n] = item
+        end
+    end
+    return out
+end
+
 -- Which tiers have at least one suit the bot could use: not removed, not broken, not held by someone else.
 -- HasTag("deepdiving") is a cheap prefilter: vanilla's suit search looks for that tag (Tags.HeavyDivingGear), so an
 -- item without it is never found. LuaCs converts the string to an Identifier. If the read fails, the tag scan decides.
@@ -134,7 +150,7 @@ function AI.scan_available(items, bot, ownership)
     return available
 end
 
--- Starts (or keeps) the state for this bot's search. items is the sub's item list, the one vanilla searches.
+-- Starts (or keeps) the state for this bot's search. items holds the sub's deepdiving items (deepdiving_on_sub).
 -- A pass that starts over (currentSearchIndex 0) forgets the previous pass's rejections.
 function AI.begin_search(objective, bot, items, ownership)
     local id = bot.ID
@@ -738,7 +754,7 @@ function AI.install(AS, authoritative)
             -- Collect every match into itemCandidates, so vanilla's HandlePotentialItems drops unreachable ones.
             instance.EvaluateAllItems = true
         end
-        AI.begin_search(instance, bot, bot.Submarine.GetItems(true), AS.Ownership)
+        AI.begin_search(instance, bot, AI.deepdiving_on_sub(bot.Submarine, AS.Ownership), AS.Ownership)
     end
 
     local searching = patch("FindTargetItemBefore", "FindTargetItem", nil, function(instance)

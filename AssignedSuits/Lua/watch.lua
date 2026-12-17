@@ -100,6 +100,7 @@ local function finish(reason)
     local ok, t = pcall(function() return Watch.clock() - rec.started end)
     rec.ended = ok and t or rec.last_t
     rec.pending = nil
+    rec.searching = false
 end
 
 local function stop_by_itself(reason)
@@ -173,7 +174,7 @@ end
 -- Why a bot wearing another crew member's suit is odd: its own or an unassigned suit was usable on its sub.
 local function spare_note(bot)
     local available = try(function()
-        return env.AI.scan_available(bot.Submarine.GetItems(true), bot, own())
+        return env.AI.scan_available(env.AI.deepdiving_on_sub(bot.Submarine, own()), bot, own())
     end)
     if available == nil then return nil end
     if available.own then return "its own suit was on the sub" end
@@ -299,7 +300,14 @@ end
 local function record_find_before(ptable)
     rec.hooks.before = rec.hooks.before + 1
     rec.pending = nil
+    rec.searching = false
     if try(function() return ptable.PreventExecution end) ~= true then return end
+    -- False is "still searching" (the reservation's scan runs on): only its final answer is recorded, once, so
+    -- record_find_after skips this call too.
+    if try(function() return ptable.ReturnValue end) ~= true then
+        rec.searching = true
+        return
+    end
     local slot = ptable["suitableContainer"]
     rec.pending = { id = id_of(ptable["containableItem"]), to = slot ~= nil and place_label(slot) or false }
 end
@@ -326,13 +334,14 @@ end
 
 local function record_find_after(ptable)
     rec.hooks.after = rec.hooks.after + 1
-    local pending = rec.pending
-    rec.pending = nil
+    local pending, searching = rec.pending, rec.searching
+    rec.pending, rec.searching = nil, false
     local item = ptable["containableItem"]
     if item == nil then return end
-    if pending ~= nil and pending.id ~= id_of(item) then pending = nil end
     local is_suit = own().is_diving_suit(item)
     if is_suit then rec.hooks.suits = rec.hooks.suits + 1 end
+    if searching then return end
+    if pending ~= nil and pending.id ~= id_of(item) then pending = nil end
     local owner = is_suit and own().get_suit_owner(item) or nil
     local outcome
     local fields = nil
@@ -359,7 +368,8 @@ local function record_find_after(ptable)
     add("find", who, suit .. ": " .. outcome, fields, "find|" .. who .. "|" .. suit .. "|" .. outcome)
 end
 
--- FindSuitableContainer After, after the home override ran: one event per call on a diving suit.
+-- FindSuitableContainer After, after the home override ran: one event per answered call on a diving
+-- suit (none while the reservation's scan is still searching).
 function Watch.find_after(ptable)
     if not Watch.active then return end
     guard(record_find_after, ptable)
