@@ -589,47 +589,376 @@ function Ownership.suit_location_hint(item)
     return "on floor"
 end
 
--- How many entries `list` (a C# collection or a table) has, and the array of them when they had to be read. `state`
--- remembers the way that worked: mode "Count" reads list.Count; mode "enumeration" (Count can't be read) reads the
--- list once into a table with `enumerate` (default to_array), touching no item. Count is not tried again in that mode.
--- In enumeration mode the list is read at most once every ENUMERATION_CHECK_SECONDS: find_home asks on every
--- container search, which the game makes every frame, and reading a few thousand entries each frame is the stutter
--- this index exists to remove. A change in the list is then seen up to that much later.
+-- Item indexes: the suit index below and the locker index in homelocker.lua, kept between calls (a modded sub has
+-- thousands of items). Reading Item.ItemList or Item.ContainerItems makes MoonSharp copy the whole C# list into a new
+-- Lua table on every read of the property (about 4,000 items: 1.8 ms on average, up to 23 ms), and that table has no
+-- Count. So a call that finds an index never reads the list:
+--  * With the item.created hook on (created_items_tracked), each new item is queued (its tags may not be loaded yet)
+--    and classified on the next use, or by background_tick. Removed items are pruned whenever the queue is drained
+--    (the game gives a removed item's ID to the next new item, which is always queued; some callers compare by ID),
+--    and otherwise at most once every PRUNE_SECONDS. An index older than its age limit is still served while the
+--    think hook (init.lua) rebuilds it: one read of the list in one frame, a walk of that copy in later frames under
+--    INDEX_BUDGET_SECONDS a frame, then a swap. Without the think hook (Ownership.background false) it is rebuilt at
+--    once, as is an index after an invalidation (round start and end, assignedsuits reload, assigning a suit the
+--    index lacks).
+--  * Without the item.created hook, the list is read at most once every ENUMERATION_CHECK_SECONDS; when its length
+--    differs from the index's or the index is too old, the index is rebuilt from that read, so a change is seen up to
+--    that much later.
+-- Seconds come from each index's clock (MoonSharp's os.clock is wall time since load).
+Ownership.SUIT_INDEX_SECONDS = 300
 Ownership.ENUMERATION_CHECK_SECONDS = 1
+Ownership.PRUNE_SECONDS = 1
+-- Without the think hook, a queue longer than this drops the index (a rebuild is due); with it the queue is drained a
+-- little every frame, and dropping the index mid-round would cost a whole rebuild in one call.
+Ownership.MAX_CREATED_ITEMS = 2000
+-- The background work's share of each frame, read with Ownership.clock every INDEX_CHUNK items; each frame makes at
+-- least one chunk of progress.
+Ownership.INDEX_BUDGET_SECONDS = 0.001
+Ownership.INDEX_CHUNK = 16
+Ownership.created_items_tracked = false
+-- True while init.lua's think hook runs background_tick; an error there sets it false.
+Ownership.background = false
+Ownership.clock = os.clock
 
-function Ownership.list_size(list, state, enumerate)
-    if state.mode ~= "enumeration" then
-        local count = try_call(function() return list.Count end)
-        if type(count) == "number" then
-            state.mode = "Count"
-            return count, nil
-        end
-    elseif state.count ~= nil then
-        local now = Ownership.clock()
-        if now >= state.at and now - state.at < Ownership.ENUMERATION_CHECK_SECONDS then
-            return state.count, nil
-        end
+-- Stage timers for `assignedsuits perf`: count, total and worst milliseconds of each stage since round start.
+Ownership.STAGES = {
+    "suit list copy", "suit list chunk", "locker list copy", "locker list chunk", "synchronous suit build",
+    "synchronous locker build", "reservation sync build", "reservation step", "scan list", "scan filter",
+    "scan path", "settle",
+}
+-- Set while perf runs its own timings, which must not count.
+Ownership.stages_paused = false
+local stages = {}
+
+function Ownership.stage_add(name, seconds)
+    if Ownership.stages_paused or type(seconds) ~= "number" then return end
+    local stage = stages[name]
+    if stage == nil then
+        stage = { count = 0, total = 0, worst = 0 }
+        stages[name] = stage
     end
-    state.mode = "enumeration"
-    local values = (enumerate or Ownership.to_array)(list)
-    state.count, state.at = #values, Ownership.clock()
-    return state.count, values
+    local ms = seconds * 1000
+    stage.count = stage.count + 1
+    stage.total = stage.total + ms
+    if ms > stage.worst then stage.worst = ms end
 end
 
--- The diving suits and deepdiving items in Item.ItemList, kept between calls (a modded sub has thousands of items).
--- Rebuilt when there is none, when the item count changed (index_is_current), when SUIT_INDEX_SECONDS have passed, or
--- after invalidate_suit_index (round start and end, assignedsuits reload, assigning a suit the index lacks). Seconds
--- come from Ownership.clock (MoonSharp's os.clock is wall time since load).
---
--- A rebuild reads every item, 60 to 125 ms on a big outpost, and the count there changes all the time as things are
--- made and used up. So once the item.created hook is on (created_items_tracked), new items are queued and only those
--- are read; a lower count only drops the removed items, and a higher one than the queue explains rebuilds.
-Ownership.SUIT_INDEX_SECONDS = 300
-Ownership.MAX_CREATED_ITEMS = 2000
-Ownership.created_items_tracked = false
-Ownership.clock = os.clock
-local suit_index_cache = nil
-local suit_count_state = {}
+function Ownership.reset_stages()
+    stages = {}
+end
+
+-- One stage's counters ({ count, total, worst }, in ms), or nil when it has not run since round start.
+function Ownership.stage(name)
+    return stages[name]
+end
+
+-- The stage counters as lines, the worst single call first; stages that did not run share one line.
+function Ownership.stage_lines()
+    local ran, idle = {}, {}
+    for _, name in ipairs(Ownership.STAGES) do
+        if stages[name] ~= nil then ran[#ran + 1] = name else idle[#idle + 1] = name end
+    end
+    table.sort(ran, function(a, b)
+        if stages[a].worst ~= stages[b].worst then return stages[a].worst > stages[b].worst end
+        return a < b
+    end)
+    local lines = { "Since the round started, worst single call first:" }
+    for _, name in ipairs(ran) do
+        local stage = stages[name]
+        lines[#lines + 1] = string.format("  %s: worst %.2f ms, %d %s, %.1f ms in all", name, stage.worst,
+            stage.count, stage.count == 1 and "call" or "calls", stage.total)
+    end
+    if #idle > 0 then lines[#lines + 1] = "  Not run: " .. table.concat(idle, ", ") .. "." end
+    return lines
+end
+
+-- Appends to a list that keeps its length in n (see to_array).
+function Ownership.append(list, item)
+    list.n = list.n + 1
+    list[list.n] = item
+end
+
+-- One read of a list property as (values, count): the table MoonSharp made (a new one on every read, so nobody else
+-- holds it) as it is, and any other shape (a live userdata list, an iterator) read into a table with to_array.
+local function snapshot(list)
+    if type(list) ~= "table" then list = Ownership.to_array(list) end
+    return list, #list
+end
+
+local function new_data(spec, now)
+    local data = { at = now, pruned = now }
+    for _, name in ipairs(spec.lists) do data[name] = { n = 0 } end
+    return data
+end
+
+-- `list` (with its length in n) without the items that no longer exist: a new table, as a caller may still be walking
+-- the old one.
+local function without_removed(list)
+    local out = { n = 0 }
+    for i = 1, list.n do
+        local item = list[i]
+        if try_call(function() return item.Removed end) ~= true then
+            out.n = out.n + 1
+            out[out.n] = item
+        end
+    end
+    return out
+end
+
+local function prune(spec, data, now)
+    for _, name in ipairs(spec.lists) do data[name] = without_removed(data[name]) end
+    data.pruned = now
+end
+
+-- Prunes `data`, then passes its queued items to spec.add, oldest first. With a deadline, stops once
+-- Ownership.clock passes it (read after every INDEX_CHUNK items, so at least one chunk) and returns that last read.
+local function drain(spec, data, now, deadline)
+    local queue = data.queue
+    prune(spec, data, now)
+    local at, last, t = queue.first, queue.n, nil
+    while at <= last do
+        local stop = deadline ~= nil and math.min(at + Ownership.INDEX_CHUNK - 1, last) or last
+        for i = at, stop do
+            local item = queue[i]
+            queue[i] = nil
+            if try_call(function() return item.Removed end) ~= true then spec.add(data, item) end
+        end
+        at = stop + 1
+        if deadline ~= nil then
+            t = Ownership.clock()
+            if t >= deadline then break end
+        end
+    end
+    queue.first = at
+    if at > queue.n then data.queue = nil end
+    return t
+end
+
+-- Reads the list and builds the index from it at once.
+local function build_now(ix, now)
+    local spec = ix.spec
+    local values, count = snapshot(spec.read())
+    local data = new_data(spec, now)
+    for i = 1, count do
+        local item = values[i]
+        if item ~= nil then spec.add(data, item) end
+    end
+    data.count = count
+    ix.data, ix.job, ix.checked = data, nil, now
+    Ownership.stage_add(spec.build_stage, spec.clock() - now)
+    return data
+end
+
+-- Without the item.created hook: the list is read at most once every ENUMERATION_CHECK_SECONDS (see above).
+local function fallback_get(ix)
+    local spec = ix.spec
+    local data = ix.data
+    local now = spec.clock()
+    if data == nil then return build_now(ix, now) end
+    local checked = ix.checked
+    if checked ~= nil and now >= checked and now - checked < Ownership.ENUMERATION_CHECK_SECONDS then return data end
+    local values, count = snapshot(spec.read())
+    if count == data.count and now >= data.at and now - data.at < spec.seconds() then
+        ix.checked = now
+        Ownership.stage_add(spec.copy_stage, spec.clock() - now)
+        return data
+    end
+    data = new_data(spec, now)
+    for i = 1, count do
+        local item = values[i]
+        if item ~= nil then spec.add(data, item) end
+    end
+    data.count = count
+    ix.data, ix.checked = data, now
+    Ownership.stage_add(spec.build_stage, spec.clock() - now)
+    return data
+end
+
+-- The index `ix` ({ spec = ... }; see SUIT_SPEC for the fields) as it stands now: its lists by spec.lists name.
+-- Raises when the list can't be read.
+function Ownership.index_get(ix)
+    if not Ownership.created_items_tracked then return fallback_get(ix) end
+    local spec = ix.spec
+    local data = ix.data
+    local now = spec.clock()
+    if data == nil then return build_now(ix, now) end
+    if now < data.at or now - data.at >= spec.seconds() then
+        if not Ownership.background then return build_now(ix, now) end
+        if ix.job == nil then ix.job = {} end -- background_tick reads the list next frame
+    end
+    if data.queue ~= nil then
+        drain(spec, data, now, nil)
+    elseif now < data.pruned or now - data.pruned >= Ownership.PRUNE_SECONDS then
+        prune(spec, data, now)
+    end
+    return data
+end
+
+-- item.created, for an index: queues `item` for its next read (and for the rebuild under way, once it has read the
+-- list). The item's tags may not be loaded yet, so nothing is read here.
+function Ownership.index_note_created(ix, item)
+    local data = ix.data
+    if data == nil or not Ownership.created_items_tracked then return end
+    local queue = data.queue
+    if queue == nil then
+        queue = { first = 1, n = 0 }
+        data.queue = queue
+    end
+    Ownership.append(queue, item)
+    local job = ix.job
+    if job ~= nil and job.pending ~= nil then Ownership.append(job.pending, item) end
+    if queue.n - queue.first >= Ownership.MAX_CREATED_ITEMS and not Ownership.background then
+        ix.data, ix.job = nil, nil
+    end
+end
+
+function Ownership.index_drop(ix)
+    ix.data, ix.job, ix.checked = nil, nil, nil
+end
+
+-- After `item` changed so that it now belongs in the index (a container got a home tag): adds it when the index has
+-- neither listed nor queued it, and drops a rebuild under way, which may have passed it already.
+function Ownership.index_keep(ix, item)
+    local data = ix.data
+    if data == nil then return end
+    ix.job = nil
+    local queue = data.queue
+    if queue ~= nil then
+        for i = queue.first, queue.n do
+            if queue[i] == item then return end
+        end
+    end
+    local id = try_call(function() return item.ID end)
+    local list = data[ix.spec.lists[1]]
+    for i = 1, list.n do
+        local entry = list[i]
+        if entry == item or (id ~= nil and try_call(function() return entry.ID end) == id
+            and try_call(function() return entry.Removed end) ~= true) then
+            return
+        end
+    end
+    ix.spec.add(data, item)
+end
+
+-- Background rebuild, first frame: reads the list (nothing else runs in that frame); items made from now on also go
+-- to job.pending.
+local function copy_step(ix)
+    local spec = ix.spec
+    local t0 = Ownership.clock()
+    local values, count = snapshot(spec.read())
+    ix.job = {
+        values = values, count = count, cursor = 1, data = new_data(spec, spec.clock()),
+        pending = { first = 1, n = 0 },
+    }
+    Ownership.stage_add(spec.copy_stage, Ownership.clock() - t0)
+end
+
+-- Background rebuild, later frames: classifies the copy until the deadline, then swaps the new index in with the
+-- items made meanwhile queued, oldest first, and the items removed meanwhile pruned. Returns the last clock read.
+local function walk_step(ix, deadline, t0)
+    local spec, job = ix.spec, ix.job
+    local values, data, count = job.values, job.data, job.count
+    local at, t = job.cursor, t0
+    while at <= count do
+        local stop = math.min(at + Ownership.INDEX_CHUNK - 1, count)
+        for i = at, stop do
+            local item = values[i]
+            if item ~= nil then spec.add(data, item) end
+        end
+        at = stop + 1
+        t = Ownership.clock()
+        if t >= deadline then break end
+    end
+    job.cursor = at
+    Ownership.stage_add(spec.chunk_stage, t - t0)
+    if at > count then
+        job.values = nil
+        data.count = count
+        prune(spec, data, data.at)
+        if job.pending.n >= job.pending.first then data.queue = job.pending end
+        ix.data, ix.job = data, nil
+    end
+    return t
+end
+
+-- What background_tick keeps: indexes (1: suits, 2: the locker index) and other work (1: the reserved homes), each
+-- { busy = function() -> true when it has work, waiting = function() -> true while a search waits for it,
+-- run = function(deadline) -> last clock read, stop = function() }.
+local indexes = {}
+local workers = {}
+
+function Ownership.register_index(slot, ix)
+    indexes[slot] = ix
+end
+
+function Ownership.register_worker(slot, worker)
+    workers[slot] = worker
+end
+
+local function index_busy(ix)
+    return ix.job ~= nil or (ix.data ~= nil and ix.data.queue ~= nil)
+end
+
+-- Runs each worker a search waits for until `deadline` (at least one step each). Returns the last clock read, or nil
+-- when none ran, and which ran.
+local function run_waiting(deadline)
+    local t, ran = nil, {}
+    for slot, worker in ipairs(workers) do
+        if worker.waiting() then
+            t = worker.run(deadline) or Ownership.clock()
+            ran[slot] = true
+        end
+    end
+    return t, ran
+end
+
+-- The think hook's work, once a frame: a worker a search waits for goes first, at least one step every frame; a due
+-- list read takes the rest of the frame; otherwise queues are drained, rebuilds walked and the other workers run,
+-- sharing INDEX_BUDGET_SECONDS. With nothing to do it reads neither clock nor list.
+function Ownership.background_tick()
+    if not Ownership.background then return end
+    local busy = false
+    for _, ix in ipairs(indexes) do
+        if ix.job ~= nil and ix.job.values == nil then
+            run_waiting(Ownership.clock())
+            copy_step(ix)
+            return
+        end
+        busy = busy or index_busy(ix)
+    end
+    for _, worker in ipairs(workers) do busy = busy or worker.busy() end
+    if not busy then return end
+    local t = Ownership.clock()
+    local deadline = t + Ownership.INDEX_BUDGET_SECONDS
+    local waited, ran = run_waiting(deadline)
+    local worked = waited ~= nil
+    t = waited or t
+    for _, ix in ipairs(indexes) do
+        local data = ix.data
+        if data ~= nil and data.queue ~= nil and not (worked and t >= deadline) then
+            t = drain(ix.spec, data, ix.spec.clock(), deadline)
+            worked = true
+        end
+        if ix.job ~= nil and not (worked and t >= deadline) then
+            t = walk_step(ix, deadline, t)
+            worked = true
+        end
+    end
+    for slot, worker in ipairs(workers) do
+        if not ran[slot] and worker.busy() and not (worked and t >= deadline) then
+            t = worker.run(deadline) or Ownership.clock()
+            worked = true
+        end
+    end
+end
+
+-- After an error in the think hook: no more background work; every index and the workers go back to working in the
+-- calls that ask.
+function Ownership.stop_background()
+    Ownership.background = false
+    for _, ix in ipairs(indexes) do ix.job = nil end
+    for _, worker in ipairs(workers) do worker.stop() end
+end
 
 -- The tags is_diving_suit can accept (SUIT_TAGS and "diving"). "deepdiving" is first so one check feeds both lists.
 local PREFILTER_TAGS = { "deepdiving", "deepdivinglarge", "divingsuit", "diving" }
@@ -647,133 +976,70 @@ local function prefilter_item(item)
     return false, false
 end
 
--- item.created, for an index (the suits here, the suit lockers in homelocker.lua): queues `item` for its next read.
--- The item's tags may not be loaded yet, so nothing is read here. Returns the index to keep, or nil when the queue is
--- too long to be worth keeping (a rebuild is due then).
-function Ownership.queue_created_item(index, item)
-    if index == nil then return nil end
-    index.created_count = (index.created_count or 0) + 1
-    index.created = index.created or { n = 0 }
-    index.created.n = index.created.n + 1
-    index.created[index.created.n] = item
-    if index.created.n > Ownership.MAX_CREATED_ITEMS then return nil end
-    return index
+-- Adds `item` to the index lists it belongs in.
+local function add_to_suit_index(data, item)
+    -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
+    local ok, is_dd, hit = pcall(prefilter_item, item)
+    -- An item whose HasTag raises goes in too, so the pressure gate's safety check sees it and fails safe.
+    if not ok or is_dd then Ownership.append(data.deepdiving, item) end
+    if (not ok or hit) and Ownership.is_diving_suit(item) then Ownership.append(data.suits, item) end
 end
 
--- Whether `index`, last matched to its list at index.count entries, still covers a list that now has `count`.
-function Ownership.index_is_current(index, count)
-    if not Ownership.created_items_tracked then return count == index.count end
-    return count <= index.count + (index.created_count or 0)
-end
-
--- `list` (with its length in n) without the items that no longer exist: a new table, as a caller may still be walking
--- the old one.
-local function without_removed(list)
-    local out = { n = 0 }
-    for i = 1, list.n do
-        local item = list[i]
-        if try_call(function() return item.Removed end) ~= true then
-            out.n = out.n + 1
-            out[out.n] = item
-        end
-    end
-    return out
-end
-
--- Appends to a list that keeps its length in n (see to_array).
-function Ownership.append(list, item)
-    list.n = list.n + 1
-    list[list.n] = item
-end
-
--- Brings a current index up to date: drops removed items from the lists named in `names` (the game gives a removed
--- item's ID to the next new one, and some callers compare by ID) and passes each queued item to add(index, item).
--- `fresh` means `count` was read just now: the index then matches the list at that count, so only a creation missed
--- since this read could hide behind a removal.
-function Ownership.update_index(index, count, fresh, names, add)
-    local created = index.created
-    if created == nil and count == index.count then
-        if fresh then index.created_count = 0 end -- items made and used up between two fresh counts
-        return
-    end
-    for _, name in ipairs(names) do index[name] = without_removed(index[name]) end
-    index.created = nil
-    if created ~= nil then
-        for i = 1, created.n do
-            local item = created[i]
-            if try_call(function() return item.Removed end) ~= true then add(index, item) end
-        end
-    end
-    if fresh then index.count, index.created_count = count, 0 end
-end
+-- The suit index: the diving suits and deepdiving items in Item.ItemList (see above). spec fields: lists (the lists
+-- each index entry has), read (reads the list property), add (classifies one item into the lists), seconds (the age
+-- limit), clock, and the stage names for the timers.
+local SUIT_SPEC = {
+    lists = { "suits", "deepdiving" },
+    read = function() return _G.Item ~= nil and _G.Item.ItemList or nil end,
+    add = add_to_suit_index,
+    seconds = function() return Ownership.SUIT_INDEX_SECONDS end,
+    clock = function() return Ownership.clock() end,
+    copy_stage = "suit list copy",
+    chunk_stage = "suit list chunk",
+    build_stage = "synchronous suit build",
+}
+local suit_ix = { spec = SUIT_SPEC }
+Ownership.register_index(1, suit_ix)
 
 function Ownership.note_created_item(item)
-    suit_index_cache = Ownership.queue_created_item(suit_index_cache, item)
+    Ownership.index_note_created(suit_ix, item)
 end
 
 function Ownership.invalidate_suit_index()
-    suit_index_cache = nil
-    suit_count_state = {}
+    Ownership.index_drop(suit_ix)
 end
 
--- "Count" or "enumeration": how the suit index reads the item count (nil before its first read).
-function Ownership.suit_count_mode()
-    return suit_count_state.mode
-end
-
--- After an assign: a suit the current index lacks (it appeared without the item count changing) drops the index, so
--- the next read lists it.
+-- After an assign: a suit the current index lacks drops the index, so the next read lists it. It is not appended:
+-- the lists are oldest first (the pressure gate stops at the first unsuitable suit), and only a read of the list
+-- knows where it goes.
 function Ownership.keep_in_suit_index(item)
-    local cache = suit_index_cache
-    if cache == nil then return end
-    for _, queued in ipairs(cache.created or {}) do
-        if queued == item then return end -- the next read lists it
+    local data = suit_ix.data
+    if data == nil then return end
+    local queue = data.queue
+    if queue ~= nil then
+        for i = queue.first, queue.n do
+            if queue[i] == item then return end -- the next read lists it
+        end
     end
     local id = try_call(function() return item.ID end)
-    for _, suit in ipairs(cache.suits) do
+    local suits = data.suits
+    for i = 1, suits.n do
+        local suit = suits[i]
         if suit == item or (id ~= nil and try_call(function() return suit.ID end) == id) then return end
     end
     Ownership.invalidate_suit_index()
 end
 
--- Adds `item` to the index lists it belongs in.
-local function add_to_suit_index(cache, item)
-    -- Cheap prefilter first: only an item HasTag clears of every suit tag skips the full check.
-    local ok, is_dd, hit = pcall(prefilter_item, item)
-    -- An item whose HasTag raises goes in too, so the pressure gate's safety check sees it and fails safe.
-    if not ok or is_dd then Ownership.append(cache.deepdiving, item) end
-    if (not ok or hit) and Ownership.is_diving_suit(item) then Ownership.append(cache.suits, item) end
-end
-
-local SUIT_LISTS = { "suits", "deepdiving" }
-
-local function suit_cache()
-    local list = _G.Item ~= nil and _G.Item.ItemList or nil
-    local count, values = Ownership.list_size(list, suit_count_state)
-    local now = Ownership.clock()
-    local cache = suit_index_cache
-    if cache ~= nil and Ownership.index_is_current(cache, count) and now >= cache.at
-        and now - cache.at < Ownership.SUIT_INDEX_SECONDS then
-        Ownership.update_index(cache, count, suit_count_state.mode == "Count" or values ~= nil, SUIT_LISTS,
-            add_to_suit_index)
-        return cache
-    end
-    cache = { suits = { n = 0 }, deepdiving = { n = 0 }, count = count, at = now }
-    for _, item in ipairs(values or Ownership.to_array(list)) do add_to_suit_index(cache, item) end
-    suit_index_cache = cache
-    return cache
-end
-
 -- The diving-suit items, oldest first. Removed items may be in it; callers check. Do not change the list.
 -- Raises when Item.ItemList can't be read.
 function Ownership.suit_index()
-    return suit_cache().suits
+    return Ownership.index_get(suit_ix).suits
 end
 
 -- Every item whose HasTag("deepdiving") is true, oldest first, built in the same pass and under the same
 -- cache rules as suit_index. Removed items may be in it; callers check. Do not change the list.
 function Ownership.deepdiving_index()
-    return suit_cache().deepdiving
+    return Ownership.index_get(suit_ix).deepdiving
 end
 
 -- Same game object: userdata equality, else the ID.

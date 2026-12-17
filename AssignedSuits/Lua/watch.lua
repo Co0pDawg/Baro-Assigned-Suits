@@ -174,7 +174,7 @@ end
 -- Why a bot wearing another crew member's suit is odd: its own or an unassigned suit was usable on its sub.
 local function spare_note(bot)
     local available = try(function()
-        return env.AI.scan_available(bot.Submarine.GetItems(true), bot, own())
+        return env.AI.scan_available(env.AI.deepdiving_on_sub(bot.Submarine, own()), bot, own())
     end)
     if available == nil then return nil end
     if available.own then return "its own suit was on the sub" end

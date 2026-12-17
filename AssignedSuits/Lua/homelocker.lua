@@ -27,7 +27,6 @@ local STATUS_KEYS = {
     "HomeLockers", "HomeLockerContainer", "HomeLockerPutItem", "HomeLockerPath", "HomeLockerReserve",
     "HomeLockerAutoTidy",
 }
-local reserve_cache = nil
 -- The reservation's open container scans (see before_find), or nil when there are none and the frame budget is reset.
 local scan = nil
 local HEX = "0123456789abcdef"
@@ -40,7 +39,8 @@ local function enabled(AS)
     return not HomeLocker.disabled and AS.Config ~= nil and AS.Config.homeLockers == true
 end
 
--- C# collections arrive as iterators; plain tables (tests, stubs) are read by index. Never GetEnumerator.
+-- A C# List arrives as a table (MoonSharp copies it on each read of the property), other C# collections as iterators;
+-- tables are read by index. Never GetEnumerator.
 -- Appends keep their own count (MoonSharp's # walks the table; see Ownership.to_array).
 local function each(coll)
     local out, n = {}, 0
@@ -62,33 +62,19 @@ local function each(coll)
     return out
 end
 
--- Every container item in the world. Read fresh on each call: the game hands back a one-shot iterator.
+-- Every container item in the world, read fresh (one copy of Item.ContainerItems; see Ownership.index_get).
 local function container_items()
     if _G.Item == nil then return {} end
     return each(_G.Item.ContainerItems)
 end
 
--- The containers survey and reserved_homes look at: each one that is a suit locker or carries a suithome tag,
--- oldest first, kept between calls. Rebuilt when there is none, when the container count changed
--- (Ownership.list_size: Item.ContainerItems.Count, else the length of one read; with item.created on, new items are
--- read on their own instead, see Ownership.index_is_current), when LOCKER_INDEX_SECONDS have passed, or after
--- invalidate_locker_index (set_home, clear_homes, round start and end, assignedsuits reload). Callers read the tags
--- fresh. A home tag is always in the raw Tags string (Item.Tags is the instance tag set), so every
+-- The containers survey, set_home and reserved_homes look at: each one that is a suit locker or carries a suithome
+-- tag, oldest first, kept between calls by Ownership.index_get (no read of Item.ContainerItems while the index stands;
+-- new containers come from item.created; rebuilt in the background every LOCKER_INDEX_SECONDS, and at once after
+-- invalidate_locker_index: clear_homes, round start and end, assignedsuits reload). set_home adds its locker. Callers
+-- read the tags fresh. A home tag is always in the raw Tags string (Item.Tags is the instance tag set), so every
 -- container carrying one is a candidate.
 HomeLocker.LOCKER_INDEX_SECONDS = 300
-local locker_index = nil
-local locker_count_state = {}
-
-function HomeLocker.invalidate_locker_index()
-    locker_index = nil
-    locker_count_state = {}
-end
-
-function HomeLocker.note_created_item(item)
-    locker_index = ownership().queue_created_item(locker_index, item)
-end
-
-local LOCKER_LISTS = { "containers" }
 
 -- A suit locker, or a container carrying a suithome tag.
 local function is_locker_candidate(container)
@@ -97,25 +83,58 @@ local function is_locker_candidate(container)
         or HomeLocker.is_locker(container)
 end
 
-local function add_to_locker_index(index, container)
-    if is_locker_candidate(container) then ownership().append(index.containers, container) end
+local function add_to_locker_index(data, container)
+    if is_locker_candidate(container) then ownership().append(data.containers, container) end
+end
+
+local locker_ix = {
+    spec = {
+        lists = { "containers" },
+        read = function() return _G.Item ~= nil and _G.Item.ContainerItems or nil end,
+        add = add_to_locker_index,
+        seconds = function() return HomeLocker.LOCKER_INDEX_SECONDS end,
+        clock = function() return HomeLocker.clock() end,
+        copy_stage = "locker list copy",
+        chunk_stage = "locker list chunk",
+        build_stage = "synchronous locker build",
+    },
+}
+
+-- The reserved homes (see reserved_homes): the last complete set, the refresh under way, when it was last asked, and
+-- since when a search has been waiting for a set (nil: none waits).
+local reserve_cache = nil
+local reserve_job = nil
+local reserve_asked = nil
+local reserve_wait = nil
+
+-- After a change to the home tags: the set and its refresh go. A waiting search keeps its place, so repeated changes
+-- cannot hold it past RESERVE_WAIT_SECONDS.
+local function drop_reserved()
+    reserve_cache, reserve_job = nil, nil
+end
+
+-- Forgets the reserved homes altogether, a waiting search included.
+local function reset_reserved()
+    reserve_cache, reserve_job, reserve_asked, reserve_wait = nil, nil, nil, nil
+end
+
+-- Drops the locker index and the reserved homes built on it (round start and end, a reload, clear_homes).
+function HomeLocker.invalidate_locker_index()
+    locker_ix.data, locker_ix.job, locker_ix.checked = nil, nil, nil
+    reset_reserved()
+end
+
+function HomeLocker.note_created_item(item)
+    ownership().index_note_created(locker_ix, item)
 end
 
 local function locker_candidates()
-    local coll = _G.Item ~= nil and _G.Item.ContainerItems or nil
-    local count, values = ownership().list_size(coll, locker_count_state, each)
-    local now = HomeLocker.clock()
-    local cache = locker_index
-    if cache ~= nil and ownership().index_is_current(cache, count) and now >= cache.at
-        and now - cache.at < HomeLocker.LOCKER_INDEX_SECONDS then
-        ownership().update_index(cache, count, locker_count_state.mode == "Count" or values ~= nil, LOCKER_LISTS,
-            add_to_locker_index)
-        return cache.containers
-    end
-    cache = { containers = { n = 0 }, count = count, at = now }
-    for _, container in ipairs(values or each(coll)) do add_to_locker_index(cache, container) end
-    locker_index = cache
-    return cache.containers
+    return ownership().index_get(locker_ix).containers
+end
+
+-- The locker index (built when there is none); round start builds it inside the loading time.
+function HomeLocker.locker_list()
+    return locker_candidates()
 end
 
 -- Same item: userdata equality, else the session ID (fine for comparing; never stored).
@@ -176,20 +195,24 @@ function HomeLocker.is_locker(item)
     return ownership().try(function() return has_tag(item, HomeLocker.LOCKER_TAG) end) == true
 end
 
--- Makes `locker` the suit's home: tags the locker and removes the token from every other container.
+-- Makes `locker` the suit's home: tags the locker and removes the token from every other container (each one carrying
+-- a home tag is in the locker index). The index is kept, with the locker added; the reserved homes are dropped.
 function HomeLocker.set_home(suit, locker)
     local token = HomeLocker.ensure_token(suit)
     if token == nil then return false, "could not tag the suit" end
     local home_tag = HomeLocker.LOCKER_PREFIX .. token
-    locker_index = nil -- the suithome tags change below
-    for _, container in ipairs(container_items()) do
+    local candidates = locker_candidates()
+    for i = 1, candidates.n do
+        local container = candidates[i]
         if not same_item(container, locker) and has_tag(container, home_tag) then
             ownership().remove_tag(container, home_tag)
         end
     end
+    drop_reserved() -- the suithome tags change
     if not has_tag(locker, home_tag) and not ownership().add_tag(locker, home_tag) then
         return false, "could not tag the locker"
     end
+    ownership().index_keep(locker_ix, locker)
     return true
 end
 
@@ -386,56 +409,180 @@ local function home_tokens(container)
     return out
 end
 
--- token -> the suit carrying suithomeid:<token>, for suits that still exist, have an owner and are aboard (one pass
--- over the suit index, reading each suit's Tags string once; only suits get a suithomeid tag, through set_home).
-local function live_home_suits()
-    local suits = {}
-    if _G.Item == nil then return suits end
+-- Adds `item` to `suits` (token -> the suit carrying suithomeid:<token>) when it still exists, has an owner and is
+-- aboard. Reads its Tags string once first; only suits get a suithomeid tag, through set_home.
+local function add_live_home_suit(suits, item)
     local own = ownership()
-    for _, item in ipairs(own.suit_index()) do
-        local tags = own.try(function() return item.Tags end)
-        if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.SUIT_PREFIX, 1, true) then
-            local token = HomeLocker.get_token(item)
-            if token ~= nil and item.Removed ~= true and own.get_suit_owner(item) ~= nil
-                and own.away_reason(item) == nil then
-                suits[token] = item
-            end
+    local tags = own.try(function() return item.Tags end)
+    if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.SUIT_PREFIX, 1, true) then
+        local token = HomeLocker.get_token(item)
+        if token ~= nil and item.Removed ~= true and own.get_suit_owner(item) ~= nil
+            and own.away_reason(item) == nil then
+            suits[token] = item
         end
     end
-    return suits
 end
 
--- Every container carrying a suithome tag of a live, assigned suit, with those suits. Rebuilt at most once every
--- RESERVE_CACHE_SECONDS (vanilla calls FindSuitableContainer every frame while it searches), from the locker index;
--- the suit index is read only when some container carries a suithome tag.
-local function reserved_homes()
-    local now = HomeLocker.clock()
-    if reserve_cache ~= nil and now - reserve_cache.at < HomeLocker.RESERVE_CACHE_SECONDS then
-        return reserve_cache.homes
+-- The suit index, or an empty list when there is no Item global.
+local function suits_to_check()
+    if _G.Item == nil then return { n = 0 } end
+    return ownership().suit_index()
+end
+
+-- { container, tokens } for a container carrying suithome tags, else nil. Cheap prefilter on the raw Tags string; the
+-- tag list is only split for containers that carry a home tag.
+local function tagged_entry(container)
+    local tags = ownership().try(function() return container.Tags end)
+    if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true) then
+        local tokens = home_tokens(container)
+        if #tokens > 0 then return { container = container, tokens = tokens } end
     end
-    local tagged = {}
-    for _, container in ipairs(locker_candidates()) do
-        -- Cheap prefilter on the raw Tags string; the tag list is only split for containers that carry a home tag.
-        local tags = ownership().try(function() return container.Tags end)
-        if type(tags) == "string" and string.find(string.lower(tags), HomeLocker.LOCKER_PREFIX, 1, true) then
-            local tokens = home_tokens(container)
-            if #tokens > 0 then tagged[#tagged + 1] = { container = container, tokens = tokens } end
-        end
-    end
+    return nil
+end
+
+-- The tagged containers that hold a home for a live suit, with those suits.
+local function join_homes(tagged, suits)
     local homes = {}
-    if #tagged > 0 then
-        local suits = live_home_suits()
-        for _, entry in ipairs(tagged) do
-            local owners = {}
-            for _, token in ipairs(entry.tokens) do
-                if suits[token] ~= nil then owners[#owners + 1] = suits[token] end
-            end
-            if #owners > 0 then homes[#homes + 1] = { container = entry.container, suits = owners } end
+    for _, entry in ipairs(tagged) do
+        local owners = {}
+        for _, token in ipairs(entry.tokens) do
+            if suits[token] ~= nil then owners[#owners + 1] = suits[token] end
         end
+        if #owners > 0 then homes[#homes + 1] = { container = entry.container, suits = owners } end
     end
-    reserve_cache = { at = now, homes = homes }
     return homes
 end
+
+-- Every container carrying a suithome tag of a live, assigned suit, with those suits, from the locker index; the suit
+-- index is read only when some container carries a suithome tag. In one call.
+local function build_reserved()
+    local tagged = {}
+    local candidates = locker_candidates()
+    for i = 1, candidates.n do
+        local entry = tagged_entry(candidates[i])
+        if entry ~= nil then tagged[#tagged + 1] = entry end
+    end
+    if #tagged == 0 then return {} end
+    local suits = {}
+    local list = suits_to_check()
+    for i = 1, list.n do add_live_home_suit(suits, list[i]) end
+    return join_homes(tagged, suits)
+end
+
+-- Seconds: a set this old is refreshed; with the think hook it is still served until RESERVE_MAX_SECONDS while the
+-- refresh runs, RESERVE_STEP containers or suits per step. The think hook keeps refreshing for RESERVE_IDLE_SECONDS
+-- after the last ask, then drops the set. A search that finds no set to serve waits for the refresh at most
+-- RESERVE_WAIT_SECONDS; then the set is built in its call.
+HomeLocker.RESERVE_MAX_SECONDS = 2
+HomeLocker.RESERVE_IDLE_SECONDS = 5
+HomeLocker.RESERVE_WAIT_SECONDS = 1
+HomeLocker.RESERVE_STEP = 1
+
+-- The reserved homes (see build_reserved). Vanilla calls FindSuitableContainer every frame while it searches, so the
+-- set is kept and refreshed in steps by the think hook (Ownership.background_tick) once it is RESERVE_CACHE_SECONDS
+-- old, and served meanwhile. With no set to serve (the first ask, after set_home, clear_homes, a reload, a round
+-- start or a quiet spell) or one older than RESERVE_MAX_SECONDS, a search (may_wait) gets nil while the think hook
+-- builds it, for at most RESERVE_WAIT_SECONDS; any other ask, a search waiting longer and every ask without the think
+-- hook build it in the call (without the think hook, also once it is RESERVE_CACHE_SECONDS old).
+local function reserved_homes(may_wait)
+    local now = HomeLocker.clock()
+    local own = ownership()
+    local cache = reserve_cache
+    reserve_asked = now
+    if cache ~= nil then
+        local age = now - cache.at
+        if age < HomeLocker.RESERVE_CACHE_SECONDS then return cache.homes end
+        if own.background and age < HomeLocker.RESERVE_MAX_SECONDS then
+            if reserve_job == nil then reserve_job = { at = now, phase = "lockers" } end
+            return cache.homes
+        end
+    end
+    if may_wait and own.background then
+        if reserve_wait == nil or now < reserve_wait then reserve_wait = now end
+        if now - reserve_wait < HomeLocker.RESERVE_WAIT_SECONDS then
+            if reserve_job == nil then reserve_job = { at = now, phase = "lockers" } end
+            return nil
+        end
+    end
+    reserve_job, reserve_wait = nil, nil
+    cache = { at = now, homes = build_reserved() }
+    reserve_cache = cache
+    own.stage_add("reservation sync build", HomeLocker.clock() - now)
+    return cache.homes
+end
+
+-- One step of the refresh: RESERVE_STEP containers of the locker index, then RESERVE_STEP suits of the suit index
+-- (only when a container carries a home tag), then the swap.
+local function reserve_step(job)
+    local list = job.list
+    if list == nil then
+        list = job.phase == "lockers" and locker_candidates() or suits_to_check()
+        job.list, job.cursor = list, 1
+        job.tagged = job.tagged or {}
+        job.suits = job.suits or {}
+    end
+    local last = math.min(job.cursor + HomeLocker.RESERVE_STEP - 1, list.n)
+    for i = job.cursor, last do
+        if job.phase == "lockers" then
+            local entry = tagged_entry(list[i])
+            if entry ~= nil then job.tagged[#job.tagged + 1] = entry end
+        else
+            add_live_home_suit(job.suits, list[i])
+        end
+    end
+    job.cursor = last + 1
+    if job.cursor <= list.n then return end
+    job.list = nil
+    if job.phase == "lockers" and #job.tagged > 0 then
+        job.phase = "suits"
+        return
+    end
+    reserve_cache = { at = job.at, homes = job.phase == "suits" and join_homes(job.tagged, job.suits) or {} }
+    reserve_job, reserve_wait = nil, nil
+end
+
+-- The think hook's share for the reserved homes: starts a refresh when the set is old or a search waits for one and
+-- it was asked for lately, and runs its steps until `deadline` (Ownership.clock; at least one step). Returns the last
+-- clock read, or nil.
+local function reserve_tick(deadline)
+    if HomeLocker.disabled or HomeLocker.reserve_off then
+        reset_reserved()
+        return nil
+    end
+    if reserve_job == nil then
+        local now = HomeLocker.clock()
+        if reserve_asked == nil or now < reserve_asked or now - reserve_asked >= HomeLocker.RESERVE_IDLE_SECONDS
+            or (reserve_cache == nil and reserve_wait == nil) then
+            reset_reserved()
+            return nil
+        end
+        if reserve_cache ~= nil and now - reserve_cache.at < HomeLocker.RESERVE_CACHE_SECONDS then return nil end
+        reserve_job = { at = now, phase = "lockers" }
+    end
+    local own = ownership()
+    local t0 = own.clock()
+    local t
+    repeat
+        reserve_step(reserve_job)
+        t = own.clock()
+    until reserve_job == nil or t >= deadline
+    own.stage_add("reservation step", t - t0)
+    return t
+end
+
+-- The reserved homes: { container, suits } for each home held for a live, assigned suit; built in the call when there
+-- is none to serve (before_find waits for the think hook instead).
+function HomeLocker.reserved_homes()
+    return reserved_homes(false)
+end
+
+-- waiting: a search waits for the set, so background_tick gives it a step first, every frame.
+local RESERVE_WORKER = {
+    busy = function() return reserve_job ~= nil or reserve_asked ~= nil end,
+    waiting = function() return reserve_wait ~= nil end,
+    run = reserve_tick,
+    stop = function() reserve_job, reserve_wait = nil, nil end,
+}
 
 -- Empty slots in a container. When the capacity can't be read it counts as one slot, so the container is held.
 local function free_slots(container)
@@ -451,10 +598,11 @@ end
 
 -- The containers reserved against `item`. A home holds one slot for each of its live, assigned suits that is aboard
 -- and out of it right now (`item` itself aside); it is reserved when taking `item` would eat into those slots. So a
--- five-suit locker that is one suit's home still takes spares in its other slots. Read fresh on every call.
-local function reserved_against(item)
+-- five-suit locker that is one suit's home still takes spares in its other slots. Read fresh on every call, from
+-- `homes` (see reserved_homes).
+local function reserved_against(item, homes)
     local out = {}
-    for _, home in ipairs(reserved_homes()) do
+    for _, home in ipairs(homes) do
         local away = 0
         for _, suit in ipairs(home.suits) do
             if not same_item(suit, item) and not same_item(suit.Container, home.container) then away = away + 1 end
@@ -549,25 +697,39 @@ local function heap_pop(job)
     return top
 end
 
+-- Item.ContainerItems for a scan, read once: the table MoonSharp copies it into (a new one on every read, so nobody
+-- else holds it) as it is, any other shape read into one.
+local function scan_containers()
+    if _G.Item == nil then return {} end
+    local list = _G.Item.ContainerItems
+    if type(list) == "table" then return list end
+    return each(list)
+end
+
+local SCAN_STAGES = { list = "scan list", filter = "scan filter", path = "scan path" }
+
 -- One step of a job; its phase becomes "done" with job.winner set (nil: no container) when it has an answer.
 local function scan_step(job, AS)
+    local stage = SCAN_STAGES[job.phase]
+    local t0 = HomeLocker.clock()
     if job.phase == "list" then
-        job.containers = container_items() -- read once: the game hands back a one-shot iterator
+        job.containers = scan_containers()
+        job.count = #job.containers
         job.cursor = 1
         job.phase = "filter"
     elseif job.phase == "filter" then
         local containers = job.containers
-        local last = math.min(job.cursor + HomeLocker.SCAN_CHUNK - 1, #containers)
+        local last = math.min(job.cursor + HomeLocker.SCAN_CHUNK - 1, job.count)
         for index = job.cursor, last do
             local container = containers[index]
-            if container.Removed ~= true and not contains_item(job.reserved, container) then
+            if container ~= nil and container.Removed ~= true and not contains_item(job.reserved, container) then
                 local factor = passes_find_item(container, job.item, job.bot, job.ignored)
                 local score = factor and priority_score(container, job.item, job.bot) * factor or 0
                 if score > 0 then heap_push(job, { container = container, score = score, index = index }) end
             end
         end
         job.cursor = last + 1
-        if job.cursor > #containers then
+        if job.cursor > job.count then
             job.containers = nil
             job.phase = "path"
         end
@@ -580,6 +742,7 @@ local function scan_step(job, AS)
             job.phase = "done"
         end
     end
+    if stage ~= nil then ownership().stage_add(stage, HomeLocker.clock() - t0) end
 end
 
 -- Runs steps of `job` until it has an answer or `budget` seconds have passed since `start`; with at_least_one, one
@@ -676,9 +839,10 @@ end
 -- home). Otherwise vanilla is skipped and this bot's scan for this item runs within the frame budget (see
 -- SCAN_BUDGET_SECONDS); the think hook carries it on. Until it has an answer the call returns false, vanilla's own
 -- "still searching", with the out slot left null. Then, once: the best other container, or none (true with the out
--- slot left null, so the unequip paths drop the item and cleanup abandons it), and the job is dropped. Writes only
--- suitableContainer and the return value, never itemIndex or ignoredItems. Every write comes last, so a throw writes
--- nothing.
+-- slot left null, so the unequip paths drop the item and cleanup abandons it), and the job is dropped. The same
+-- "still searching" comes while the think hook builds the reserved homes (see reserved_homes), an open scan job
+-- kept. Writes only suitableContainer and the return value, never itemIndex or ignoredItems. Every write comes last,
+-- so a throw writes nothing.
 function HomeLocker.before_find(ptable, AS)
     if not enabled(AS) then
         scan = nil
@@ -691,7 +855,15 @@ function HomeLocker.before_find(ptable, AS)
         and HomeLocker.get_token(item) ~= nil then
         return
     end
-    local reserved = reserved_against(item)
+    local homes = reserved_homes(true)
+    if homes == nil then
+        local waiting = find_job(character, item)
+        if waiting ~= nil then waiting.asked = HomeLocker.clock() end
+        ptable.ReturnValue = false
+        ptable.PreventExecution = true
+        return
+    end
+    local reserved = reserved_against(item, homes)
     local wanted = false
     for _, container in ipairs(reserved) do
         local inventory = container.OwnInventory
@@ -718,7 +890,9 @@ function HomeLocker.before_find(ptable, AS)
     end
     job.asked = start
     local found, best = settle(job, AS, start, HomeLocker.SCAN_BUDGET_SECONDS - scan.spent, ignored, reserved)
-    scan.spent = scan.spent + (HomeLocker.clock() - start)
+    local spent = HomeLocker.clock() - start
+    scan.spent = scan.spent + spent
+    ownership().stage_add("settle", spent)
     if not found then
         ptable.ReturnValue = false
         ptable.PreventExecution = true
@@ -879,14 +1053,15 @@ function HomeLocker.stow_worn_suit(suit, sub)
     return nil
 end
 
--- `assignedsuits perf`: how long the mod's whole-sub scans take here, in milliseconds per run (HomeLocker.clock is
--- wall time in the game). Each scan runs once to warm up and then `runs` times; the survey and the reservation rebuild
--- run with the suit and locker indexes warm. Changes nothing but those caches, which it leaves freshly built (the
--- reserved-home cache is rebuilt on its next use anyway).
+-- `assignedsuits perf`: first the stage timers since round start (Ownership.stage_lines), then how long the mod's
+-- whole-sub scans take here, in milliseconds per run (HomeLocker.clock is wall time in the game). Each scan runs once
+-- to warm up and then `runs` times; the survey and the reservation rebuild run with the suit and locker indexes warm.
+-- Its own runs are not counted in the stage timers. Changes nothing but those caches, which it leaves freshly built
+-- (the reserved homes are dropped and rebuilt on their next use).
 function HomeLocker.perf(runs)
     runs = runs or 5
     local own = ownership()
-    local lines = {}
+    local lines = own.stage_lines()
     local function count(list)
         local ok, n = pcall(function() return #each(list) end)
         return ok and n or "?"
@@ -901,45 +1076,53 @@ function HomeLocker.perf(runs)
         for _ = 1, runs do fn() end
         lines[#lines + 1] = string.format("%s: %.1f ms", label, (HomeLocker.clock() - start) * 1000 / runs)
     end
-    local lockers, suits = {}, {}
-    pcall(function() lockers, suits = survey() end)
-    lines[#lines + 1] = "Items: " .. tostring(_G.Item ~= nil and count(_G.Item.ItemList) or "?")
-        .. ", containers: " .. tostring(_G.Item ~= nil and count(_G.Item.ContainerItems) or "?")
-        .. ", diving suits: " .. #suits .. ", suit lockers listed: " .. #lockers .. ". Average of " .. runs .. " runs."
-    time("Suit list (reads every item)", function()
-        own.invalidate_suit_index()
-        own.suit_index()
-    end)
-    time("Suit list, cached", function() own.suit_index() end)
-    time("Locker list (reads every container)", function()
-        locker_index = nil
-        locker_candidates()
-    end)
-    time("Locker list, cached", function() locker_candidates() end)
-    time("Locker and suit survey (each tidy, each homes report, each indoor suit put away)", function() survey() end)
-    time("Home reservation rebuild (at most once a second while bots put things away)", function()
-        reserve_cache = nil
-        reserved_homes()
-    end)
-    local claimed = nil
-    for _, suit in ipairs(suits) do
-        if suit.claim and claimed == nil then claimed = suit.item end
-    end
-    if claimed ~= nil then
-        time("Home lookup for an assigned suit (each container search by a bot holding one)", function()
-            HomeLocker.find_home(claimed)
+    local paused = own.stages_paused
+    own.stages_paused = true
+    local ok, err = pcall(function()
+        local listed, suits = {}, {}
+        pcall(function() listed, suits = survey() end)
+        lines[#lines + 1] = "Items: " .. tostring(_G.Item ~= nil and count(_G.Item.ItemList) or "?")
+            .. ", containers: " .. tostring(_G.Item ~= nil and count(_G.Item.ContainerItems) or "?")
+            .. ", diving suits: " .. #suits .. ", suit lockers listed: " .. #listed .. ". Average of " .. runs
+            .. " runs."
+        time("Suit list (reads every item)", function()
+            own.invalidate_suit_index()
+            own.suit_index()
         end)
-    else
-        lines[#lines + 1] = "Home lookup for an assigned suit: no assigned suit with a home."
-    end
-    local function way(mode)
-        if mode == nil then return "unknown" end
-        return mode == "Count" and "Count" or "by enumeration"
-    end
-    lines[#lines + 1] = "Item count read: " .. way(own.suit_count_mode()) .. ", container count read: "
-        .. way(locker_count_state.mode) .. "."
-    lines[#lines + 1] = "After an F8 dismiss the automatic tidy runs the survey every " .. HomeLocker.AUTO_TIDY_INTERVAL
-        .. " seconds for " .. HomeLocker.AUTO_TIDY_WINDOW .. " seconds."
+        time("Suit list, cached", function() own.suit_index() end)
+        time("Locker list (reads every container)", function()
+            own.index_drop(locker_ix)
+            locker_candidates()
+        end)
+        time("Locker list, cached", function() locker_candidates() end)
+        time("Locker and suit survey (each tidy, each homes report, each indoor suit put away)", function()
+            survey()
+        end)
+        time("Home reservation rebuild (when bots start putting things away)", function()
+            drop_reserved()
+            reserved_homes(false)
+        end)
+        drop_reserved()
+        local claimed = nil
+        for _, suit in ipairs(suits) do
+            if suit.claim and claimed == nil then claimed = suit.item end
+        end
+        if claimed ~= nil then
+            time("Home lookup for an assigned suit (each container search by a bot holding one)", function()
+                HomeLocker.find_home(claimed)
+            end)
+        else
+            lines[#lines + 1] = "Home lookup for an assigned suit: no assigned suit with a home."
+        end
+        lines[#lines + 1] = "New items: "
+            .. (own.created_items_tracked and "added as they are made"
+                or ("found by reading the lists at most once every " .. own.ENUMERATION_CHECK_SECONDS .. " s"))
+            .. "; background upkeep: " .. (own.background and "on" or "off") .. "."
+        lines[#lines + 1] = "After an F8 dismiss the automatic tidy runs the survey every "
+            .. HomeLocker.AUTO_TIDY_INTERVAL .. " seconds for " .. HomeLocker.AUTO_TIDY_WINDOW .. " seconds."
+    end)
+    own.stages_paused = paused
+    if not ok then error(err, 0) end
     return lines
 end
 
@@ -1225,8 +1408,7 @@ function HomeLocker.clear_homes()
         end
         if removed then cleared = cleared + 1 end
     end
-    reserve_cache = nil
-    locker_index = nil
+    HomeLocker.invalidate_locker_index()
     scan = nil
     HomeLocker.cancel_tidy()
     return cleared
@@ -1260,9 +1442,10 @@ function HomeLocker.install(AS, authoritative)
     HomeLocker.path_broken = false
     HomeLocker.reserve_off = false
     HomeLocker.auto_tidy_broken = false
-    reserve_cache = nil
-    locker_index = nil
+    HomeLocker.invalidate_locker_index()
     scan = nil
+    AS.Ownership.register_index(2, locker_ix)
+    AS.Ownership.register_worker(1, RESERVE_WORKER)
     if not authoritative then return end
     local patches = AS.patches
 
