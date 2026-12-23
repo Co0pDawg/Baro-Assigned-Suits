@@ -3,9 +3,10 @@
 Assigned Suits is a small Lua mod (Lua For Barotrauma, default sandbox, no C#) that gives each diving suit an owner
 and, optionally, a home locker. You are welcome to take any of it into KAIO. The code is MIT.
 
-- Repo: https://github.com/Co0pDawg/Baro-Assigned-Suits (branch `Cooper.Davis/assigned-suits`, draft PR #1)
+- Repo: https://github.com/Co0pDawg/Baro-Assigned-Suits (`main`), Workshop 3855798324
 - Mod folder: `AssignedSuits/`, Lua under `AssignedSuits/Lua/`
-- Tested against KAIO 3.5.7 on Barotrauma 1.15.38.1
+- Played next to KAIO 3.5.7 on Barotrauma 1.15.38.1. The section on 3.5.13 comes from reading the Workshop build, not
+  from an in-game test.
 
 Assigned Suits stays a separate mod. The useful outcomes are either that KAIO does the same thing natively, or that
 the two mods cooperate through the tags below.
@@ -72,21 +73,37 @@ removes the suit during an active order and picks the locker in its own code, so
 container search can influence where the suit goes. We did not find a conflict in the patches themselves; KAIO's
 `FindSuitableContainer` prefixes pass suits through, and both mods' patches coexist.
 
+## Where KAIO 3.5.13 chooses a suit or a locker itself
+
+We read the current build only to find where the two mods meet. None of KAIO's code is copied here or in our mod.
+KAIO does not read our tags today, and in these places it does not go through the game search we hook:
+
+| Where | What happens now | What a player with assigned suits sees |
+|---|---|---|
+| Flood and pressure fetch (`PressureSuitRescue.lua`) | The nearest free suit becomes the fetch target and the search is marked finished | A bot takes a crewmate's suit because it is closer than its own |
+| Ore Run (`SuitFor` in `KAIOOreRunPlan.cs`) | The lowest-rated suit that holds the depth, then the nearest | A diver takes a crewmate's suit when its own would also hold the depth |
+| Suit put-away (`EquipItems.lua`, `KAIOSuitDrop.cs`) | A suit locker with room, starting with the bot's own room | The suit lands in a locker that is not its home |
+
+The put-away in `EquipItems.lua` depends on "Take diving gear off when safe". The one in `KAIOSuitDrop.cs` is for a bot
+low on air with no spare tank.
+
 ## What would make the two fit together
 
-In order of value to players who run both:
+In order of value to players who run both. None of it needs Assigned Suits to be installed: a suit without our tags
+counts as unassigned, so nothing changes for everyone else.
 
-1. **Prefer the home when KAIO stows a suit.** When KAIO picks a locker for a suit, check the suit for
-   `suithomeid:<token>` and prefer the container carrying `suithome:<token>` when it is usable. About ten lines, no
-   dependency on Assigned Suits being installed.
-2. **Leave reserved homes free.** When stowing a suit with no home, or any other item, skip a container that carries
-   a `suithome:` tag whose suit is out of it but still aboard (`Ownership.away_reason` returns nil). (We keep one
-   slot per such suit in a multi-slot locker; a suit left at a station holds none. The rule is in `in_the_way` and
-   the reservation code in `homelocker.lua`.)
-3. **Respect the giver-less Prepare order.** Treat a `prepareforexpedition` order with no order giver as "keep the
+1. **Rank by owner before distance.** In the flood and pressure fetch and in Ore Run, keep your own checks (free,
+   reachable, holds the depth), then prefer the bot's own suit, then an unassigned one, then another crew member's.
+   Your current order breaks ties. The owner is in the suit's `suitowner:<name>` tag; `Ownership.parse_tag` in
+   `ownership.lua` decodes it.
+2. **Prefer the home when stowing a suit.** Check the suit for `suithomeid:<token>` and try the container carrying
+   `suithome:<token>` first when it is usable.
+3. **Leave reserved homes free.** When stowing any other suit, skip a container that carries a `suithome:` tag whose
+   suit is out of it but still aboard (`Ownership.away_reason` returns nil). (We keep one slot per such suit in a
+   multi-slot locker; a suit left at a station holds none. The rule is in `in_the_way` and the reservation code in
+   `homelocker.lua`.)
+4. **Respect the giver-less Prepare order.** Treat a `prepareforexpedition` order with no order giver as "keep the
    suit on", so "Take diving gear off when safe" does not undo an F8 suit-up.
-4. **Prefer the owner's suit when KAIO picks one.** If KAIO chooses suits outside `AIObjectiveGetItem`, read
-   `suitowner:` and apply own, then unassigned, then others.
 
 If you would rather take the whole feature into KAIO, the parts are independent: `ownership.lua` (tags and suit
 classification, pure Lua), `ai.lua` (tiers), `suitup.lua` (F8), `homelocker.lua` (homes, reservation, tidy),
