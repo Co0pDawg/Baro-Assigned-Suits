@@ -6793,7 +6793,7 @@ test("perf: stage timers since round start, worst first and printed first, at tw
         "  synchronous suit build: worst 1.00 ms, 1 call, 1.0 ms in all",
         "  Not run: suit list copy, suit list chunk, locker list copy, locker list chunk, suit queue drain, "
             .. "locker queue drain, reservation sync build, "
-            .. "reservation step, scan list, scan filter.",
+            .. "reservation step, scan list, scan filter, pressure suit facts, pressure scan.",
     })
     Commands.console({ "perf" }, w.AS)
     assert_list(Ownership.stage_lines(), lines, "perf's own rebuilds and timings are not counted")
@@ -7913,8 +7913,10 @@ end)
 
 test("pressure gate: safe-at-depth rule silences gate when any candidate fails pressure check", function()
     local w = make_pressure_world()
-    -- Own comes first in ItemList and IS suitable; other comes last and is UNSUITABLE.
+    -- Own comes first in ItemList and IS suitable; other comes last and is UNSUITABLE (distinct prefab so the
+    -- per-scan (prefab, rating) dedupe checks it independently).
     -- The scan must not early-exit on own: any unsuitable candidate silences the gate for every suit.
+    w.suits.other.Prefab.Identifier = "shallowsuit"
     w.set_rule(function(item) return item ~= w.suits.other end)
     assert_nil(w.call_gate(w.suits.free), "unassigned suit not demoted when another candidate is unsafe")
     assert_nil(w.call_gate(w.suits.other), "other suit not demoted while depth-silenced (cached)")
@@ -7995,6 +7997,8 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
         for k, v in pairs(sopts.sub_fields or {}) do w.sub2[k] = v end
         local own = w.make_pg_suit("Own", BOT_NAME)
         local free = w.make_pg_suit("Free", nil)
+        -- A prefab of its own, or the (prefab, rating) dedupe would skip its check after Own's.
+        sopts.identifier = sopts.identifier or "outsidesuit"
         local outside = w.make_pg_suit(sopts.name or "Outside", nil, sopts)
         if sopts.no_sub then outside.Submarine = nil end
         w.set_rule(function(item) return item ~= outside end)
@@ -8027,7 +8031,9 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
         if c.no_enum then _G.CharacterTeamType = nil end
         local own = w.make_pg_suit("Own", BOT_NAME)
         local free = w.make_pg_suit("Free", nil)
-        local on_drone = w.make_pg_suit("Drone Suit", nil, { sub_set = true, sub = drone })
+        local on_drone = w.make_pg_suit("Drone Suit", nil, {
+            sub_set = true, sub = drone, identifier = "dronesuit",
+        })
         _G.Item.ItemList = { own, free, on_drone }
         Ownership.invalidate_suit_index()
         assert_false(w.call_gate(free), c.label .. ": a safe drone suit leaves the gate on")
@@ -8065,7 +8071,9 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
     wshuttle.bot.Submarine = wshuttle.sub2
     local own_on_main = wshuttle.make_pg_suit("Own Main", BOT_NAME, { sub_set = true, sub = wshuttle.sub1 })
     local free_on_shuttle = wshuttle.make_pg_suit("Free Shuttle", nil, { sub_set = true, sub = wshuttle.sub2 })
-    local unsafe_on_wreck = wshuttle.make_pg_suit("Wreck Suit", nil, { sub_set = true, sub = sub3 })
+    local unsafe_on_wreck = wshuttle.make_pg_suit("Wreck Suit", nil, {
+        sub_set = true, sub = sub3, identifier = "wrecksuit",
+    })
     wshuttle.set_rule(function(item) return item ~= unsafe_on_wreck end)
     _G.Item.ItemList = { own_on_main, free_on_shuttle, unsafe_on_wreck }
     Ownership.invalidate_suit_index()
@@ -8079,7 +8087,9 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
     wown.bot.Submarine = wown.sub2
     local own_main2 = wown.make_pg_suit("Own Main", BOT_NAME, { sub_set = true, sub = wown.sub1 })
     local free_main2 = wown.make_pg_suit("Free Main", nil, { sub_set = true, sub = wown.sub1 })
-    local unsafe_here = wown.make_pg_suit("Unsafe Here", nil, { sub_set = true, sub = wown.sub2 })
+    local unsafe_here = wown.make_pg_suit("Unsafe Here", nil, {
+        sub_set = true, sub = wown.sub2, identifier = "shallowsuit",
+    })
     wown.set_rule(function(item) return item ~= unsafe_here end)
     _G.Item.ItemList = { own_main2, free_main2, unsafe_here }
     Ownership.invalidate_suit_index()
@@ -8132,6 +8142,36 @@ test("pressure gate: cache hits inside 1s, rescans after 1s, clear_state and rou
     assert_false(w.call_gate(w.suits.free), "still cached before roundEnd")
     hook_by_id(w.hook, "AssignedSuits.AIRoundEnd")()
     assert_nil(w.call_gate(w.suits.free), "roundEnd dropped cache")
+
+    -- A clock that went backwards drops the cache instead of keeping it until the old time comes round again.
+    _G.Item.ItemList = { w.suits.own, w.suits.free }
+    Ownership.invalidate_suit_index()
+    w.set_now(50)
+    assert_false(w.call_gate(w.suits.free), "rescans when the clock is behind the cache")
+end)
+
+test("pressure gate: suit facts built after roundEnd are dropped at roundStart", function()
+    local w = make_pressure_world()
+    local root_calls = 0
+    local orig_root = w.suits.own.GetRootInventoryOwner
+    w.suits.own.GetRootInventoryOwner = function()
+        root_calls = root_calls + 1
+        return orig_root()
+    end
+    local tag = identifier("deepdiving")
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_eq(root_calls, 1)
+    for _, add in ipairs(w.hook.adds) do
+        if add.event == "roundEnd" then add.fn() end
+    end
+    -- Bots still ask while the end-of-round camera shot runs.
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_eq(root_calls, 2, "roundEnd dropped the facts and the ask built them again")
+    for _, add in ipairs(w.hook.adds) do
+        if add.event == "roundStart" then add.fn() end
+    end
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_eq(root_calls, 3, "roundStart dropped the facts built after roundEnd")
 end)
 
 test("pressure gate: FindTargetItem and TakeItem brackets silence gate, Before sets flag when AI.disabled", function()
@@ -8223,6 +8263,7 @@ test("pressure gate: counters, status segment and clear_state reset of counters 
 
     -- Depth-silenced ask after cache expiry.
     w.set_now(102)
+    w.suits.other.Prefab.Identifier = "shallowsuit"
     w.set_rule(function(item) return item ~= w.suits.other end)
     assert_nil(w.call_gate(w.suits.free))
     assert_eq(AI.gate_stats.asked, 3)
@@ -8430,8 +8471,11 @@ test("pressure gate: assignedsuits perf timing lines, error branches and turned-
         "worn suit line")
     assert_true(find_match("^Pressure gate, locker suit %(warm cache, 200 calls%): [%d.]+ us$") ~= nil,
         "locker suit line")
-    local cold_pat = "^Pressure gate, cold best%-tier scan %(at most once a second per bot, 5 calls%): [%d.]+ us$"
+    local cold_pat = "^Pressure gate, cold best%-tier scan %(builds the shared suit facts, at most once a second for "
+        .. "all bots, 5 calls%): [%d.]+ us$"
     assert_true(find_match(cold_pat) ~= nil, "cold scan line")
+    local warm_pat = "^Pressure gate, best%-tier scan %(shared suit facts warm, 5 calls%): [%d.]+ us$"
+    assert_true(find_match(warm_pat) ~= nil, "warm-facts scan line")
     assert_eq(AI.gate_stats.asked, 0, "perf leaves live gate_stats untouched")
     assert_true(has_line(Commands.help_lines(),
         "  perf - time the mod's scans and the pressure gate (ms and us, for stutter reports)"), "perf help text")
@@ -8670,7 +8714,10 @@ test("pressure gate: non-tier items never set best tier; those in the safety set
         local w1 = make_pressure_world({ suits = {}, world_items = {} })
         local own1 = w1.make_pg_suit("Own", BOT_NAME)
         local free1 = w1.make_pg_suit("Free", nil)
-        local extra1 = w1.make_pg_suit(c.sopts.name or "Extra", nil, c.sopts)
+        local sopts_a = {}
+        for k, v in pairs(c.sopts) do sopts_a[k] = v end
+        if sopts_a.identifier == nil then sopts_a.identifier = "safety_extra" end
+        local extra1 = w1.make_pg_suit(sopts_a.name or "Extra", nil, sopts_a)
         if c.not_suit then assert_false(Ownership.is_diving_suit(extra1), c.label) end
         w1.set_rule(function(item) return item ~= extra1 end)
         _G.Item.ItemList = { own1, free1, extra1 }
@@ -8740,6 +8787,661 @@ test("deepdiving_index: an item whose HasTag raises is listed, so the pressure g
     end
     assert_true(seen, "an item whose HasTag raises is in deepdiving_index")
     assert_nil(w.call_gate(free), "the gate does not demote while such an item is aboard")
+    assert_true(AI.pressure_gate_disabled, "an error in the suit facts build turns the gate off")
+    assert_false(AI.disabled, "and only the gate")
+end)
+
+test("pressure gate: shared suit facts read once across five bots in one second, rebuilt after 1s", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local drone_team_reads = 0
+    local drone = setmetatable({ ID = 9, Name = "Drone", Info = { IsOutpost = false } }, {
+        __index = function(_, key)
+            if key == "TeamID" then
+                drone_team_reads = drone_team_reads + 1
+                return "Team1"
+            end
+            return nil
+        end,
+    })
+    local suits = {
+        w.make_pg_suit("Own", BOT_NAME),
+        w.make_pg_suit("Free", nil),
+        w.make_pg_suit("Other", OTHER_NAME),
+        w.make_pg_suit("Extra", OTHER_NAME),
+        w.make_pg_suit("Drone 1", nil, { sub_set = true, sub = drone }),
+        w.make_pg_suit("Drone 2", nil, { sub_set = true, sub = drone }),
+        w.make_pg_suit("Drone 3", nil, { sub_set = true, sub = drone }),
+    }
+    _G.Item.ItemList = suits
+    Ownership.invalidate_suit_index()
+    -- Warm deepdiving_index before counting per-suit reads inside best_pressure_tier.
+    Ownership.deepdiving_index()
+
+    local has_tag_calls, root_calls = 0, 0
+    for _, suit in ipairs(suits) do
+        local orig_has_tag = suit.HasTag
+        suit.HasTag = function(t)
+            has_tag_calls = has_tag_calls + 1
+            return orig_has_tag(t)
+        end
+        local orig_root = suit.GetRootInventoryOwner
+        suit.GetRootInventoryOwner = function()
+            root_calls = root_calls + 1
+            return orig_root()
+        end
+    end
+
+    local bots = {
+        w.bot,
+        w.make_pg_char({ name = "Bot Two", id = 3002 }),
+        w.make_pg_char({ name = "Bot Three", id = 3003 }),
+        w.make_pg_char({ name = "Bot Four", id = 3004 }),
+        w.make_pg_char({ name = "Bot Five", id = 3005 }),
+    }
+    local tag = identifier("deepdiving")
+    for i, bot in ipairs(bots) do
+        w.set_now(100 + (i - 1) * 0.1)
+        local tier = AI.best_pressure_tier(bot, tag, Ownership)
+        assert_eq(tier, i == 1 and "own" or "unassigned", "bot " .. i .. " tier")
+    end
+    assert_eq(has_tag_calls, #suits, "five bots in one second read HasTag once per suit, not 5x")
+    assert_eq(root_calls, #suits, "five bots in one second read GetRootInventoryOwner once per suit, not 5x")
+    assert_eq(drone_team_reads, #bots, "in_safety_sub checks drone TeamID once per bot scan, not once per suit")
+
+    -- At +1.0s the shared facts expire and are rebuilt once for the next window.
+    w.set_now(101.0)
+    assert_eq(AI.best_pressure_tier(bots[1], tag, Ownership), "own")
+    assert_eq(has_tag_calls, #suits * 2, "facts rebuilt after 1s")
+    assert_eq(root_calls, #suits * 2, "root owner re-read after 1s")
+
+    w.set_now(101.1)
+    assert_eq(AI.best_pressure_tier(bots[2], tag, Ownership), "unassigned")
+    assert_eq(has_tag_calls, #suits * 2, "second bot in new window reuses rebuilt facts")
+    assert_eq(root_calls, #suits * 2)
+end)
+
+test("pressure gate: pressure check deduped per (prefab, rating) in a scan, nil key always checked", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local list = {}
+    local specs = {
+        { id = "divingsuit", rating = 4000 },
+        { id = "divingsuit", rating = 5000 },
+        { id = "abyssdivingsuit", rating = 6650 },
+    }
+    for _, sp in ipairs(specs) do
+        for i = 1, 4 do
+            local owner = (sp.id == "divingsuit" and sp.rating == 4000 and i == 1) and BOT_NAME or nil
+            list[#list + 1] = w.make_pg_suit(sp.id .. "_" .. sp.rating .. "_" .. i, owner, {
+                identifier = sp.id,
+                rating = sp.rating,
+            })
+        end
+    end
+    assert_eq(#list, 12)
+    _G.Item.ItemList = list
+    Ownership.invalidate_suit_index()
+
+    local checked = {}
+    w.set_rule(function(item)
+        local wearable = item.GetComponentString("Wearable")
+        local key = tostring(item.Prefab and item.Prefab.Identifier) .. ":" .. tostring(wearable.PressureProtection)
+        checked[key] = (checked[key] or 0) + 1
+        return true
+    end)
+
+    local tag = identifier("deepdiving")
+    local bot2 = w.make_pg_char({ name = "Bot Two", id = 3102 })
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(w.calls(), 3, "12 suits of 3 (prefab, rating) pairs call IsSuitablePressureProtection 3 times")
+    assert_eq(checked["divingsuit:4000"], 1, "divingsuit@4000 checked once")
+    assert_eq(checked["divingsuit:5000"], 1, "same prefab with different rating checked too")
+    assert_eq(checked["abyssdivingsuit:6650"], 1, "abyssdivingsuit@6650 checked once")
+
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned")
+    assert_eq(w.calls(), 6, "second bot scan also calls IsSuitablePressureProtection 3 times")
+
+    -- Two suits of the same prefab with different ratings: failing the second rating silences the gate.
+    AI.clear_pressure_cache()
+    w.set_rule(function(item)
+        local wearable = item.GetComponentString("Wearable")
+        return wearable.PressureProtection ~= 5000
+    end)
+    local tier_fail, reason_fail = AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_nil(tier_fail)
+    assert_eq(reason_fail, "depth", "failing second rating of same prefab silences gate")
+
+    -- Suits with a nil dedupe key (unreadable prefab identifier) are never deduped against each other.
+    local no_prefab_1 = w.make_pg_suit("No Prefab 1", nil, { rating = 4000 })
+    local no_prefab_2 = w.make_pg_suit("No Prefab 2", nil, { rating = 4000 })
+    no_prefab_1.Prefab = nil
+    no_prefab_2.Prefab = nil
+    list[#list + 1] = no_prefab_1
+    list[#list + 1] = no_prefab_2
+    _G.Item.ItemList = list
+    Ownership.invalidate_suit_index()
+    AI.clear_pressure_cache()
+    w.set_rule(function() return true end)
+    w.set_calls(0)
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(w.calls(), 5, "3 keyed combinations + 2 nil-key suits = 5 checks")
+end)
+
+test("pressure gate: table-driven parity with reference old best_pressure_tier", function()
+    local tier_rank = { own = 3, unassigned = 2, other = 1 }
+
+    local function ref_try_call(fn, ...)
+        local ok, a = pcall(fn, ...)
+        if ok then return a end
+        return nil
+    end
+
+    local function ref_in_char_inv(item)
+        if item == nil then return false end
+        local owner = item.GetRootInventoryOwner()
+        if owner == nil or owner == item then return false end
+        return LuaUserData.IsTargetType(owner, "Barotrauma.Character") == true
+    end
+
+    local function ref_disposable(item)
+        local id = ref_try_call(function() return item.Prefab and item.Prefab.Identifier end)
+        if id ~= nil then
+            local low = string.lower(tostring(id))
+            if string.find(low, "brokendivingsuit", 1, true) ~= nil
+                or string.find(low, "disposable", 1, true) ~= nil
+            then
+                return true
+            end
+        end
+        local prefab_name = ref_try_call(function() return item.Prefab and item.Prefab.Name end)
+        if prefab_name ~= nil and string.find(string.lower(tostring(prefab_name)), "disposable", 1, true) ~= nil then
+            return true
+        end
+        local name = ref_try_call(function() return item.Name end)
+        if name ~= nil and string.find(string.lower(tostring(name)), "disposable", 1, true) ~= nil then
+            return true
+        end
+        return false
+    end
+
+    local function ref_pressure_suitable(item, tag, character)
+        local target = AI.diving_gear_type or _G.AIObjectiveFindDivingGear
+        if target == nil or target.IsSuitablePressureProtection == nil then
+            error("AIObjectiveFindDivingGear.IsSuitablePressureProtection is unavailable")
+        end
+        AI._in_pressure_scan = true
+        local ok, suitable = pcall(target.IsSuitablePressureProtection, item, tag, character)
+        AI._in_pressure_scan = false
+        if not ok then error(suitable) end
+        return suitable == true
+    end
+
+    local function ref_read_depth(character)
+        local ok_lvl, loaded = pcall(function() return _G.Level ~= nil and _G.Level.Loaded or nil end)
+        if not ok_lvl then return nil end
+        if loaded == nil then return 0 end
+        local ok_d, d = pcall(function() return loaded.GetRealWorldDepth(character.WorldPosition.Y) end)
+        if not ok_d or type(d) ~= "number" or d ~= d then return nil end
+        return d
+    end
+
+    local function ref_read_rating(item)
+        local ok, rating = pcall(function()
+            if item.GetComponentString == nil then return nil end
+            local wearable = item.GetComponentString("Wearable")
+            if wearable == nil then return nil end
+            return wearable.PressureProtection
+        end)
+        if not ok or type(rating) ~= "number" or rating ~= rating then return nil end
+        return rating
+    end
+
+    local function ref_in_safety_sub(suit_sub, sub, main_sub)
+        if suit_sub == sub or suit_sub == main_sub then return true end
+        local ok, hit = pcall(function()
+            local team1 = _G.CharacterTeamType.Team1
+            if suit_sub.TeamID ~= team1 then return false end
+            local info = suit_sub.Info
+            return info == nil or info.IsOutpost ~= true
+        end)
+        return not ok or hit == true
+    end
+
+    local function old_best_pressure_tier(character, tag, ownership)
+        local best = nil
+        local best_rank = 0
+        local reason = "none"
+        local main_sub = _G.Submarine ~= nil and _G.Submarine.MainSub or nil
+        local sub = character.Submarine or main_sub
+        local bot_name = sub ~= nil and ownership.character_name(character) or nil
+        if bot_name ~= nil then
+            local depth_read = false
+            local depth = nil
+            for _, suit in ipairs(ownership.deepdiving_index()) do
+                local suit_sub = suit.Submarine
+                if suit.Removed ~= true
+                    and suit_sub ~= nil and ref_in_safety_sub(suit_sub, sub, main_sub)
+                    and suit.OrderedToBeIgnored ~= true
+                    and suit.HasTag("ignorebyai") ~= true
+                    and not ref_disposable(suit)
+                    and not ref_in_char_inv(suit)
+                then
+                    if not ref_pressure_suitable(suit, tag, character) then
+                        best = nil
+                        reason = "depth"
+                        break
+                    end
+                    if not depth_read then
+                        depth_read = true
+                        depth = ref_read_depth(character)
+                    end
+                    local rating = depth ~= nil and ref_read_rating(suit) or nil
+                    if depth == nil or rating == nil or rating < depth + 500 + AI.PRESSURE_HEADROOM then
+                        best = nil
+                        reason = "depth"
+                        break
+                    end
+                    if (suit_sub == sub or suit_sub == main_sub)
+                        and (tonumber(suit.ConditionPercentage) or 0) > 10
+                        and ownership.is_diving_suit(suit)
+                    then
+                        local tier = AI.classify_suit(suit, bot_name, ownership)
+                        local rank = tier_rank[tier] or 0
+                        if rank > best_rank then
+                            best = tier
+                            best_rank = rank
+                            reason = nil
+                        end
+                    end
+                end
+            end
+        end
+        return best, reason
+    end
+
+    local cases = {
+        {
+            label = "every suit fine",
+            expect_tier = "own",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Other", OTHER_NAME),
+                    w.make_pg_suit("Free", nil),
+                    w.make_pg_suit("Own", BOT_NAME),
+                }
+            end,
+        },
+        {
+            label = "one suit too weak listed last (headroom)",
+            depth = 3250,
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own Abyss", BOT_NAME, { identifier = "abyssdivingsuit", rating = 6650 }),
+                    w.make_pg_suit("Free Abyss", nil, { identifier = "abyssdivingsuit", rating = 6650 }),
+                    w.make_pg_suit("Weak Last", nil, { identifier = "divingsuit", rating = 3999 }),
+                }
+            end,
+        },
+        {
+            label = "one suit too weak listed last (game rule)",
+            expect_reason = "depth",
+            setup = function(w)
+                local weak = w.make_pg_suit("Weak Last", nil, { identifier = "shallowsuit", rating = 4000 })
+                w.set_rule(function(item) return item ~= weak end)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Free", nil),
+                    weak,
+                }
+            end,
+        },
+        {
+            label = "one suit with an unreadable rating",
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Unreadable", nil, { rating = false }),
+                }
+            end,
+        },
+        {
+            label = "a suit on a non-crew submarine (other team)",
+            expect_tier = "own",
+            setup = function(w)
+                local enemy = { ID = 8, Name = "Enemy", TeamID = "Team2" }
+                local weak_enemy = w.make_pg_suit("Enemy Weak", nil, {
+                    sub_set = true, sub = enemy, identifier = "shallowsuit", rating = 100,
+                })
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Free", nil),
+                    weak_enemy,
+                }
+            end,
+        },
+        {
+            label = "a suit on a non-crew submarine (crew outpost)",
+            expect_tier = "own",
+            setup = function(w)
+                local outpost = { ID = 9, Name = "Outpost", TeamID = "Team1", Info = { IsOutpost = true } }
+                local weak_outpost = w.make_pg_suit("Outpost Weak", nil, {
+                    sub_set = true, sub = outpost, identifier = "shallowsuit", rating = 100,
+                })
+                -- A key of its own, so only the remembered answer for the outpost keeps it out of the scan.
+                local weak_outpost_2 = w.make_pg_suit("Outpost Weak 2", nil, {
+                    sub_set = true, sub = outpost, identifier = "shallowsuit2", rating = 200,
+                })
+                return {
+                    w.make_pg_suit("Own", string.lower(BOT_NAME)), -- owner names match in any case
+                    weak_outpost,
+                    weak_outpost_2,
+                }
+            end,
+        },
+        {
+            label = "a held suit",
+            expect_tier = "unassigned",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Held Own", BOT_NAME, { root_owner = w.player, rating = 100 }),
+                    w.make_pg_suit("Free", nil),
+                }
+            end,
+        },
+        {
+            label = "an ignored suit (OrderedToBeIgnored and ignorebyai)",
+            expect_tier = "unassigned",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Ignored 1", BOT_NAME, { ordered_ignored = true, rating = 100 }),
+                    w.make_pg_suit("Ignored 2", BOT_NAME, { tags = SUIT_TAGS .. ",ignorebyai", rating = 100 }),
+                    w.make_pg_suit("Free", nil),
+                }
+            end,
+        },
+        {
+            label = "a disposable suit",
+            expect_tier = "unassigned",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Broken", BOT_NAME, { identifier = "BrokenDivingSuit", rating = 100 }),
+                    w.make_pg_suit("Disposable", BOT_NAME, { prefab_name = "Disposable Diving Suit", rating = 100 }),
+                    w.make_pg_suit("Free", nil),
+                }
+            end,
+        },
+        {
+            label = "an empty tier set (no suits)",
+            expect_reason = "none",
+            setup = function()
+                return {}
+            end,
+        },
+        {
+            label = "an empty tier set (10% condition safety-only suit)",
+            expect_reason = "none",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Low Cond", BOT_NAME, { cond = 10 }),
+                }
+            end,
+        },
+    }
+
+    local tag = identifier("deepdiving")
+    for _, c in ipairs(cases) do
+        reset_globals()
+        local w = make_pressure_world({ suits = {}, world_items = {}, depth = c.depth })
+        _G.Item.ItemList = c.setup(w)
+        Ownership.invalidate_suit_index()
+        local ref_tier, ref_reason = old_best_pressure_tier(w.bot, tag, Ownership)
+        AI.clear_pressure_cache()
+        local got_tier, got_reason = AI.best_pressure_tier(w.bot, tag, Ownership)
+        assert_eq(got_tier, ref_tier, c.label .. ": tier matches reference")
+        assert_eq(got_reason, ref_reason, c.label .. ": reason matches reference")
+        assert_eq(got_tier, c.expect_tier, c.label .. ": expected tier")
+        assert_eq(got_reason, c.expect_reason, c.label .. ": expected reason")
+    end
+end)
+
+test("pressure gate: bot cache drops when facts rebuild, and clear_pressure_cache forces both to rebuild", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local bot2 = w.make_pg_char({ name = "Bot Two", id = 3202 })
+    local own = w.make_pg_suit("Own", BOT_NAME)
+    local free = w.make_pg_suit("Free", nil)
+    _G.Item.ItemList = { own, free }
+    Ownership.invalidate_suit_index()
+    Ownership.deepdiving_index()
+
+    local has_tag_calls = 0
+    for _, suit in ipairs({ own, free }) do
+        local orig = suit.HasTag
+        suit.HasTag = function(t)
+            has_tag_calls = has_tag_calls + 1
+            return orig(t)
+        end
+    end
+
+    local tag = identifier("deepdiving")
+    -- t=100.0: bot1 builds facts; t=100.6: bot2 caches against those facts.
+    w.set_now(100.0)
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(has_tag_calls, 2)
+    w.set_now(100.6)
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned")
+    assert_eq(has_tag_calls, 2, "bot2 reuses bot1's facts")
+
+    -- Assign free to bot2; inside 1s bot2 still sees its cached answer.
+    Ownership.set_suit_owner(free, "Bot Two")
+    w.set_now(100.7)
+    local calls_before = w.calls()
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned")
+    assert_eq(w.calls(), calls_before, "bot2 hits cache at +0.1s")
+
+    -- t=101.0: bot1 triggers a facts rebuild. At t=101.1 bot2's own entry is only 0.5s old,
+    -- yet it was made from the old facts and must be dropped and rescanned.
+    w.set_now(101.0)
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(has_tag_calls, 4, "facts rebuilt at +1.0s")
+    w.set_now(101.1)
+    local calls_before_bot2 = w.calls()
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own", "bot2 cache dropped when facts rebuilt")
+    assert_true(w.calls() > calls_before_bot2, "bot2 rescanned against rebuilt facts")
+    assert_eq(has_tag_calls, 4, "bot2 reused the 101.0 facts")
+
+    -- Single-bot expiry through aged facts: bot2 cached at 101.1 against the 101.0 facts, then asks alone at 102.05,
+    -- when its own entry is 0.95s old but the facts are 1.05s old.
+    Ownership.clear_suit_owner(free)
+    w.set_now(102.05)
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned", "expired facts invalidate bot2 even <1s old")
+    assert_eq(has_tag_calls, 6, "facts rebuilt at 102.05")
+
+    -- clear_pressure_cache forces BOTH facts and bot cache to rebuild inside 1s.
+    Ownership.set_suit_owner(free, "Bot Two")
+    w.set_now(102.2)
+    local calls_before_clear = w.calls()
+    AI.clear_pressure_cache()
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own", "clear_pressure_cache drops bot cache")
+    assert_eq(has_tag_calls, 8, "clear_pressure_cache drops shared suit facts")
+    assert_true(w.calls() > calls_before_clear, "rescan ran after clear_pressure_cache")
+
+    -- Runtime error through the gate (disable_pressure_gate) drops shared suit facts too.
+    local broken = make_suit("Broken")
+    broken.GetRootInventoryOwner = function() error("gate boom") end
+    assert_nil(w.call_gate(broken))
+    assert_true(AI.pressure_gate_disabled)
+    AI.pressure_gate_disabled = false
+    w.set_now(102.3)
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own")
+    assert_eq(has_tag_calls, 10, "disable_pressure_gate dropped shared suit facts")
+end)
+
+test("pressure gate: five bots' scans over built facts read no tags or owner from any suit", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    -- MainSub holds only BOT_NAME's suit and the shuttle a free one: BOT_NAME gets own, a bot on the shuttle
+    -- unassigned, any other bot on MainSub other.
+    local suits = {
+        w.make_pg_suit("Own", BOT_NAME),
+        w.make_pg_suit("Free Shuttle", nil, { sub_set = true, sub = w.sub2 }),
+    }
+    _G.Item.ItemList = suits
+    Ownership.invalidate_suit_index()
+    Ownership.deepdiving_index()
+
+    local get_tags_reads, tags_reads, owner_reads = 0, 0, 0
+    for _, suit in ipairs(suits) do
+        local orig_get_tags = suit.GetTags
+        suit.GetTags = function()
+            get_tags_reads = get_tags_reads + 1
+            return orig_get_tags()
+        end
+        local tags = suit.Tags
+        suit.Tags = nil
+        setmetatable(suit, { __index = function(_, key)
+            if key ~= "Tags" then return nil end
+            tags_reads = tags_reads + 1
+            return tags
+        end })
+    end
+    local counting = setmetatable({
+        get_suit_owner = function(item)
+            owner_reads = owner_reads + 1
+            return Ownership.get_suit_owner(item)
+        end,
+    }, { __index = Ownership })
+
+    local tag = identifier("deepdiving")
+    local builder = w.make_pg_char({ name = "Bot Builder", id = 3400 })
+    assert_eq(AI.best_pressure_tier(builder, tag, counting), "other")
+    assert_eq(owner_reads, #suits, "the facts build reads each suit's owner once")
+    assert_true(get_tags_reads > 0 and tags_reads > 0, "the tag counters count")
+
+    get_tags_reads, tags_reads, owner_reads = 0, 0, 0
+    w.set_calls(0)
+    local bots = {
+        { char = w.bot, tier = "own" },
+        { char = w.make_pg_char({ name = "Bot Two", id = 3402, sub_set = true, sub = w.sub2 }), tier = "unassigned" },
+        { char = w.make_pg_char({ name = "Bot Three", id = 3403 }), tier = "other" },
+        { char = w.make_pg_char({ name = "Bot Four", id = 3404, sub_set = true, sub = w.sub2 }), tier = "unassigned" },
+        { char = w.make_pg_char({ name = "Bot Five", id = 3405 }), tier = "other" },
+    }
+    for i, b in ipairs(bots) do
+        w.set_now(100 + i * 0.1)
+        assert_eq(AI.best_pressure_tier(b.char, tag, counting), b.tier, "bot " .. i .. " tier")
+    end
+    assert_eq(w.calls(), #bots, "every bot ran a scan of its own (one pressure check each)")
+    assert_eq(get_tags_reads, 0, "GetTags reads")
+    assert_eq(tags_reads, 0, "Tags reads")
+    assert_eq(owner_reads, 0, "owner reads")
+end)
+
+test("pressure gate: a suit taken or reassigned after the facts are built is seen a second later", function()
+    local cases = {
+        {
+            label = "taken by another bot",
+            change = function(w, own)
+                own.GetRootInventoryOwner = function() return w.bot end
+            end,
+        },
+        {
+            label = "reassigned",
+            change = function(_, own) Ownership.set_suit_owner(own, OTHER_NAME) end,
+        },
+    }
+    local tag = identifier("deepdiving")
+    for _, c in ipairs(cases) do
+        reset_globals()
+        local w = make_pressure_world({ suits = {}, world_items = {} })
+        local bot2 = w.make_pg_char({ name = "Bot Two", id = 3502 })
+        local own = w.make_pg_suit("Own", "Bot Two")
+        _G.Item.ItemList = { own, w.make_pg_suit("Free", nil) }
+        Ownership.invalidate_suit_index()
+
+        w.set_now(100.0)
+        assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "unassigned", c.label .. ": builds the facts")
+        c.change(w, own)
+        w.set_now(100.5)
+        assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own", c.label .. ": first scan uses the built facts")
+        -- bot2's own answer is only 0.5s old here: the facts' age is what ends it.
+        w.set_now(101.0)
+        assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned", c.label .. ": seen after a second")
+    end
+end)
+
+test("pressure gate: stage timers record facts and scan separately, and perf does not add to them", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local bot2 = w.make_pg_char({ name = "Bot Two", id = 3302 })
+    local worn = w.make_pg_suit("Worn Suit", BOT_NAME, { root_owner = w.bot })
+    local locker_suit = w.make_pg_suit("Locker Suit", nil, { container = w.locker })
+    _G.Item.ItemList = { worn, locker_suit }
+    Ownership.invalidate_suit_index()
+    Ownership.deepdiving_index()
+    Ownership.reset_stages()
+
+    local now = 100.0
+    Ownership.clock = function() return now end
+    local facts_has_tag = 0
+    local orig_has_tag = locker_suit.HasTag
+    locker_suit.HasTag = function(t)
+        facts_has_tag = facts_has_tag + 1
+        now = now + 0.010 -- 10 ms facts build
+        return orig_has_tag(t)
+    end
+    w.set_rule(function()
+        now = now + 0.002 -- 2 ms bot scan
+        return true
+    end)
+
+    local tag = identifier("deepdiving")
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    local facts_stage = Ownership.stage("pressure suit facts")
+    local scan_stage = Ownership.stage("pressure scan")
+    assert_true(facts_stage ~= nil, "pressure suit facts recorded")
+    assert_true(scan_stage ~= nil, "pressure scan recorded")
+    assert_eq(facts_stage.count, 1)
+    assert_eq(scan_stage.count, 1)
+    assert_eq(string.format("%.2f", facts_stage.worst), "10.00", "facts stage timed its 10 ms build")
+    assert_eq(string.format("%.2f", scan_stage.worst), "2.00", "scan stage excludes the 10 ms facts build")
+
+    -- Second bot in the same second: facts not rebuilt, scan recorded a second time.
+    AI.best_pressure_tier(bot2, tag, Ownership)
+    assert_eq(Ownership.stage("pressure suit facts").count, 1, "facts not rebuilt for second bot")
+    assert_eq(Ownership.stage("pressure scan").count, 2, "second bot scan recorded")
+    assert_eq(string.format("%.1f", Ownership.stage("pressure scan").total), "4.0")
+
+    -- Warm bot cache hit records neither stage.
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_eq(Ownership.stage("pressure suit facts").count, 1)
+    assert_eq(Ownership.stage("pressure scan").count, 2)
+
+    local stage_snapshot = Ownership.stage_lines()
+    local joined = table.concat(stage_snapshot, "\n")
+    assert_contains(joined, "pressure suit facts: worst 10.00 ms, 1 call, 10.0 ms in all")
+    assert_contains(joined, "pressure scan: worst 2.00 ms, 2 calls, 4.0 ms in all")
+
+    -- assignedsuits perf (and direct perf_pressure_gate) must not add to stage timers, and the 4th line runs with
+    -- facts already built (HasTag not called during its 5 timed runs).
+    HomeLocker.authoritative = true
+    local ticks = 0
+    HomeLocker.clock = function()
+        ticks = ticks + 1
+        return ticks * 0.001
+    end
+    Commands.console({ "perf" }, w.AS)
+    assert_list(Ownership.stage_lines(), stage_snapshot, "assignedsuits perf does not add to stage timers")
+    assert_false(Ownership.stages_paused, "stages_paused restored after perf")
+
+    facts_has_tag = 0
+    local gate_lines = AI.perf_pressure_gate(w.AS, HomeLocker.clock, 5)
+    assert_list(Ownership.stage_lines(), stage_snapshot, "direct perf_pressure_gate does not add to stage timers")
+    assert_false(Ownership.stages_paused, "stages_paused restored after direct perf_pressure_gate")
+    assert_eq(#gate_lines, 4, "perf_pressure_gate returns 4 lines")
+    assert_true(string.match(gate_lines[4],
+        "^Pressure gate, best%-tier scan %(shared suit facts warm, 5 calls%): [%d.]+ us$") ~= nil,
+        "4th line format: " .. tostring(gate_lines[4]))
+    -- 1 (locker warmup) + 6 (cold warmup + 5 cold runs) + 1 (warm-facts warmup) = 8; NOT 13.
+    assert_eq(facts_has_tag, 8, "warm-facts timing runs reuse built facts instead of rebuilding")
 end)
 
 test("deepdiving_index: built in one pass with suit_index, includes non-suit deepdiving, shares cache", function()

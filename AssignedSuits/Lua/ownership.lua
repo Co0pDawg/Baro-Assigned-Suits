@@ -625,6 +625,7 @@ Ownership.STAGES = {
     "suit list copy", "suit list chunk", "locker list copy", "locker list chunk", "synchronous suit build",
     "synchronous locker build", "suit queue drain", "locker queue drain",
     "reservation sync build", "reservation step", "scan list", "scan filter", "scan path", "settle",
+    "pressure suit facts", "pressure scan",
 }
 -- Set while perf runs its own timings, which must not count.
 Ownership.stages_paused = false
