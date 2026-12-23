@@ -9088,6 +9088,14 @@ test("pressure gate: table-driven parity with reference old best_pressure_tier",
         return best, reason
     end
 
+    local function raise_on(suit, field)
+        suit[field] = nil
+        return setmetatable(suit, { __index = function(_, key)
+            if key == field then error(field .. " boom") end
+            return nil
+        end })
+    end
+
     local cases = {
         {
             label = "every suit fine",
@@ -9243,6 +9251,81 @@ test("pressure gate: table-driven parity with reference old best_pressure_tier",
                 }
             end,
         },
+        {
+            label = "ConditionPercentage raises on a crew drone's suit",
+            expect_tier = "own",
+            setup = function(w)
+                local drone = { ID = 10, Name = "Drone", TeamID = "Team1" }
+                return {
+                    raise_on(w.make_pg_suit("Drone", nil, { sub_set = true, sub = drone }), "ConditionPercentage"),
+                    w.make_pg_suit("Own", BOT_NAME),
+                }
+            end,
+        },
+        {
+            label = "ConditionPercentage raises on a main-sub suit that fails the pressure check",
+            expect_reason = "depth",
+            setup = function(w)
+                local weak = w.make_pg_suit("Weak", nil, { identifier = "shallowsuit" })
+                raise_on(weak, "ConditionPercentage")
+                w.set_rule(function(item) return item ~= weak end)
+                return { w.make_pg_suit("Own", BOT_NAME), weak }
+            end,
+        },
+        {
+            label = "ConditionPercentage raises on a main-sub suit that fails the headroom check",
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    raise_on(w.make_pg_suit("Weak", nil, { rating = 100 }), "ConditionPercentage"),
+                }
+            end,
+        },
+        {
+            label = "ConditionPercentage raises on a main-sub suit that holds the depth",
+            expect_off = true,
+            setup = function(w)
+                return { w.make_pg_suit("Own", BOT_NAME), raise_on(w.make_pg_suit("Free"), "ConditionPercentage") }
+            end,
+        },
+        {
+            label = "Submarine raises on a suit after an unsuitable one",
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Weak", nil, { rating = 100 }),
+                    raise_on(w.make_pg_suit("Free"), "Submarine"),
+                }
+            end,
+        },
+        {
+            label = "Removed raises on a suit after an unsuitable one",
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Weak", nil, { rating = 100 }),
+                    raise_on(w.make_pg_suit("Free"), "Removed"),
+                }
+            end,
+        },
+        {
+            label = "Submarine raises on a suit before an unsuitable one",
+            expect_off = true,
+            setup = function(w)
+                return { raise_on(w.make_pg_suit("Free"), "Submarine"), w.make_pg_suit("Weak", nil, { rating = 100 }) }
+            end,
+        },
+        {
+            label = "Submarine raises on a removed suit",
+            expect_off = true,
+            setup = function(w)
+                return { w.make_pg_suit("Own", BOT_NAME), raise_on(w.make_pg_suit("Gone", nil, { removed = true }),
+                    "Submarine") }
+            end,
+        },
     }
 
     local tag = identifier("deepdiving")
@@ -9251,13 +9334,20 @@ test("pressure gate: table-driven parity with reference old best_pressure_tier",
         local w = make_pressure_world({ suits = {}, world_items = {}, depth = c.depth })
         _G.Item.ItemList = c.setup(w)
         Ownership.invalidate_suit_index()
-        local ref_tier, ref_reason = old_best_pressure_tier(w.bot, tag, Ownership)
+        local ref_ok, ref_tier, ref_reason = pcall(old_best_pressure_tier, w.bot, tag, Ownership)
         AI.clear_pressure_cache()
-        local got_tier, got_reason = AI.best_pressure_tier(w.bot, tag, Ownership)
-        assert_eq(got_tier, ref_tier, c.label .. ": tier matches reference")
-        assert_eq(got_reason, ref_reason, c.label .. ": reason matches reference")
-        assert_eq(got_tier, c.expect_tier, c.label .. ": expected tier")
-        assert_eq(got_reason, c.expect_reason, c.label .. ": expected reason")
+        local got_ok, got_tier, got_reason = pcall(AI.best_pressure_tier, w.bot, tag, Ownership)
+        assert_eq(ref_ok, c.expect_off ~= true, c.label .. ": the reference raises or not")
+        assert_eq(got_ok, ref_ok, c.label .. ": raises as the reference does: " .. tostring(got_tier))
+        if ref_ok then
+            assert_eq(got_tier, ref_tier, c.label .. ": tier matches reference")
+            assert_eq(got_reason, ref_reason, c.label .. ": reason matches reference")
+            assert_eq(got_tier, c.expect_tier, c.label .. ": expected tier")
+            assert_eq(got_reason, c.expect_reason, c.label .. ": expected reason")
+        end
+        AI.clear_pressure_cache()
+        w.call_gate(w.make_pg_suit("Asked About", nil))
+        assert_eq(AI.pressure_gate_disabled, not ref_ok, c.label .. ": the gate is off only if the old scan raised")
     end
 end)
 
@@ -9384,6 +9474,46 @@ test("pressure gate: five bots' scans over suits already read read nothing from 
     assert_eq(owner_reads, 0, "owner reads")
 end)
 
+test("pressure gate: suits that count for nothing are read once for five bots too, and never for an owner", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local no_sub = w.make_pg_suit("No Sub", nil)
+    no_sub.Submarine = nil
+    local suits = {
+        w.make_pg_suit("Removed", nil, { removed = true }),
+        no_sub,
+        w.make_pg_suit("Held", nil, { root_owner = w.player }),
+        w.make_pg_suit("Ignored", nil, { ordered_ignored = true }),
+        w.make_pg_suit("Worn Out", nil, { cond = 5 }),
+    }
+    local reads = {}
+    for i, suit in ipairs(suits) do reads[i] = count_reads(suit) end
+    local owner_reads = 0
+    local ownership = setmetatable({
+        deepdiving_index = function() return suits end,
+        get_suit_owner = function(item)
+            owner_reads = owner_reads + 1
+            return Ownership.get_suit_owner(item)
+        end,
+    }, { __index = Ownership })
+
+    local tag = identifier("deepdiving")
+    for i = 1, 5 do
+        local bot = w.make_pg_char({ name = "Bot " .. i, id = 3430 + i })
+        local tier, reason = AI.best_pressure_tier(bot, tag, ownership)
+        assert_nil(tier)
+        assert_eq(reason, "none")
+        if i == 1 then
+            for n, suit_reads in ipairs(reads) do assert_eq(suit_reads.Submarine, 1, "suit " .. n .. " is read") end
+            assert_eq(reads[3].GetRootInventoryOwner, 1, "held")
+            assert_eq(reads[4].OrderedToBeIgnored, 1, "ignored")
+            assert_eq(reads[5].ConditionPercentage, 1, "worn out")
+            take_reads(reads[1], reads[2], reads[3], reads[4], reads[5])
+        end
+    end
+    assert_eq(take_reads(reads[1], reads[2], reads[3], reads[4], reads[5]), "", "reads by the four later bots")
+    assert_eq(owner_reads, 0, "owner reads")
+end)
+
 test("pressure gate: a suit on an outpost is read only for Removed and Submarine", function()
     local w = make_pressure_world({ suits = {}, world_items = {} })
     local outpost = { ID = 9, Name = "Outpost", TeamID = "Team1", Info = { IsOutpost = true } }
@@ -9431,20 +9561,65 @@ test("pressure gate: suits listed after the first unsuitable one are not read un
     _G.Item.ItemList = { own, weak, last }
     Ownership.invalidate_suit_index()
     Ownership.deepdiving_index()
-    local reads = count_reads(last)
+    local own_reads, reads = count_reads(own), count_reads(last)
 
     local tag = identifier("deepdiving")
     w.set_rule(function(item) return item ~= weak end)
     local tier, reason = AI.best_pressure_tier(w.bot, tag, Ownership)
     assert_nil(tier)
     assert_eq(reason, "depth")
-    assert_eq(take_reads(reads), "1.Removed=1,1.Submarine=1", "the scan stopped before it")
+    assert_eq(take_reads(reads), "", "the scan stopped before it")
+    take_reads(own_reads)
 
     -- A bot the weak suit is fine for (shallower, say) gets further on the same facts.
     w.set_rule(function() return true end)
     local bot2 = w.make_pg_char({ name = OTHER_NAME, id = 3422 })
     assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own", "read once a scan reaches it")
-    assert_eq(reads.Removed, nil, "on the facts already built")
+    assert_eq(reads.Submarine, 1)
+    assert_eq(take_reads(own_reads), "", "on the facts already built")
+end)
+
+test("pressure gate: an ask after a read raised reads the suit again instead of using half its details", function()
+    local tag = identifier("deepdiving")
+    for _, c in ipairs({
+        { field = "Submarine", tier = "own" },
+        { field = "Removed", tier = "own" },
+        { field = "Removed", removed = true, reason = "none" },
+        { field = "HasTag", tier = "own" },
+        { field = "GetRootInventoryOwner", tier = "own" },
+        { field = "ConditionPercentage", tier = "own" },
+        { field = "owner", tier = "own" },
+    }) do
+        reset_globals()
+        local field = c.field
+        local w = make_pressure_world({ suits = {}, world_items = {} })
+        local own = w.make_pg_suit("Own", BOT_NAME, { removed = c.removed })
+        local raised = false
+        local function raise_once()
+            if raised then return end
+            raised = true
+            error(field .. " boom")
+        end
+        local value = own[field]
+        own[field] = nil
+        setmetatable(own, { __index = function(_, key)
+            if key ~= field then return nil end
+            raise_once()
+            return value
+        end })
+        local ownership = setmetatable({
+            deepdiving_index = function() return { own } end,
+            get_suit_owner = function(item)
+                if field == "owner" then raise_once() end
+                return Ownership.get_suit_owner(item)
+            end,
+        }, { __index = Ownership })
+        assert_false((pcall(AI.best_pressure_tier, w.bot, tag, ownership)), field .. ": the first ask raises")
+        local tier, reason = AI.best_pressure_tier(w.bot, tag, ownership)
+        local label = field .. (c.removed and " (removed suit)" or "")
+        assert_eq(tier, c.tier, label .. ": the next one reads it again")
+        assert_eq(reason, c.reason, label .. ": reason")
+    end
 end)
 
 test("pressure gate: a suit taken, reassigned, removed or ignored after it was read is seen a second later", function()
@@ -9507,12 +9682,11 @@ test("pressure gate: stage timers record facts and scan separately, and perf doe
         now = now + 0.003 -- 3 ms to read the suit's details
         return orig_has_tag(t)
     end
-    locker_suit.Submarine = nil
-    setmetatable(locker_suit, { __index = function(_, key)
-        if key ~= "Submarine" then return nil end
+    local real_index = Ownership.deepdiving_index
+    Ownership.deepdiving_index = function()
         now = now + 0.010 -- 10 ms facts build
-        return w.sub1
-    end })
+        return real_index()
+    end
     w.set_rule(function()
         now = now + 0.002 -- 2 ms bot scan
         return true
@@ -9568,6 +9742,7 @@ test("pressure gate: stage timers record facts and scan separately, and perf doe
         "4th line format: " .. tostring(gate_lines[4]))
     -- 1 (locker warmup) + 6 (cold warmup + 5 cold runs) + 1 (warm-facts warmup) = 8; NOT 13.
     assert_eq(facts_has_tag, 8, "warm-facts timing runs reuse built facts instead of rebuilding")
+    Ownership.deepdiving_index = real_index
 end)
 
 test("pressure gate: perf says when the best-tier scans stopped early", function()
@@ -9579,13 +9754,20 @@ test("pressure gate: perf says when the best-tier scans stopped early", function
         ticks = ticks + 1
         return ticks * 0.001
     end
+    -- One pressure check a scan: 1 is the locker line's, 2 the cold line's warm-up, 3 to 7 its timed scans, 8 the warm
+    -- line's warm-up, 9 to 13 its timed scans.
+    local plain, marked = " us$", " us %(stopped early: depth%)$"
     for _, c in ipairs({
-        { suitable = true, ending = " us$" },
-        { suitable = false, ending = " us %(stopped early: depth%)$" },
+        { fails = function() return false end, ending = plain },
+        { fails = function() return true end, ending = marked },
+        { fails = function(n) return n == 2 or n == 8 end, ending = plain }, -- the warm-ups only
+        { fails = function(n) return n == 7 or n == 13 end, ending = marked }, -- the last timed scans only
     }) do
-        w.set_rule(function() return c.suitable end)
+        w.set_calls(0)
+        w.set_rule(function() return not c.fails(w.calls()) end)
         local lines = AI.perf_pressure_gate(w.AS, clock, 5)
         assert_eq(#lines, 4)
+        assert_eq(w.calls(), 13)
         assert_true(string.match(lines[2], " us$") ~= nil, "a cached answer is never marked: " .. lines[2])
         assert_true(string.match(lines[3], "^Pressure gate, cold .*" .. c.ending) ~= nil, lines[3])
         assert_true(string.match(lines[4], "^Pressure gate, best%-tier .*" .. c.ending) ~= nil, lines[4])

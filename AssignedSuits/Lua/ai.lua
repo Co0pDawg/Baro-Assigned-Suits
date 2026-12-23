@@ -366,49 +366,63 @@ local function is_cache_fresh(at, now)
     return now >= at and now - at < AI.PRESSURE_CACHE_SECONDS
 end
 
--- Reads into `entry` what a scan needs to know about its suit and does not depend on the bot. Returns false for a suit
--- no scan counts (ignored, disposable or held). The owner is read only for a suit that can count for a tier.
-local function read_suit_details(entry, ownership)
+-- The shared facts hold one entry per listed suit, and the first scan of any bot that reaches a step below reads it for
+-- all of them. A step stores what it read only once every read has worked, so after an error the next scan reads it
+-- again, and a suit no scan reaches is never read.
+
+-- Step 1: the suit's submarine, or false when it was removed or is on none.
+local function get_entry_sub(entry)
+    if entry.sub == nil then
+        local suit_sub = entry.suit.Submarine
+        local removed = entry.suit.Removed == true
+        entry.sub = not removed and suit_sub ~= nil and suit_sub or false
+    end
+    return entry.sub
+end
+
+-- Step 2 (is_entry_usable): false for a suit no scan counts (ignored, disposable or held), otherwise its pressure
+-- rating and the key its pressure check is remembered by.
+local function read_suit_details(entry)
     local suit = entry.suit
     if suit.OrderedToBeIgnored == true or suit.HasTag("ignorebyai") == true then return false end
     local prefab = try_call(function() return suit.Prefab end)
     local prefab_id = read_prefab_id(prefab)
     if is_disposable_suit(suit, prefab, prefab_id) or is_in_character_inventory(suit) then return false end
-    entry.rating = read_pressure_protection(suit)
-    if prefab_id ~= nil and entry.rating ~= nil then
-        entry.dedupe_key = string.lower(prefab_id) .. "|" .. tostring(entry.rating)
+    local rating = read_pressure_protection(suit)
+    local dedupe_key = nil
+    if prefab_id ~= nil and rating ~= nil then
+        dedupe_key = string.lower(prefab_id) .. "|" .. tostring(rating)
     end
-    entry.tier_eligible = (tonumber(suit.ConditionPercentage) or 0) > 10 and ownership.is_diving_suit(suit)
-    if entry.tier_eligible then entry.owner = ownership.get_suit_owner(suit) end
+    entry.rating = rating
+    entry.dedupe_key = dedupe_key
     return true
 end
 
--- Whether scans count the entry's suit. The first scan of any bot that gets here reads the suit's details; later ones
--- reuse them. An error in a read leaves the entry unread and reaches the caller.
-local function is_entry_usable(entry, ownership)
-    if entry.usable == nil then entry.usable = read_suit_details(entry, ownership) end
+local function is_entry_usable(entry)
+    if entry.usable == nil then entry.usable = read_suit_details(entry) end
     return entry.usable
 end
 
--- The suits every bot scan shares, listed from deepdiving_index() at most once per PRESSURE_CACHE_SECONDS. Only
--- Removed and Submarine are read here; is_entry_usable adds a suit's details when a scan first needs them, so suits on
--- submarines no bot counts are never read further. A change to a suit reaches the scans when the list is next built.
+-- Step 3, for a suit on the bot's submarine or MainSub that holds the depth: whether it can count for a tier, and if so
+-- its owner.
+local function is_entry_tier_eligible(entry, ownership)
+    if entry.tier_eligible == nil then
+        local suit = entry.suit
+        local eligible = (tonumber(suit.ConditionPercentage) or 0) > 10 and ownership.is_diving_suit(suit)
+        local owner = nil
+        if eligible then owner = ownership.get_suit_owner(suit) end
+        entry.owner = owner
+        entry.tier_eligible = eligible
+    end
+    return entry.tier_eligible
+end
+
+-- The suits every bot scan shares, listed from deepdiving_index() at most once per PRESSURE_CACHE_SECONDS without
+-- reading them. A change to a suit that was already read reaches the scans when the list is next built.
 local function build_pressure_suit_facts(ownership, now)
     local list = ownership.deepdiving_index()
     local entries = {}
-    local n = 0
-    for _, suit in ipairs(list) do
-        if suit.Removed ~= true then
-            local suit_sub = suit.Submarine
-            if suit_sub ~= nil then
-                n = n + 1
-                entries[n] = {
-                    suit = suit,
-                    sub = suit_sub,
-                }
-            end
-        end
-    end
+    for i, suit in ipairs(list) do entries[i] = { suit = suit } end
     local done = ownership.clock()
     ownership.stage_add("pressure suit facts", done - now)
     local facts = {
@@ -461,9 +475,9 @@ function AI.best_pressure_tier(character, tag, ownership)
         local checked_sub_ans = {}
         local checked_keys = {}
         for _, entry in ipairs(facts.entries) do
-            local suit_sub = entry.sub
-            if is_in_safety_sub(suit_sub, sub, main_sub, checked_subs, checked_sub_ans)
-                and is_entry_usable(entry, ownership)
+            local suit_sub = get_entry_sub(entry)
+            if suit_sub and is_in_safety_sub(suit_sub, sub, main_sub, checked_subs, checked_sub_ans)
+                and is_entry_usable(entry)
             then
                 local key = entry.dedupe_key
                 if key == nil or not checked_keys[key] then
@@ -484,7 +498,7 @@ function AI.best_pressure_tier(character, tag, ownership)
                     reason = "depth"
                     break
                 end
-                if entry.tier_eligible and (suit_sub == sub or suit_sub == main_sub) then
+                if (suit_sub == sub or suit_sub == main_sub) and is_entry_tier_eligible(entry, ownership) then
                     local tier = get_owner_tier(entry.owner, bot_name, ownership)
                     local rank = TIER_RANK[tier] or 0
                     if rank > best_rank then
@@ -652,20 +666,22 @@ function AI.perf_pressure_gate(AS, clock_fn, runs)
                 lines[#lines + 1] = label .. ": failed: " .. tostring(result)
                 return
             end
-            local note = result == "depth" and " (stopped early: depth)" or ""
             if AI.pressure_gate_disabled then
                 lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
                 return
             end
             local start = clock_fn()
             for _ = 1, n do
-                fn()
+                result = fn()
                 if AI.pressure_gate_disabled then
                     lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
                     return
                 end
             end
-            lines[#lines + 1] = string.format("%s: %.1f us%s", label, (clock_fn() - start) * 1000000 / n, note)
+            local per_call = (clock_fn() - start) * 1000000 / n
+            -- `result` is the last timed call's: a best-tier scan returns its reason, the other lines nothing.
+            local note = result == "depth" and " (stopped early: depth)" or ""
+            lines[#lines + 1] = string.format("%s: %.1f us%s", label, per_call, note)
         end
 
         local worn_label = "Pressure gate, worn suit (every frame per suited bot, 1000 calls)"
@@ -702,7 +718,8 @@ function AI.perf_pressure_gate(AS, clock_fn, runs)
 
         local function warm_facts_scan()
             pressure_tier_cache = {}
-            AI.best_pressure_tier(bot, tag, own)
+            local _, reason = AI.best_pressure_tier(bot, tag, own)
+            return reason
         end
         local warm_label = "Pressure gate, best-tier scan (shared suit facts warm, " .. runs .. run_word
         time_us(warm_label, runs, cold_scan, warm_facts_scan)
