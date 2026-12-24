@@ -6354,7 +6354,7 @@ test("load line: the page's keys in singleplayer, the JSON keys without it; a de
     stub_settings_page()
     local AS, printed = run_init(false)
     assert_eq(AS.patches["KeySettings"], "on")
-    assert_true(has_line(printed, "loaded (v1.0.1, singleplayer). Type assignedsuits in console or press F6; F9 suits"
+    assert_true(has_line(printed, "loaded (v1.0.2, singleplayer). Type assignedsuits in console or press F6; F9 suits"
         .. " up the bots."), table.concat(printed, " / "))
 
     _G.ConfigService = nil
@@ -6369,7 +6369,7 @@ test("load line: the page's keys in singleplayer, the JSON keys without it; a de
     AS, printed = run_init(true)
     assert_nil(AS.UI, "no UI on a dedicated server")
     assert_nil(AS.patches["KeySettings"])
-    assert_true(has_line(printed, "loaded (v1.0.1, server). Type assignedsuits in console or press F7; F8 suits up"),
+    assert_true(has_line(printed, "loaded (v1.0.2, server). Type assignedsuits in console or press F7; F8 suits up"),
         table.concat(printed, " / "))
     assert_false(has_line(printed, "key settings"))
     assert_false(has_line(printed, "error"), table.concat(printed, " / "))

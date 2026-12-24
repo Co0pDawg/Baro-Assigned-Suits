@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.2
 
 - Cut the frame-time cost of the pressure gate's best-tier scan when several bots check suits in the same second (previously 12 to 24 ms in a single frame): each suit's details, its owner included, are now read once for all bots (the first time a bot's scan needs them, and at most once a second) instead of once per bot, each submarine's safety check is remembered for the length of a scan, and the game's pressure check runs once per distinct suit prefab and pressure rating per scan. The gate's answers are the same, and a change to a suit (taken, removed, ignored or reassigned) reaches the ranking within a second, as before. Because the details are shared, for up to that second a bot's first scan may still count a suit another bot has just taken.
 - Removed a hitch of up to about a tenth of a second each time a bot put a spare suit or another item away while a home locker was being kept free for its suit. Finding the next-best container now runs a little at a time over a few frames, so on a big sub the bot may take a moment longer to decide where the item goes. Where it goes is the same as before.

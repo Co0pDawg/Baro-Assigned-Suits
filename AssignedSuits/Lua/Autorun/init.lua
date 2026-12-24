@@ -4,7 +4,7 @@
 AssignedSuits = {}
 -- The package folder: LuaCs calls each autorun listed in ModConfig.xml with it (LuaScriptManagementService.cs:581).
 AssignedSuits.Path = ...
-AssignedSuits.VERSION = "1.0.1"
+AssignedSuits.VERSION = "1.0.2"
 AssignedSuits.patches = {}
 AssignedSuits.errors = {}
 
