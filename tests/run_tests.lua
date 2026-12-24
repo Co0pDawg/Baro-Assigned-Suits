@@ -32,10 +32,15 @@ local STUB_GLOBALS = {
 }
 
 local REAL_CLOCK = HomeLocker.clock
+local SCAN_BUDGET = HomeLocker.SCAN_BUDGET_SECONDS
 local REAL_WATCH_CLOCK = Watch.clock
 local REAL_SUITUP_CLOCK = SuitUp.clock
 local REAL_OWNERSHIP_CLOCK = Ownership.clock
 local WATCH_LIMITS = { MAX_SECONDS = Watch.MAX_SECONDS, MAX_EVENTS = Watch.MAX_EVENTS }
+local INDEX_LIMITS = {
+    budget = Ownership.INDEX_BUDGET_SECONDS, chunk = Ownership.INDEX_CHUNK, max = Ownership.MAX_CREATED_ITEMS,
+    step = HomeLocker.RESERVE_STEP, wait = HomeLocker.RESERVE_WAIT_SECONDS,
+}
 
 local function reset_globals()
     for _, name in ipairs(STUB_GLOBALS) do
@@ -57,12 +62,22 @@ local function reset_globals()
     HomeLocker.reserve_off = false
     HomeLocker.auto_tidy_broken = false
     HomeLocker.cancel_tidy()
+    HomeLocker.drop_scans()
+    HomeLocker.SCAN_BUDGET_SECONDS = SCAN_BUDGET
     HomeLocker.clock = REAL_CLOCK
+    HomeLocker.Ownership = Ownership
     HomeLocker.invalidate_locker_index()
     Ownership.clock = REAL_OWNERSHIP_CLOCK
-    -- The stub worlds are plain tables (no Count), so they run in enumeration mode; its once-a-second length check
-    -- would hide the in-place edits most tests make. One test turns it back on.
+    -- Tests run without the item.created and think hooks unless they turn them on, so the lists are read for their
+    -- length; the game's once-a-second limit on that read would hide the in-place edits most tests make.
+    Ownership.created_items_tracked = false
+    Ownership.background = false
     Ownership.ENUMERATION_CHECK_SECONDS = 0
+    Ownership.INDEX_BUDGET_SECONDS, Ownership.INDEX_CHUNK = INDEX_LIMITS.budget, INDEX_LIMITS.chunk
+    Ownership.MAX_CREATED_ITEMS, HomeLocker.RESERVE_STEP = INDEX_LIMITS.max, INDEX_LIMITS.step
+    HomeLocker.RESERVE_WAIT_SECONDS = INDEX_LIMITS.wait
+    Ownership.stages_paused = false
+    Ownership.reset_stages()
     Ownership.invalidate_suit_index()
     Watch.clock = REAL_WATCH_CLOCK
     Watch.MAX_SECONDS, Watch.MAX_EVENTS = WATCH_LIMITS.MAX_SECONDS, WATCH_LIMITS.MAX_EVENTS
@@ -369,19 +384,44 @@ local function install_ai(fail_field, fail_method, fail_id, diving_gear_stub, fa
     return AS, _G.Hook, unlocked, registered
 end
 
--- A bot on a sub whose GetItems(true) returns items (vanilla's own search list).
+-- A submarine holding just `items`, as Submarine.IsEntityFoundOnThisSub(item, true) tells it.
+local function sub_holding(items)
+    return {
+        scans = 0,
+        IsEntityFoundOnThisSub = function(item, also_connected)
+            if also_connected ~= true then error("the search must include connected subs") end
+            for _, entry in ipairs(items) do
+                if entry == item then return true end
+            end
+            return false
+        end,
+    }
+end
+
+-- A bot on a sub holding `items`, which are in the world too (Item.ItemList).
 local function make_bot(name, items)
     local bot = make_char({ name = name })
     bot.items = items
-    bot.get_items_calls = 0
-    bot.Submarine = {
-        GetItems = function(also_connected)
-            if also_connected ~= true then error("GetItems must include connected subs") end
-            bot.get_items_calls = bot.get_items_calls + 1
-            return items
-        end,
-    }
+    bot.Submarine = sub_holding(items)
+    if _G.Item == nil then _G.Item = {} end
+    local world, known = {}, {}
+    for _, list in ipairs({ _G.Item.ItemList or {}, items }) do
+        for _, item in ipairs(list) do
+            if not known[item] then
+                known[item] = true
+                world[#world + 1] = item
+            end
+        end
+    end
+    _G.Item.ItemList = world
     return bot
+end
+
+-- Counts in sub.scans how often the mod looked over a sub for suits.
+local real_deepdiving_on_sub = AI.deepdiving_on_sub
+AI.deepdiving_on_sub = function(sub, ownership)
+    if sub ~= nil then sub.scans = (sub.scans or 0) + 1 end
+    return real_deepdiving_on_sub(sub, ownership)
 end
 
 -- An AIObjectiveGetItem for diving gear. itemCandidates stands in for the engine List: only Count is read.
@@ -832,7 +872,7 @@ test("start tier: other when only others' suits exist; no suits means no interfe
     local none = make_objective(bot)
     run_patch(hook, "FindTargetItemBefore", none)
     run_patch(hook, "FindTargetItemBefore", none)
-    assert_eq(bot.get_items_calls, 1, "the sub is scanned once per search, not every frame")
+    assert_eq(bot.Submarine.scans, 1, "the sub is scanned once per search, not every frame")
     assert_nil(check_item(hook, none, make_suit("late", OTHER_NAME)))
     finish_empty(hook, none)
     assert_eq(none.currentSearchIndex, 99)
@@ -849,7 +889,7 @@ test("state is replaced by the bot's next objective, and cleared on roundEnd", f
 
     local second = make_objective(bot)
     run_patch(hook, "FindTargetItemBefore", second)
-    assert_eq(bot.get_items_calls, 2, "a new objective scans again")
+    assert_eq(bot.Submarine.scans, 2, "a new objective scans again")
     assert_false(check_item(hook, second, s.free), "the new search starts at the own tier")
     assert_nil(check_item(hook, first, s.other), "the old objective is no longer steered")
 
@@ -876,7 +916,7 @@ test("non-qualifying searches are never steered", function()
         local obj = make_objective(bot)
         case[2](obj)
         run_patch(hook, "FindTargetItemBefore", obj)
-        assert_eq(bot.get_items_calls, 0, case[1])
+        assert_eq(bot.Submarine.scans, 0, case[1])
         assert_false(obj.EvaluateAllItems, case[1])
         assert_nil(check_item(hook, obj, s.free), case[1])
     end
@@ -1026,7 +1066,7 @@ test("a failing engine read is logged once and changes nothing", function()
     local fresh = make_objective(make_bot(BOT_NAME, s.list))
     run_patch(hook, "FindTargetItemBefore", fresh)
     assert_false(fresh.EvaluateAllItems)
-    assert_eq(fresh.character.get_items_calls, 0)
+    assert_eq(fresh.character.Submarine.scans, 0)
     assert_nil(check_item(hook, fresh, s.free))
     AS.logs = {}
     Commands.console({ "status" }, AS)
@@ -1038,7 +1078,7 @@ test("an error in FindTargetItemBefore or CheckItem also turns the bot AI off", 
     local AS, hook = install_ai()
     local s = tier_items()
     local bot = make_bot(BOT_NAME, s.list)
-    bot.Submarine = { GetItems = function() error("cannot read the sub's items") end }
+    bot.Submarine = { IsEntityFoundOnThisSub = function() error("cannot read the sub's items") end }
     local obj = make_objective(bot)
     run_patch(hook, "FindTargetItemBefore", obj)
     assert_true(AI.disabled, "FindTargetItemBefore error")
@@ -1080,7 +1120,7 @@ test("enableBotAI=false: the search isn't widened, scanned or gated", function()
     local obj = make_objective(make_bot(BOT_NAME, s.list))
     run_patch(hook, "FindTargetItemBefore", obj)
     assert_false(obj.EvaluateAllItems)
-    assert_eq(obj.character.get_items_calls, 0)
+    assert_eq(obj.character.Submarine.scans, 0)
     AS.Config.enableBotAI = true -- even switched back on, the search it never began isn't gated
     assert_nil(check_item(hook, obj, s.free))
 end)
@@ -3039,7 +3079,7 @@ test("auto-tidy: a failed hook install shows FAILED, logs it, and leaves the res
     _G.Hook = make_hook()
     local add = _G.Hook.Add
     _G.Hook.Add = function(event, id, fn)
-        if event == "think" then error("no think") end
+        if id == "AssignedSuits.AutoTidy" then error("no think") end
         return add(event, id, fn)
     end
     HomeLocker.install(AS, true)
@@ -3556,14 +3596,16 @@ test("reserved home: the home's own suit is exempt and still goes home through t
     local chain = run_chain(w, w.mechanic_suit, nil, w.b)
     assert_eq(#chain.before, 0, "A is not reserved against its own suit")
     assert_eq(chain.slot, w.a, "the After hook sends it home")
-    -- With another suit's home that could take it, the Before patch chooses (A is no reservation for it), and the
-    -- After hook still sends it home.
+    -- With another suit's home that could take it, an assigned suit still starts no scan: vanilla runs, and the After
+    -- hook sends it home.
     local other_suit = home_suit("other", OTHER_NAME)
     HomeLocker.set_home(other_suit, w.b)
     w.items[#w.items + 1] = other_suit
     w.tick()
     chain = run_chain(w, w.mechanic_suit, nil, w.b)
-    assert_true(chain.prevented)
+    assert_eq(#chain.before, 0, "an assigned suit never starts a scan")
+    assert_false(chain.prevented)
+    assert_eq(HomeLocker.open_scans(), 0)
     assert_eq(chain.slot, w.a)
     assert_true(chain.result)
 end)
@@ -3637,22 +3679,27 @@ test("reserved home: stale tags, the setting off and untagged containers leave v
     assert_eq(w.item_list_reads, 0, "the suit lookup runs only when a container carries a suithome tag")
 end)
 
-test("reserved home: reserved lockers are cached for a second, then a newly assigned home counts", function()
+test("reserved home: reserved lockers are cached for a second, then a newly assigned suit counts; set_home counts at "
+    .. "once", function()
     local w = reserved_world()
     w.a.can_put = false
+    local other_suit = home_suit("other")
+    HomeLocker.set_home(other_suit, w.b)
+    w.items[#w.items + 1] = other_suit
     assert_eq(#run_before(w, w.spare), 0)
     assert_eq(w.item_list_reads, 1)
     assert_eq(#run_before(w, w.spare), 0)
     assert_eq(w.item_list_reads, 1, "cached: Item.ItemList is not read again within the second")
-    local other_suit = home_suit("other", OTHER_NAME)
-    HomeLocker.set_home(other_suit, w.b)
-    w.items[#w.items + 1] = other_suit
+    Ownership.set_suit_owner(other_suit, OTHER_NAME)
     w.now = HomeLocker.RESERVE_CACHE_SECONDS / 2
     assert_eq(#run_before(w, w.spare), 0, "B's new reservation is not seen yet")
     w.now = HomeLocker.RESERVE_CACHE_SECONDS
     local writes = run_before(w, w.spare)
     assert_list(writes, { "ReturnValue", "PreventExecution" }, "after a second B is reserved (and A is full)")
     assert_eq(w.item_list_reads, 2)
+    HomeLocker.drop_scans()
+    HomeLocker.set_home(other_suit, w.a)
+    assert_eq(#run_before(w, w.spare), 0, "set_home drops the set: B is free at once")
 end)
 
 test("reserved home: the choice follows vanilla's score (10 > 5 > 2 > 1 > 0.5) times distance, then the path",
@@ -3759,6 +3806,420 @@ test("reserved home: a failed Before patch install switches off only the reserva
     assert_false(HomeLocker.disabled)
     assert_true(_G.Hook.patches["AssignedSuits.HomeLockerContainer"] ~= nil, "the After hook is installed")
     assert_contains(AS.logs[#AS.logs], "home locker reservation is off")
+
+    -- The scan's think hook failing to install leaves the Before patch out too: it never runs without its scans.
+    AS = make_env({}, {})
+    AS.Config.homeLockers = true
+    _G.Hook = make_hook()
+    local add = _G.Hook.Add
+    _G.Hook.Add = function(event, id, fn)
+        if id == "AssignedSuits.HomeLockerScan" then error("no scan hook") end
+        return add(event, id, fn)
+    end
+    HomeLocker.install(AS, true)
+    assert_contains(AS.patches["HomeLockerReserve"], "FAILED: ")
+    assert_contains(AS.patches["HomeLockerReserve"], "no scan hook")
+    assert_nil(_G.Hook.patches["AssignedSuits.HomeLockerReserve"], "no Before patch without the scan hook")
+    assert_eq(AS.patches["HomeLockers"], "on")
+    assert_eq(AS.patches["HomeLockerAutoTidy"], "on")
+end)
+
+-- Tests: G2. the reservation's scan, spread over frames -------------------------------------------------------------
+
+-- The world's scan think hook (one frame of it).
+local function scan_think(w)
+    for _, add in ipairs(w.hook.adds) do
+        if add.id == "AssignedSuits.HomeLockerScan" then return add.fn() end
+    end
+    error("no scan think hook")
+end
+
+-- reserved_world with `count` more cabinets of mixed scores, distances and a few unreachable ones, all on the same
+-- layout for the same count; B is full, so only the cabinets compete. Paths are checked (a HumanAIController).
+local function crowded_world(count)
+    local extra, unreachable = {}, {}
+    for i = 1, count do
+        local c = make_locker("Cabinet " .. i, CABINET_TAGS)
+        local kind = i % 5
+        if kind == 0 then
+            c.restricted = true
+        elseif kind == 1 then
+            c.pref = { true, true, false }
+        elseif kind == 2 then
+            c.pref = { true, true, true }
+        elseif kind == 3 then
+            c.pref = { false, false, false }
+        else
+            c.pref = { false, true, false } -- scores 0
+        end
+        c.WorldPosition = { X = (i * 7919) % 9500, Y = 0 }
+        if i % 7 == 0 then c.can_put = false end
+        if i % 11 == 0 or i % 30 == 0 then unreachable[c] = true end -- 30, 60, 90 and 120 are the nearest 10s
+        extra[#extra + 1] = c
+    end
+    local w = reserved_world(extra)
+    w.b.can_put = false
+    w.extra = extra
+    w.path_checks = 0
+    _G.LuaUserData = { IsTargetType = function(obj) return obj.is_human == true end }
+    _G.Submarine = { GetRelativeSimPosition = function(_, to) return to end }
+    w.bot.AIController = { is_human = true, PathSteering = { PathFinder = {
+        FindPath = function(_, target)
+            w.path_checks = w.path_checks + 1
+            return { Unreachable = unreachable[target] == true }
+        end,
+    } } }
+    return w
+end
+
+-- Calls the Before patch, with one think frame after each "still searching", until it answers; returns the answer's
+-- writes and values and the number of calls.
+local function search_until_done(w, item, ignored)
+    for calls = 1, 1000 do
+        local writes, values = run_before(w, item, ignored)
+        assert_true(values.PreventExecution, "prevented while a reserved locker could take the item")
+        if values.ReturnValue == true then return writes, values, calls end
+        assert_false(values.ReturnValue, "still searching")
+        assert_list(writes, { "ReturnValue", "PreventExecution" }, "still searching writes no slot")
+        assert_nil(values.suitableContainer, "still searching leaves the out slot null")
+        scan_think(w)
+    end
+    error("the scan never finished")
+end
+
+test("reserved scan: spread over frames, it picks what one call picks, then answers once and drops the job",
+    function()
+    -- One call (the clock stands still, so the first slice finishes the job).
+    local w = crowded_world(120)
+    local writes, values = run_before(w, w.spare)
+    assert_list(writes, { "suitableContainer", "ReturnValue", "PreventExecution" })
+    local one_call = values.suitableContainer
+    local index_of = {}
+    for i, c in ipairs(w.extra) do index_of[c] = i end
+    assert_true(index_of[one_call] ~= nil, "control: a cabinet wins")
+    assert_eq(HomeLocker.open_scans(), 0, "an answered job is dropped")
+    assert_eq(w.path_checks, 5, "control: the four best cabinets are unreachable")
+    assert_eq(one_call, w.extra[5], "control: so the fifth best wins")
+
+    -- Over frames: no budget, so each frame's think takes one step and the Before calls none.
+    w = crowded_world(120)
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local spread, calls
+    writes, spread, calls = search_until_done(w, w.spare)
+    assert_list(writes, { "suitableContainer", "ReturnValue", "PreventExecution" })
+    assert_eq(w.extra[index_of[one_call]], spread.suitableContainer, "the same cabinet as the one call")
+    assert_true(calls > 120 / HomeLocker.SCAN_CHUNK, "it took one call per step: " .. calls)
+    assert_eq(HomeLocker.open_scans(), 0, "answered once, then dropped")
+    assert_eq(spread.itemIndex, 0, "itemIndex untouched")
+    -- The next call starts a new search.
+    local _, again = run_before(w, w.spare)
+    assert_false(again.ReturnValue, "a new job: still searching")
+    assert_eq(HomeLocker.open_scans(), 1)
+end)
+
+test("reserved scan: still searching is false with a null slot, through Harmony and the After hook", function()
+    local w = reserved_world()
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local chain = run_chain(w, w.spare, nil, w.a)
+    assert_true(chain.prevented)
+    assert_false(chain.result, "vanilla's own still-searching answer")
+    assert_nil(chain.slot, "the caller's slot stays null (cleanup reads it even on false)")
+    assert_eq(#chain.after, 0, "the After hook leaves a spare alone")
+    assert_eq(HomeLocker.open_scans(), 1)
+    for _ = 1, 10 do scan_think(w) end
+    chain = run_chain(w, w.spare, nil, w.a)
+    assert_true(chain.result)
+    assert_eq(chain.slot, w.b)
+    assert_eq(HomeLocker.open_scans(), 0)
+end)
+
+test("reserved scan: a winner that fills, is removed, becomes ignored or reserved gives way to the next", function()
+    local changes = {
+        fills = function(_, c) c.can_put = false end,
+        removed = function(_, c) c.Removed = true end,
+        ignored = function() end,
+        reserved = function(w, c)
+            local other = home_suit("other", OTHER_NAME)
+            HomeLocker.set_home(other, c)
+            w.items[#w.items + 1] = other
+            w.tick()
+        end,
+    }
+    for _, name in ipairs({ "fills", "removed", "ignored", "reserved" }) do
+        for _, when in ipairs({ "after the list was read", "after the scan finished" }) do
+            local label = name .. ", " .. when
+            local c = make_locker("Locker C", CABINET_TAGS)
+            c.restricted = true -- outscores B
+            local w = reserved_world({ c })
+            HomeLocker.SCAN_BUDGET_SECONDS = 0
+            local _, first = run_before(w, w.spare)
+            assert_false(first.ReturnValue, label .. ": still searching")
+            scan_think(w)
+            if when == "after the scan finished" then
+                for _ = 1, 4 do scan_think(w) end
+            end
+            changes[name](w, c)
+            for _ = 1, 10 do
+                local ignored = name == "ignored" and clr_enumerable({ c }) or nil -- a fresh one-shot list per call
+                local _, values = run_before(w, w.spare, ignored)
+                if values.ReturnValue == true then
+                    assert_eq(values.suitableContainer, w.b, label .. ": the next best")
+                    break
+                end
+                scan_think(w)
+            end
+            assert_eq(HomeLocker.open_scans(), 0, label .. ": answered")
+            assert_false(HomeLocker.reserve_off, label)
+        end
+    end
+    -- Control: unchanged, C wins.
+    local c = make_locker("Locker C", CABINET_TAGS)
+    c.restricted = true
+    local w = reserved_world({ c })
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local _, values = search_until_done(w, w.spare)
+    assert_eq(values.suitableContainer, c)
+end)
+
+test("reserved scan: two bots share one frame budget, and each gets its turn", function()
+    local extra = {}
+    for i = 1, 200 do extra[i] = make_locker("Cabinet " .. i, CABINET_TAGS) end
+    local w = reserved_world(extra)
+    local bot2 = home_bot()
+    local spare2 = home_suit("spare 2")
+    local filtered = {}
+    -- Each container a bot filters costs 0.1 ms of the test clock, so one step of SCAN_CHUNK costs up to `step`.
+    for _, bot in ipairs({ w.bot, bot2 }) do
+        filtered[bot] = 0
+        bot.IsAllowedToInteractWithItemsOnSub = function()
+            filtered[bot] = filtered[bot] + 1
+            w.now = w.now + 0.0001
+            return true
+        end
+    end
+    local budget = HomeLocker.SCAN_BUDGET_SECONDS
+    local step = HomeLocker.SCAN_CHUNK * 0.0001 + 1e-9
+    -- Frame 1: bot 1 asks, then bot 2.
+    local _, one = run_before(w, w.spare)
+    assert_false(one.ReturnValue)
+    assert_true(w.now >= budget and w.now < budget + step, "bot 1's slice fills the frame budget: " .. w.now)
+    local pt, _, two = find_ptable(bot2, spare2, nil, nil)
+    local t = w.now
+    w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, pt)
+    assert_false(two.ReturnValue)
+    assert_eq(filtered[bot2], 0, "nothing left for bot 2 this frame")
+    assert_eq(w.now, t)
+    assert_eq(HomeLocker.open_scans(), 2)
+    local before = filtered[w.bot] + filtered[bot2]
+    scan_think(w)
+    assert_eq(filtered[w.bot] + filtered[bot2] - before, HomeLocker.SCAN_CHUNK,
+        "a spent frame still takes one step, for both bots together")
+    -- Later frames: one budget for both bots, and the job that goes first changes each frame.
+    local gained = { [w.bot] = 0, [bot2] = 0 }
+    for _ = 1, 4 do
+        local was = { [w.bot] = filtered[w.bot], [bot2] = filtered[bot2] }
+        t = w.now
+        scan_think(w)
+        assert_true(w.now - t >= budget - 1e-9 and w.now - t < budget + step, "one budget per frame for both: "
+            .. (w.now - t))
+        for bot, n in pairs(was) do
+            if filtered[bot] > n then gained[bot] = gained[bot] + 1 end
+        end
+    end
+    assert_eq(gained[w.bot], 2, "bot 1's job goes first every other frame")
+    assert_eq(gained[bot2], 2, "and so does bot 2's")
+end)
+
+test("reserved scan: one job per bot and item, each with its own answer", function()
+    local w = reserved_world()
+    local second, bot2 = home_suit("second spare"), home_bot()
+    -- B takes the second spare only.
+    w.b.OwnInventory.CanBePut = function(item) return item == second end
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local function ask(bot, item)
+        local pt, _, values = find_ptable(bot, item, nil, nil)
+        w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, pt)
+        return values
+    end
+    ask(w.bot, w.spare)
+    ask(w.bot, second)
+    assert_eq(HomeLocker.open_scans(), 2, "one bot, two items")
+    ask(bot2, w.spare)
+    assert_eq(HomeLocker.open_scans(), 3, "two bots, one item")
+    for _ = 1, 20 do scan_think(w) end
+    local first = ask(w.bot, w.spare)
+    assert_true(first.ReturnValue)
+    assert_nil(first.suitableContainer, "nothing takes the first spare")
+    assert_eq(ask(w.bot, second).suitableContainer, w.b, "the second goes to B")
+    assert_eq(HomeLocker.open_scans(), 1, "the other bot's job is still there")
+end)
+
+test("reserved scan: no container is not answered from a list of ignored containers that no longer holds", function()
+    local w = reserved_world()
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    run_before(w, w.spare, { w.b })
+    for _ = 1, 10 do scan_think(w) end
+    local _, values = run_before(w, w.spare, {})
+    assert_false(values.ReturnValue, "B is not ignored any more: the scan starts over instead of dropping the item")
+    _, values = search_until_done(w, w.spare, {})
+    assert_eq(values.suitableContainer, w.b)
+    -- Only once: a list that keeps changing still gets an answer.
+    run_before(w, w.spare, { w.b })
+    for _ = 1, 10 do scan_think(w) end
+    run_before(w, w.spare, { w.a })
+    w.b.can_put = false
+    for _ = 1, 10 do scan_think(w) end
+    _, values = run_before(w, w.spare, {})
+    assert_true(values.ReturnValue, "the second answer stands")
+    assert_nil(values.suitableContainer)
+end)
+
+test("reserved scan: a container removed after it was scored gets no path check", function()
+    local c = make_locker("Locker C", CABINET_TAGS)
+    c.restricted = true
+    local w = reserved_world({ c })
+    local checked = {}
+    _G.LuaUserData = { IsTargetType = function(obj) return obj.is_human == true end }
+    _G.Submarine = { GetRelativeSimPosition = function(_, to) return to end }
+    w.bot.AIController = { is_human = true, PathSteering = { PathFinder = {
+        FindPath = function(_, target)
+            checked[target] = true
+            return { Unreachable = false }
+        end,
+    } } }
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    run_before(w, w.spare)
+    scan_think(w) -- reads the list
+    scan_think(w) -- scores every container
+    assert_nil(next(checked), "control: no path check yet")
+    c.Removed = true
+    local _, values = search_until_done(w, w.spare)
+    assert_eq(values.suitableContainer, w.b)
+    assert_nil(checked[c], "C was the best, but is gone")
+    assert_true(checked[w.b], "control: B was checked")
+end)
+
+test("reserved scan: a long scan is kept for as long as the bot keeps asking", function()
+    local w = crowded_world(600)
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    run_before(w, w.spare)
+    while w.now < HomeLocker.SCAN_IDLE_SECONDS + 2 do
+        w.now = w.now + 1
+        local _, values = run_before(w, w.spare)
+        assert_false(values.ReturnValue, "control: still searching")
+        scan_think(w)
+        assert_eq(HomeLocker.open_scans(), 1, "asked about every second, so it is not abandoned")
+    end
+end)
+
+test("reserved scan: jobs are dropped when abandoned, removed, out of reach of the round, or switched off", function()
+    local function open(w)
+        HomeLocker.SCAN_BUDGET_SECONDS = 0
+        run_before(w, w.spare)
+        assert_eq(HomeLocker.open_scans(), 1, "control: a job is open")
+    end
+    -- Nobody asks for SCAN_IDLE_SECONDS.
+    local w = reserved_world()
+    open(w)
+    w.now = HomeLocker.SCAN_IDLE_SECONDS - 0.1
+    scan_think(w)
+    assert_eq(HomeLocker.open_scans(), 1, "asked recently enough")
+    run_before(w, w.spare)
+    w.now = w.now + HomeLocker.SCAN_IDLE_SECONDS
+    scan_think(w)
+    assert_eq(HomeLocker.open_scans(), 0, "abandoned")
+    -- The bot or the item is removed.
+    for _, case in ipairs({ { "bot", "Removed" }, { "spare", "Removed" }, { "bot", "IsDead" } }) do
+        w = reserved_world()
+        open(w)
+        w[case[1]][case[2]] = true
+        scan_think(w)
+        assert_eq(HomeLocker.open_scans(), 0, case[1] .. " " .. case[2])
+    end
+    -- No reserved locker could take the item any more: the job goes and vanilla runs.
+    w = reserved_world()
+    open(w)
+    w.a.can_put = false
+    local writes = run_before(w, w.spare)
+    assert_eq(#writes, 0, "vanilla runs")
+    assert_eq(HomeLocker.open_scans(), 0, "not wanted any more")
+    -- Round end, install, clear_homes.
+    w = reserved_world()
+    open(w)
+    for _, add in ipairs(w.hook.adds) do
+        if add.event == "roundEnd" and add.id == "AssignedSuits.HomeLockerScanRoundEnd" then add.fn() end
+    end
+    assert_eq(HomeLocker.open_scans(), 0, "round end")
+    open(w)
+    HomeLocker.install(w.AS, true)
+    assert_eq(HomeLocker.open_scans(), 0, "install")
+    w = reserved_world()
+    open(w)
+    HomeLocker.clear_homes()
+    assert_eq(HomeLocker.open_scans(), 0, "clear_homes")
+    -- The setting off, home lockers disabled, the reservation off.
+    w = reserved_world()
+    open(w)
+    w.AS.Config.homeLockers = false
+    scan_think(w)
+    assert_eq(HomeLocker.open_scans(), 0, "setting off (think)")
+    w.AS.Config.homeLockers = true
+    open(w)
+    w.AS.Config.homeLockers = false
+    run_before(w, w.spare)
+    assert_eq(HomeLocker.open_scans(), 0, "setting off (Before)")
+    w.AS.Config.homeLockers = true
+    open(w)
+    HomeLocker.disable(w.AS, "test", "boom")
+    assert_eq(HomeLocker.open_scans(), 0, "home lockers disabled")
+    HomeLocker.disabled = false
+    open(w)
+    HomeLocker.reserve_off = true
+    scan_think(w)
+    assert_eq(HomeLocker.open_scans(), 0, "reservation off")
+end)
+
+test("reserved scan: with no job the think hook reads nothing", function()
+    local w = reserved_world()
+    HomeLocker.clock = function() error("clock read") end
+    clr_property(_G.Item, "ContainerItems", function() error("containers read") end)
+    w.AS.Config = setmetatable({}, { __index = function() error("config read") end })
+    scan_think(w)
+    assert_false(HomeLocker.reserve_off)
+    assert_eq(w.AS.patches["HomeLockerReserve"], "on")
+end)
+
+test("reserved scan: an error in a job or the think hook switches off only the reservation", function()
+    for _, where in ipairs({ "think", "Before" }) do
+        local c = make_locker("Locker C", CABINET_TAGS)
+        local w = reserved_world({ c })
+        SuitUp.install(w.AS, true)
+        HomeLocker.SCAN_BUDGET_SECONDS = 0
+        run_before(w, w.spare)
+        scan_think(w) -- reads the list
+        c.IsInteractable = function() error("container broke") end
+        local writes
+        if where == "think" then
+            scan_think(w)
+        else
+            HomeLocker.SCAN_BUDGET_SECONDS = 1
+            writes = run_before(w, w.spare)
+            assert_eq(#writes, 0, where .. ": nothing written")
+        end
+        assert_true(HomeLocker.reserve_off, where)
+        assert_contains(w.AS.patches["HomeLockerReserve"], "OFF: disabled after an error")
+        assert_contains(w.AS.patches["HomeLockerReserve"], "container broke")
+        assert_eq(#w.AS.once, 1, where .. ": logged once")
+        assert_eq(HomeLocker.open_scans(), 0, where .. ": every job dropped")
+        assert_false(HomeLocker.disabled, where .. ": home lockers stay on")
+        assert_eq(w.AS.patches["HomeLockers"], "on")
+        assert_false(SuitUp.disabled)
+        -- Vanilla runs from then on; the After hook's home override still works.
+        assert_eq(#run_before(w, w.spare), 0, where .. ": vanilla")
+        local chain = run_chain(w, w.mechanic_suit, nil, w.b)
+        assert_eq(chain.slot, w.a, where .. ": the home override still works")
+        HomeLocker.reserve_off = false
+    end
 end)
 
 -- Tests: H. reset and help ---------------------------------------------------------------------------------------
@@ -4113,11 +4574,11 @@ local function has_line(lines, fragment)
 end
 
 -- A crew bot the watch can sample: game-like orders (make_order_bot), an outer-clothes slot it wears `worn` in, and
--- the reads the home-locker filters make. Its sub's GetItems(true) is Item.ItemList.
+-- the reads the home-locker filters make. Every item is on its sub.
 local function crew_bot(name, opts)
     local bot = make_order_bot(name, opts)
     bot.IsPlayer = false
-    bot.Submarine = { GetItems = function() return Ownership.to_array(_G.Item.ItemList) end }
+    bot.Submarine = { IsEntityFoundOnThisSub = function() return true end }
     bot.WorldPosition = { X = 50000, Y = 0 }
     bot.SimPosition = { X = 500, Y = 0 }
     bot.CurrentHull = { DisplayName = "Engine" }
@@ -5326,6 +5787,32 @@ test("watch: every put-away outcome and the first filter an unusable home fails,
     assert_false(has_line(section(lines, "Abnormal:"), "diverted"))
 end)
 
+test("watch: while the reservation's scan is still searching nothing is recorded as its answer; the answer once",
+    function()
+    local w = reserved_world()
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    HomeLocker.SCAN_BUDGET_SECONDS = 0
+    local searching = 0
+    for _ = 1, 20 do
+        local chain = run_chain(w, w.spare, nil, w.a)
+        if chain.result == true then break end
+        searching = searching + 1
+        scan_think(w)
+    end
+    assert_true(searching > 1, "control: several still-searching calls")
+    local lines = Watch.report()
+    local timeline = section(lines, "Timeline:")
+    assert_false(has_line(timeline, "no container"), "still searching is not \"no container\"")
+    assert_false(has_line(timeline, "vanilla pick"), "nor a pick of vanilla's, which never ran")
+    assert_false(has_line(section(lines, "Abnormal:"), "dropped by a reservation"))
+    local diverted = 0
+    for _, line in ipairs(timeline) do
+        if string.find(line, "diverted from a reserved home to Locker B", 1, true) then diverted = diverted + 1 end
+    end
+    assert_eq(diverted, 1, "the answer, once")
+end)
+
 test("watch: each suit put in a container, who put it there, and whether it is the suit's home", function()
     local w = watch_world()
     local bots, suits, lockers = w.bots, w.suits, w.lockers
@@ -5965,34 +6452,39 @@ end)
 
 -- Tests: J. suit and locker indexes ------------------------------------------------------------------------------
 
--- A C# List as the game hands it over: a readable Count, and a walk by index. stats.walks counts each full read (each
--- # of it); stats.count_reads counts reads of Count, and stats.no_count makes them throw. values may change between
--- reads.
-local function counted_list(values)
-    local stats = { walks = 0, count_reads = 0, no_count = false }
-    local list = setmetatable({}, {
-        __index = function(_, key)
-            if key == "Count" then
-                stats.count_reads = stats.count_reads + 1
-                if stats.no_count then error("cannot access field Count") end
-                return #values
-            end
-            return values[key]
-        end,
-        __len = function()
-            stats.walks = stats.walks + 1
-            return #values
-        end,
-    })
-    return list, stats
+-- Item.ItemList and Item.ContainerItems as the game hands them to Lua: every read of the property makes MoonSharp copy
+-- the C# list into a new table, which has no Count. stats.reads counts the reads (each one a copy of every entry).
+-- values may change between reads.
+local function copied_list(object, name, values)
+    local stats = { reads = 0 }
+    local mt = getmetatable(object) or {}
+    local copies = mt.copies or {}
+    mt.copies = copies
+    copies[name] = function()
+        stats.reads = stats.reads + 1
+        local copy = {}
+        for i = 1, #values do copy[i] = values[i] end
+        return copy
+    end
+    mt.__index = function(_, key)
+        local read = copies[key]
+        if read ~= nil then return read() end
+        return nil
+    end
+    rawset(object, name, nil)
+    setmetatable(object, mt)
+    return stats
 end
 
 -- Suit lockers A and B on the main sub, each the home of an assigned suit that sits in it; a crate (no suit locker),
--- a loose spare suit and a toolbox. Item.ItemList and Item.ContainerItems are counted lists; both index clocks and the
--- reservation cache run on w.now. w.walks() returns the item and container walks since its last call.
+-- a loose spare suit and a toolbox. Item.ItemList and Item.ContainerItems are copied_lists; both index clocks and the
+-- reservation cache run on w.now. Created-item tracking is on, as in the game (opts.fallback: off), with no think
+-- hook unless a test turns Ownership.background on; the indexes start empty. w.walks() returns the item and
+-- container list reads since its last call.
 -- w.passes counts the per-item reads: items (one per suit-index classification pass, from the toolbox's first HasTag
 -- call) and crate (each read of the crate's tags, which no lookup over the locker index makes).
--- opts.no_count: both lists throw on Count from the start.
+-- w.create(item, is_container) is the game making an item: it joins the lists and item.created fires.
+-- w.think() is one frame of init.lua's think hook.
 local function indexed_world(opts)
     opts = opts or {}
     local AS = make_env({}, {})
@@ -6002,16 +6494,16 @@ local function indexed_world(opts)
     local w = { AS = AS, hook = _G.Hook, now = 0, bot = home_bot() }
     HomeLocker.clock = function() return w.now end
     Ownership.clock = function() return w.now end
+    Ownership.created_items_tracked = opts.fallback ~= true
     w.a, w.b = make_locker("Locker A"), make_locker("Locker B")
     w.a.ID, w.b.ID = 9001, 9002
     w.crate = make_locker("Crate", CABINET_TAGS)
     w.containers = { w.crate, w.a, w.b }
-    _G.Item.ContainerItems, w.container_stats = counted_list(w.containers)
+    w.container_stats = copied_list(_G.Item, "ContainerItems", w.containers)
     w.one, w.two, w.spare = home_suit("one", BOT_NAME), home_suit("two", OTHER_NAME), home_suit("spare")
     w.toolbox = make_item({ name = "Toolbox", tags = "mechanical" })
     w.items = { w.toolbox, w.one, w.two, w.spare, w.crate, w.a, w.b }
-    _G.Item.ItemList, w.item_stats = counted_list(w.items)
-    w.item_stats.no_count, w.container_stats.no_count = opts.no_count == true, opts.no_count == true
+    w.item_stats = copied_list(_G.Item, "ItemList", w.items)
     w.passes = { items = 0, crate = 0 }
     local has_tag, get_tags = w.toolbox.HasTag, w.crate.GetTags
     w.toolbox.HasTag = function(t)
@@ -6026,11 +6518,14 @@ local function indexed_world(opts)
     HomeLocker.set_home(w.two, w.b)
     place(w.one, w.a)
     place(w.two, w.b)
+    Ownership.invalidate_suit_index()
+    HomeLocker.invalidate_locker_index()
+    Ownership.reset_stages()
     local seen = { items = 0, containers = 0 }
     w.walks = function()
-        local items = w.item_stats.walks - seen.items
-        local containers = w.container_stats.walks - seen.containers
-        seen.items, seen.containers = w.item_stats.walks, w.container_stats.walks
+        local items = w.item_stats.reads - seen.items
+        local containers = w.container_stats.reads - seen.containers
+        seen.items, seen.containers = w.item_stats.reads, w.container_stats.reads
         return items, containers
     end
     w.walks()
@@ -6041,6 +6536,13 @@ local function indexed_world(opts)
         w.now = w.now + HomeLocker.RESERVE_CACHE_SECONDS
         w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, (find_ptable(w.bot, w.spare, nil, nil)))
     end
+    w.create = function(item, is_container)
+        w.items[#w.items + 1] = item
+        if is_container then w.containers[#w.containers + 1] = item end
+        Ownership.note_created_item(item)
+        HomeLocker.note_created_item(item)
+    end
+    w.think = function() Ownership.background_tick() end
     return w
 end
 
@@ -6049,6 +6551,13 @@ local function suit_names()
     for _, row in ipairs(Ownership.collect_suits()) do names[#names + 1] = row.name end
     table.sort(names)
     return table.concat(names, ",")
+end
+
+-- The names in an index list ({ n = ... }), in its order.
+local function index_names(list)
+    local out = {}
+    for i = 1, list.n do out[#out + 1] = list[i].Name end
+    return table.concat(out, ",")
 end
 
 test("indexes: several tidies, homes reports and reservation rebuilds read each item list once", function()
@@ -6062,62 +6571,66 @@ test("indexes: several tidies, homes reports and reservation rebuilds read each 
     end
     for _ = 1, 20 do w.reserve() end
     local items, containers = w.walks()
-    assert_eq(items, 1, "Item.ItemList walked once")
-    assert_eq(containers, 1, "Item.ContainerItems walked once")
+    assert_eq(items, 1, "Item.ItemList read once")
+    assert_eq(containers, 1, "Item.ContainerItems read once")
     assert_eq(w.passes.items, 1)
     assert_eq(w.passes.crate, 1)
-    assert_eq(Ownership.suit_count_mode(), "Count")
 end)
 
-test("indexes: with Count throwing, the length of one read decides; Count is tried once and items read once per change",
+test("indexes without item.created: each list is read at most once a second, and a change shows at the next read",
     function()
-    local w = indexed_world({ no_count = true })
+    local w = indexed_world({ fallback = true })
+    Ownership.ENUMERATION_CHECK_SECONDS = 1 -- as in the game
     local first = w.homes()
     assert_contains(first, "home of: one -> " .. BOT_NAME)
-    for _ = 1, 3 do
+    for _ = 1, 50 do
         assert_eq(w.homes(), first, "the same report")
-        assert_list(HomeLocker.tidy(), { "Nothing to tidy: every suit in a locker is where it belongs." })
+        assert_eq(HomeLocker.find_home(w.one), w.a)
+        Ownership.suit_index()
     end
-    for _ = 1, 20 do w.reserve() end
-    assert_eq(Ownership.suit_count_mode(), "enumeration")
-    assert_eq(w.item_stats.count_reads, 1, "a failing Count is not tried again")
-    assert_eq(w.container_stats.count_reads, 1)
-    assert_eq(w.passes.items, 1, "the items are classified once")
-    assert_eq(w.passes.crate, 1, "the containers are classified once")
-    local items, containers = w.walks()
-    assert_eq(items, 27, "one length read per use: 7 surveys, 20 rebuilds")
-    assert_eq(containers, 27)
-    -- With the once-a-second check on, uses inside that second read neither list again; a change shows up after it.
-    Ownership.ENUMERATION_CHECK_SECONDS = 1
-    for _ = 1, 50 do w.homes() end
-    local items_now, containers_now = w.walks()
-    assert_true(items_now <= items + 1, "at most one more item read inside the second: " .. items_now)
-    assert_true(containers_now <= containers + 1, "at most one more container read: " .. containers_now)
-    w.now = w.now + 1
-    w.homes()
-    local items_later = w.walks()
-    assert_eq(items_later, items_now + 1, "read again once the second has passed")
-    Ownership.ENUMERATION_CHECK_SECONDS = 0
+    assert_list({ w.walks() }, { 1, 1 }, "inside one second: each list read once")
+    assert_list({ w.passes.items, w.passes.crate }, { 1, 1 })
+    local c = make_locker("Locker C")
+    c.ID = 9003
     w.items[#w.items + 1] = home_suit("new")
-    assert_eq(suit_names(), "new,one,spare,two", "a longer list: rebuilt")
+    w.containers[#w.containers + 1] = c
+    assert_eq(suit_names(), "one,spare,two", "not seen inside the second")
+    assert_list({ w.walks() }, { 0, 0 })
+    w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
+    assert_eq(suit_names(), "new,one,spare,two", "a longer list at the next read: rebuilt from that read")
+    assert_contains(w.homes(), "Locker C")
+    assert_list({ w.walks() }, { 1, 1 })
     assert_eq(w.passes.items, 2)
-    assert_eq(w.passes.crate, 1, "the containers did not change")
-    local cabinet = make_locker("Cabinet", CABINET_TAGS)
-    w.containers[#w.containers + 1] = cabinet
+    w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
+    suit_names()
     w.homes()
-    assert_eq(w.passes.crate, 2, "a longer container list: rebuilt")
-    assert_eq(w.passes.items, 2)
-    assert_eq(w.item_stats.count_reads, 1)
+    assert_list({ w.walks() }, { 1, 1 })
+    assert_list({ w.passes.items, w.passes.crate }, { 2, 2 }, "the same length: read, not rebuilt")
+    Ownership.invalidate_suit_index()
+    suit_names()
+    assert_list({ w.walks() }, { 1, 0 }, "an invalidation reads at once")
+    local swapped = home_suit("swapped")
+    w.items[2] = swapped -- one made, one used up: the same length
+    w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
+    assert_eq(suit_names(), "new,one,spare,two", "the length does not show it")
+    w.now = w.now + Ownership.SUIT_INDEX_SECONDS
+    assert_eq(suit_names(), "new,spare,swapped,two", "the age limit does")
+    w.walks()
+    w.now = 0
+    suit_names()
+    assert_list({ w.walks() }, { 1, 0 }, "a clock that goes back: read again")
 end)
 
 test("suit index: a new suit is seen at once, a removed one drops out at once, owner and home are read fresh",
     function()
     local w = indexed_world()
     assert_eq(suit_names(), "one,spare,two")
-    w.items[#w.items + 1] = home_suit("new", "Newcomer")
-    assert_contains(w.homes(), "No home yet: new -> Newcomer", "the count changed: seen at once")
+    local new = home_suit("new")
+    w.create(new, false)
+    Ownership.set_suit_owner(new, "Newcomer")
+    assert_contains(w.homes(), "No home yet: new -> Newcomer", "item.created: seen at once")
     assert_eq(suit_names(), "new,one,spare,two")
-    assert_eq(w.walks(), 2)
+    assert_list({ w.walks() }, { 1, 1 }, "each list read once, by its first build")
     w.two.Removed = true
     assert_eq(suit_names(), "new,one,spare")
     assert_nil(string.find(w.homes(), "two ->", 1, true), "a removed suit drops out at once")
@@ -6126,7 +6639,7 @@ test("suit index: a new suit is seen at once, a removed one drops out at once, o
     assert_contains(w.homes(), "home of: one -> Someone Else", "the owner is read fresh")
     HomeLocker.set_home(w.one, w.b)
     assert_contains(w.homes(), "holds now: one -> Someone Else  <-- its home is Locker 2", "the home is read fresh")
-    assert_eq(w.walks(), 0, "none of these read Item.ItemList again")
+    assert_list({ w.walks() }, { 0, 0 }, "none of these read a list again")
 end)
 
 test("indexes: rebuilt after SUIT_INDEX_SECONDS and LOCKER_INDEX_SECONDS, or when the clock goes back", function()
@@ -6134,32 +6647,29 @@ test("indexes: rebuilt after SUIT_INDEX_SECONDS and LOCKER_INDEX_SECONDS, or whe
     assert_eq(suit_names(), "one,spare,two")
     w.homes()
     w.walks()
-    -- A suit and a suit locker swapped in without either count changing: seen only once the index is old.
-    w.items[4] = home_suit("swapped") -- unassigned: assigning it would drop the index (next test)
+    -- A suit and a suit locker swapped in without an item.created event: seen only once the index is old.
+    w.items[4] = home_suit("swapped") -- unassigned: assigning it would drop the index (see below)
     local c = make_locker("Locker C")
     c.ID = 9003
     w.containers[1] = c
     w.now = Ownership.SUIT_INDEX_SECONDS - 1
-    assert_eq(suit_names(), "one,spare,two", "same count, younger than the limit: the index stands")
+    assert_eq(suit_names(), "one,spare,two", "younger than the limit: the index stands")
     assert_nil(string.find(w.homes(), "Locker C", 1, true))
-    assert_eq(select(2, w.walks()), 0)
+    assert_list({ w.walks() }, { 0, 0 })
     w.now = Ownership.SUIT_INDEX_SECONDS
     assert_eq(Ownership.SUIT_INDEX_SECONDS, 300, "five minutes: the eight tidies after a dismiss rebuild nothing")
     assert_eq(HomeLocker.LOCKER_INDEX_SECONDS, 300)
-    assert_eq(suit_names(), "one,swapped,two", "at the age limit: rebuilt")
+    assert_eq(suit_names(), "one,swapped,two", "at the age limit, with no think hook: rebuilt in the call")
     assert_contains(w.homes(), "Locker C")
-    local items, containers = w.walks()
-    assert_eq(items, 1)
-    assert_eq(containers, 1)
+    assert_list({ w.walks() }, { 1, 1 })
     w.now = 0
     suit_names()
     w.homes()
-    items, containers = w.walks()
-    assert_eq(items, 1, "the clock went back: rebuilt")
-    assert_eq(containers, 1)
+    assert_list({ w.walks() }, { 1, 1 }, "the clock went back: rebuilt")
 end)
 
-test("indexes: each invalidation reads its list again; set_home lists a new home at once", function()
+test("indexes: each invalidation reads its list again; set_home keeps the locker index and lists a new home at once",
+    function()
     local w = indexed_world()
     w.AS.load_config = function() end
     w.AS.config_path = function() return "C:/Saves/AssignedSuits.json" end
@@ -6174,9 +6684,11 @@ test("indexes: each invalidation reads its list again; set_home lists a new home
     -- The crate is no suit locker, so it is in the locker index only once it carries a suithome tag.
     assert_nil(string.find(w.homes(), "Crate", 1, true))
     HomeLocker.set_home(w.spare, w.crate)
-    w.walks()
     assert_contains(w.homes(), "Crate (Airlock), 1 slot\n   home of: spare -> unassigned", "set_home: listed at once")
-    assert_list({ w.walks() }, { 0, 1 }, "set_home")
+    assert_eq(HomeLocker.find_home(w.spare), w.crate)
+    HomeLocker.set_home(w.spare, w.b)
+    assert_eq(HomeLocker.find_home(w.spare), w.b, "moved: the crate's tag is gone")
+    assert_list({ w.walks() }, { 0, 0 }, "set_home reads no list")
     HomeLocker.clear_homes()
     w.walks()
     w.homes()
@@ -6217,28 +6729,33 @@ test("suit index: HasTag is the prefilter; an item it can't be read for gets the
         "the full check runs only on a HasTag hit or a failed read")
 end)
 
-test("perf: the index rebuilds and cached reads, then the survey and reservation rebuild with warm indexes", function()
+test("perf: the stage timers first, then the index rebuilds and cached reads, the survey and reservation rebuild",
+    function()
     local w = indexed_world()
     local before = w.homes()
     Commands.console({ "perf" }, w.AS)
+    assert_eq(w.AS.logs[1], "Since the round started, worst single call first:")
     local labels = {}
     for _, line in ipairs(w.AS.logs) do labels[#labels + 1] = string.match(line, "^(.-): [%d.]+ ms$") end
     assert_list(labels, {
         "Suit list (reads every item)", "Suit list, cached", "Locker list (reads every container)",
         "Locker list, cached", "Locker and suit survey (each tidy, each homes report, each indoor suit put away)",
-        "Home reservation rebuild (at most once a second while bots put things away)",
+        "Home reservation rebuild (when bots start putting things away)",
         "Home lookup for an assigned suit (each container search by a bot holding one)",
     })
-    assert_eq(w.AS.logs[1], "Items: 7, containers: 3, diving suits: 3, suit lockers listed: 2. Average of 5 runs.")
-    assert_true(has_line(w.AS.logs, "Item count read: Count, container count read: Count."))
+    assert_true(has_line(w.AS.logs, "Items: 7, containers: 3, diving suits: 3, suit lockers listed: 2. Average of 5 "
+        .. "runs."))
+    assert_true(has_line(w.AS.logs, "New items: added as they are made; background upkeep: off."))
     assert_eq(w.homes(), before, "perf changes nothing")
     assert_eq(suit_names(), "one,spare,two")
     -- HomeLocker.perf on its own returns only HomeLocker lines (no pressure gate lines).
     local hl_only = table.concat(HomeLocker.perf(), "\n")
     assert_nil(string.find(hl_only, "Pressure gate", 1, true), "HomeLocker.perf has no gate lines")
-    w = indexed_world({ no_count = true })
+    w = indexed_world({ fallback = true })
+    Ownership.ENUMERATION_CHECK_SECONDS = 1
     Commands.console({ "perf" }, w.AS)
-    assert_true(has_line(w.AS.logs, "Item count read: by enumeration, container count read: by enumeration."))
+    assert_true(has_line(w.AS.logs, "New items: found by reading the lists at most once every 1 s; background upkeep: "
+        .. "off."))
     assert_eq(suit_names(), "one,spare,two")
     w = indexed_world()
     Ownership.clear_suit_owner(w.one)
@@ -6247,12 +6764,49 @@ test("perf: the index rebuilds and cached reads, then the survey and reservation
     assert_true(has_line(w.AS.logs, "Home lookup for an assigned suit: no assigned suit with a home."))
 end)
 
+test("perf: stage timers since round start, worst first and printed first, at two clock reads a stage; perf's own "
+    .. "runs do not count", function()
+    local w = indexed_world()
+    local reads = 0
+    local function clock()
+        reads = reads + 1
+        return w.now + reads * 0.001
+    end
+    Ownership.clock, HomeLocker.clock = clock, clock
+    Ownership.suit_index()
+    assert_eq(reads, 2, "a synchronous suit build reads the clock twice")
+    reads = 0
+    HomeLocker.find_home(w.one)
+    assert_eq(reads, 2, "a synchronous locker build too")
+    local suit = Ownership.stage("synchronous suit build")
+    assert_eq(suit.count, 1)
+    assert_eq(string.format("%.2f", suit.worst), "1.00", "timed from its own two reads")
+    Ownership.stage_add("settle", 0.004)
+    Ownership.stage_add("settle", 0.001)
+    Ownership.stage_add("scan path", 0.003)
+    local lines = Ownership.stage_lines()
+    assert_list(lines, {
+        "Since the round started, worst single call first:",
+        "  settle: worst 4.00 ms, 2 calls, 5.0 ms in all",
+        "  scan path: worst 3.00 ms, 1 call, 3.0 ms in all",
+        "  synchronous locker build: worst 1.00 ms, 1 call, 1.0 ms in all",
+        "  synchronous suit build: worst 1.00 ms, 1 call, 1.0 ms in all",
+        "  Not run: suit list copy, suit list chunk, locker list copy, locker list chunk, suit queue drain, "
+            .. "locker queue drain, reservation sync build, "
+            .. "reservation step, scan list, scan filter, pressure suit facts, pressure scan.",
+    })
+    Commands.console({ "perf" }, w.AS)
+    assert_list(Ownership.stage_lines(), lines, "perf's own rebuilds and timings are not counted")
+    for i = 1, #lines do assert_eq(w.AS.logs[i], lines[i], "printed first") end
+    assert_false(Ownership.stages_paused)
+end)
+
 test("suit index: assigning a suit the index lacks drops it, so the suit is listed at once", function()
     local w = indexed_world()
     assert_eq(suit_names(), "one,spare,two")
     w.walks()
     local swapped = home_suit("swapped")
-    w.items[4] = swapped -- same count: the index still has the spare
+    w.items[4] = swapped -- no item.created: the index still has the spare
     assert_eq(suit_names(), "one,spare,two")
     assert_true((Net.assign_suit(swapped, BOT_NAME, w.AS)), "assigned through the mod's assign path")
     assert_eq(suit_names(), "one,swapped,two", "listed at once")
@@ -6291,20 +6845,20 @@ test("find_home: searches only the locker index, a non-locker home included, and
     HomeLocker.set_home(w.spare, w.crate) -- a legacy home on a container that is no suit locker
     assert_eq(HomeLocker.find_home(w.spare), w.crate, "the non-locker home is found")
     assert_eq(HomeLocker.find_home(w.one), w.a)
-    w.containers[#w.containers + 1] = make_locker("Cabinet", CABINET_TAGS)
-    local cabinet = w.containers[#w.containers]
+    local cabinet = make_locker("Cabinet", CABINET_TAGS)
     local cabinet_tags = cabinet.GetTags
     local cabinet_reads = 0
     cabinet.GetTags = function()
         cabinet_reads = cabinet_reads + 1
         return cabinet_tags()
     end
-    w.now = w.now + 1
+    w.create(cabinet, true)
     assert_eq(HomeLocker.find_home(w.two), w.b)
-    assert_eq(cabinet_reads, 1, "read once, by the rebuild (is_locker), not by the lookup")
+    assert_eq(cabinet_reads, 1, "read once, from the queue (is_locker), not by the lookup")
     for _ = 1, 10 do HomeLocker.find_home(w.two) end
     assert_eq(cabinet_reads, 1, "a container outside the candidates is never read by find_home")
     assert_nil(HomeLocker.find_home(w.toolbox))
+    assert_list({ w.walks() }, { 0, 0 })
 end)
 
 test("find_home: the same home as the full scan for every suit in the report world, a non-locker home included",
@@ -6329,60 +6883,116 @@ test("find_home: the same home as the full scan for every suit in the report wor
     assert_false(HomeLocker.is_locker(cabinet))
 end)
 
-test("indexes: a round start or end drops both, so a new round's list of the same length is read", function()
+test("indexes: a round end drops both; a round start drops both and builds them in its hook, so a new round's list of "
+    .. "the same length is read there", function()
     local AS = run_init(false)
     assert_true(hook_by_id(_G.Hook, "AssignedSuits.IndexRoundStart") ~= nil)
     AS.Ownership.clock = function() return 0 end
     AS.HomeLocker.clock = function() return 0 end
-    local item_stats, container_stats
     _G.Item = {}
-    _G.Item.ItemList, item_stats = counted_list({ make_suit("old round") })
-    _G.Item.ContainerItems, container_stats = counted_list({ make_locker("Old") })
+    local item_stats = copied_list(_G.Item, "ItemList", { make_suit("old round") })
+    local container_stats = copied_list(_G.Item, "ContainerItems", { make_locker("Old") })
     local function names()
         local out = {}
         for _, row in ipairs(AS.Ownership.collect_suits()) do out[#out + 1] = row.name end
         return table.concat(out, ",")
     end
     assert_eq(names(), "old round")
-    assert_eq(item_stats.walks, 1)
+    assert_eq(item_stats.reads, 1)
     AS.HomeLocker.report()
     local current = "old round"
-    for _, event in ipairs({ "IndexRoundStart", "IndexRoundEnd" }) do
-        local old_container_walks = container_stats.walks
-        _G.Item.ItemList, item_stats = counted_list({ make_suit(event) })
+    for _, event in ipairs({ "IndexRoundEnd", "IndexRoundStart" }) do
+        local old_container_reads = container_stats.reads
+        item_stats = copied_list(_G.Item, "ItemList", { make_suit(event) })
         assert_eq(names(), current, "control: same count, so without the hook the old index stands")
         AS.HomeLocker.report()
-        assert_eq(container_stats.walks, old_container_walks, "control: the locker index stands")
+        assert_eq(container_stats.reads, old_container_reads, "control: the locker index stands")
+        AS.Ownership.stage_add("settle", 0.5)
         hook_by_id(_G.Hook, "AssignedSuits." .. event)()
+        local built = event == "IndexRoundStart" and 1 or 0
+        assert_eq(item_stats.reads, built, event .. ": items read in the hook")
+        assert_eq(container_stats.reads, old_container_reads + built, event .. ": containers read in the hook")
+        assert_eq(AS.Ownership.stage("settle") == nil, event == "IndexRoundStart", "a round start resets the timers")
         assert_eq(names(), event, event .. ": the new round's suit")
-        assert_eq(item_stats.walks, 1)
+        assert_eq(item_stats.reads, 1)
         AS.HomeLocker.report()
-        assert_eq(container_stats.walks, old_container_walks + 1, event .. ": the locker index too")
+        assert_eq(container_stats.reads, old_container_reads + 1, event .. ": the locker index too")
         current = event
     end
 end)
 
--- indexed_world with created-item tracking on (init.lua's item.created hook). w.create(item, is_container) is the game
--- creating an item: it joins the lists and the event fires.
+test("round start: a list that can't be read is logged and stops neither the other list nor the timers' reset; a "
+    .. "client or disabled home lockers read no containers", function()
+    local AS = run_init(false)
+    local start = hook_by_id(_G.Hook, "AssignedSuits.IndexRoundStart")
+    local logs = {}
+    AS.log = function(message) logs[#logs + 1] = tostring(message) end
+    _G.Item = {}
+    copied_list(_G.Item, "ItemList", {})
+    local containers = copied_list(_G.Item, "ContainerItems", { make_locker("A") })
+    getmetatable(_G.Item).copies.ItemList = function() error("items broke") end
+    AS.Ownership.stage_add("settle", 0.5)
+    start()
+    assert_eq(#logs, 1)
+    assert_contains(logs[1], "items broke")
+    assert_eq(containers.reads, 1, "the locker list is built")
+    assert_nil(AS.Ownership.stage("settle"))
+    copied_list(_G.Item, "ItemList", {})
+    AS.HomeLocker.disabled = true
+    start()
+    AS.HomeLocker.disabled, AS.HomeLocker.authoritative = false, false
+    start()
+    assert_eq(containers.reads, 1, "no container read")
+    AS.HomeLocker.authoritative = true
+    getmetatable(_G.Item).copies.ContainerItems = function() error("containers broke") end
+    start()
+    assert_eq(#logs, 2)
+    assert_contains(logs[2], "containers broke")
+end)
+
+test("without the think hook the status says FAILED and the calls do the work themselves", function()
+    local real = make_hook
+    make_hook = function(...)
+        local hook = real(...)
+        local add = hook.Add
+        hook.Add = function(event, id, fn)
+            if id == "AssignedSuits.IndexUpkeep" then error("no think") end
+            return add(event, id, fn)
+        end
+        return hook
+    end
+    local ok, AS = pcall(run_init, false)
+    make_hook = real
+    assert_true(ok, tostring(AS))
+    assert_false(AS.Ownership.background)
+    assert_contains(AS.patches["IndexUpkeep"], "FAILED: ")
+end)
+
+test("perf: an error inside it reaches the caller and the stage timers count again", function()
+    local w = indexed_world()
+    w.homes()
+    local real = Ownership.index_drop
+    local calls = 0
+    Ownership.index_drop = function(ix)
+        calls = calls + 1
+        if calls > 1 then error("drop broke") end -- the warm-up works, the timed run fails
+        real(ix)
+    end
+    local ok, err = pcall(HomeLocker.perf)
+    Ownership.index_drop = real
+    assert_false(ok)
+    assert_contains(tostring(err), "drop broke")
+    assert_false(Ownership.stages_paused)
+end)
+
+-- indexed_world, built once (both lists read), with the reads and passes counted from here.
 local function tracked_world(fn, opts)
     return function()
         local w = indexed_world(opts)
-        Ownership.created_items_tracked = true
-        local check_seconds = Ownership.ENUMERATION_CHECK_SECONDS
-        Ownership.ENUMERATION_CHECK_SECONDS = 1 -- as in the game
-        w.create = function(item, is_container)
-            w.items[#w.items + 1] = item
-            if is_container then w.containers[#w.containers + 1] = item end
-            Ownership.note_created_item(item)
-            HomeLocker.note_created_item(item)
-        end
         w.homes()
         w.walks()
         w.passes.items, w.passes.crate = 0, 0
-        local ok, err = pcall(fn, w)
-        Ownership.created_items_tracked = false
-        Ownership.ENUMERATION_CHECK_SECONDS = check_seconds
-        if not ok then error(err, 0) end
+        fn(w)
     end
 end
 
@@ -6399,6 +7009,25 @@ test("tracked indexes: items made and used up never walk the lists again", track
     assert_list({ w.walks() }, { 0, 0 }, "no list is walked")
     assert_list({ w.passes.items, w.passes.crate }, { 0, 0 }, "no old item is read")
     assert_eq(suit_names(), "one,spare,two")
+end))
+
+test("game lists: warm suit_index, deepdiving_index, find_home and before_find read no list, with or without the "
+    .. "think hook", tracked_world(function(w)
+    for round = 1, 2 do
+        Ownership.background = round == 2
+        for i = 1, 30 do
+            local tags = i % 5 == 0 and SUIT_TAGS or "smallitem"
+            local bar = make_item({ name = "Bar " .. round .. "." .. i, tags = tags })
+            w.create(bar, i % 2 == 0)
+            assert_true(Ownership.suit_index().n >= 3)
+            assert_true(Ownership.deepdiving_index().n >= 3)
+            assert_eq(HomeLocker.find_home(w.one), w.a)
+            w.reserve()
+            if i % 3 == 0 then bar.Removed = true end
+            w.think()
+        end
+    end
+    assert_list({ w.walks() }, { 0, 0 }, "no list read")
 end))
 
 test("tracked indexes: a new suit and a new locker are seen at once, tags read after the event", tracked_world(
@@ -6419,46 +7048,52 @@ test("tracked indexes: a new suit and a new locker are seen at once, tags read a
     assert_list({ w.walks() }, { 0, 0 })
 end))
 
-test("tracked indexes: a longer list the event did not explain, the time limit and a full queue still rebuild",
-    tracked_world(function(w)
+test("tracked indexes: a change the event did not report waits for the age rebuild; a full queue drops the index "
+    .. "only without the think hook", tracked_world(function(w)
     w.items[#w.items + 1] = home_suit("missed")
-    assert_eq(suit_names(), "missed,one,spare,two")
-    assert_list({ w.walks() }, { 1, 0 })
+    assert_eq(suit_names(), "one,spare,two", "no read of the list to notice it")
+    assert_list({ w.walks() }, { 0, 0 })
     w.now = w.now + Ownership.SUIT_INDEX_SECONDS
-    suit_names()
-    assert_list({ w.walks() }, { 1, 0 }, "the time limit")
-    for i = 1, Ownership.MAX_CREATED_ITEMS + 1 do Ownership.note_created_item(w.items[i % 4 + 1]) end
+    assert_eq(suit_names(), "missed,one,spare,two", "the time limit")
+    assert_list({ w.walks() }, { 1, 0 })
+    Ownership.MAX_CREATED_ITEMS = 3
+    Ownership.background = true
+    for i = 1, 5 do w.create(make_item({ name = "Box " .. i, tags = "smallitem" }), false) end
+    assert_eq(suit_names(), "missed,one,spare,two")
+    assert_list({ w.walks() }, { 0, 0 }, "kept while the think hook drains the queue")
+    Ownership.background = false
+    for i = 1, 5 do w.create(make_item({ name = "Crate " .. i, tags = "smallitem" }), false) end
     assert_eq(suit_names(), "missed,one,spare,two", "nothing listed twice")
-    assert_list({ w.walks() }, { 1, 0 }, "a full queue")
+    assert_list({ w.walks() }, { 1, 0 }, "without it a full queue drops the index")
 end))
 
-test("tracked indexes: init turns tracking on with its item.created hook", function()
+test("tracked indexes: init turns tracking and the think hook on", function()
     local AS = run_init(false)
     assert_true(AS.Ownership.created_items_tracked)
+    assert_true(AS.Ownership.background)
+    assert_eq(AS.patches["NewItems"], "on")
+    assert_eq(AS.patches["IndexUpkeep"], "on")
     _G.Item = { ItemList = {}, ContainerItems = {} }
     assert_eq(#AS.Ownership.suit_index(), 0)
     local suit = make_suit("made later")
     _G.Item.ItemList[1] = suit
     hook_by_id(_G.Hook, "AssignedSuits.IndexItemCreated")(suit)
     assert_eq(AS.Ownership.suit_index()[1], suit)
-    assert_eq(AS.patches["NewItems"], "on")
 end)
 
 test("tracked indexes: init's hook feeds the locker list too", tracked_world(function(w)
     run_init(false)
     local hook = hook_by_id(_G.Hook, "AssignedSuits.IndexItemCreated")
-    _G.Item.ItemList, _G.Item.ContainerItems = counted_list(w.items), nil
-    local stats
-    _G.Item.ContainerItems, stats = counted_list(w.containers)
+    local stats = copied_list(_G.Item, "ContainerItems", w.containers)
     AssignedSuits.HomeLocker.authoritative = true
     AssignedSuits.HomeLocker.report()
-    local walks = stats.walks
+    local reads = stats.reads
     local locker = make_locker("Locker C")
     locker.ID = 9003
     w.items[#w.items + 1], w.containers[#w.containers + 1] = locker, locker
     hook(locker)
     assert_contains(table.concat(AssignedSuits.HomeLocker.report(), "\n"), "Locker C")
-    assert_eq(stats.walks, walks, "the container list is not read again")
+    assert_eq(stats.reads, reads, "the container list is not read again")
 end))
 
 test("tracked indexes: a new container that got a removed home locker's ID still takes other items", tracked_world(
@@ -6490,57 +7125,26 @@ test("tracked indexes: assigning a suit that is still queued does not rebuild th
     assert_list({ w.walks() }, { 0, 0 })
 end))
 
-test("tracked indexes: a missed suit is found although earlier items were made and used up", tracked_world(function(w)
-    for i = 1, 5 do
-        local bar = make_item({ name = "Bar " .. i, tags = "smallitem" })
-        w.create(bar, false)
-        suit_names()
-        bar.Removed = true
-        table.remove(w.items)
-        suit_names()
-    end
-    w.walks()
-    w.items[#w.items + 1] = home_suit("missed")
-    assert_eq(suit_names(), "missed,one,spare,two")
+test("tracked indexes: removed items are pruned at each drain and otherwise once a second; a new item that got a "
+    .. "removed one's ID", tracked_world(function(w)
+    local old = home_suit("old")
+    w.create(old, false)
+    assert_eq(index_names(Ownership.suit_index()), "one,two,spare,old")
+    old.Removed = true
+    assert_eq(index_names(Ownership.suit_index()), "one,two,spare,old", "inside the second it may stay (callers check)")
+    w.now = w.now + Ownership.PRUNE_SECONDS
+    assert_eq(index_names(Ownership.suit_index()), "one,two,spare", "pruned once a second has passed")
+    local gone = home_suit("gone")
+    w.create(gone, false)
+    assert_eq(index_names(Ownership.deepdiving_index()), "one,two,spare,gone")
+    gone.Removed = true
+    local heir = home_suit("heir")
+    heir.ID = gone.ID -- the game gives a removed item's ID to the next new one
+    w.create(heir, false)
+    assert_eq(index_names(Ownership.suit_index()), "one,two,spare,heir", "the drain prunes before it adds")
+    assert_eq(index_names(Ownership.deepdiving_index()), "one,two,spare,heir")
+    assert_list({ w.walks() }, { 0, 0 })
 end))
-
--- Count can't be read: the lists are counted at most once a second, so reads in between see an old count.
-test("tracked indexes, counting by enumeration: items made and used up cause no rebuild", tracked_world(function(w)
-    for i = 1, 12 do
-        local box = make_item({ name = "Box " .. i, tags = "smallitem" })
-        w.create(box, true)
-        w.homes() -- old count: the new item is read, the count catches up later
-        w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
-        w.homes()
-        if i % 3 == 0 then
-            box.Removed = true
-            table.remove(w.items)
-            table.remove(w.containers)
-            w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
-            w.homes()
-        end
-    end
-    assert_list({ w.passes.items, w.passes.crate }, { 0, 0 })
-end, { no_count = true }))
-
-test("tracked indexes, counting by enumeration: a missed suit and locker are found at the next count", tracked_world(
-    function(w)
-    local box = make_item({ name = "Box", tags = "smallitem" })
-    w.create(box, true)
-    w.homes()
-    box.Removed = true
-    table.remove(w.items)
-    table.remove(w.containers)
-    w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
-    w.homes()
-    local locker = make_locker("Locker M")
-    locker.ID = 9003
-    w.items[#w.items + 1] = home_suit("missed")
-    w.containers[#w.containers + 1] = locker
-    w.now = w.now + Ownership.ENUMERATION_CHECK_SECONDS
-    assert_eq(suit_names(), "missed,one,spare,two")
-    assert_contains(w.homes(), "Locker M")
-end, { no_count = true }))
 
 test("tracked indexes: a suit removed before its first read is never listed; an unreadable item is kept for safety",
     tracked_world(function(w)
@@ -6548,7 +7152,7 @@ test("tracked indexes: a suit removed before its first read is never listed; an 
     w.create(gone, false)
     gone.Removed = true
     table.remove(w.items)
-    assert_eq(#Ownership.suit_index(), 3)
+    assert_eq(Ownership.suit_index().n, 3)
     local odd = make_item({ name = "odd" })
     odd.HasTag = function() error("cannot read") end
     w.create(odd, false)
@@ -6556,6 +7160,521 @@ test("tracked indexes: a suit removed before its first read is never listed; an 
     for _, item in ipairs(Ownership.deepdiving_index()) do found = found or item == odd end
     assert_true(found, "the pressure gate still sees it")
 end))
+
+test("background rebuild: an old index is served while the think hook reads the list once and walks it over frames; "
+    .. "suits made and removed before, during and after are in it once, as a rebuild in one call has them",
+    tracked_world(function(w)
+    Ownership.background = true
+    Ownership.INDEX_BUDGET_SECONDS = 0 -- one chunk a frame
+    Ownership.INDEX_CHUNK = 2
+    local before = home_suit("before")
+    w.create(before, false)
+    assert_eq(index_names(Ownership.suit_index()), "one,two,spare,before")
+    local missed = home_suit("missed") -- no item.created: only a read of the list finds it
+    w.items[#w.items + 1] = missed
+    w.now = w.now + Ownership.SUIT_INDEX_SECONDS
+    assert_eq(index_names(Ownership.suit_index()), "one,two,spare,before", "the old index is served")
+    assert_list({ w.walks() }, { 0, 0 }, "and the list is not read in the call")
+    local passes = w.passes.items
+    w.think()
+    assert_list({ w.walks() }, { 1, 0 }, "frame 1: the list is read")
+    assert_eq(w.passes.items, passes, "and nothing else is done in that frame")
+    w.think()
+    assert_eq(w.passes.items, passes + 1, "frame 2: the walk starts with the toolbox")
+    local during = home_suit("during")
+    w.create(during, false)
+    w.two.Removed = true
+    table.remove(w.items, 3)
+    local frames = 2
+    while frames < 20 and not string.find(index_names(Ownership.suit_index()), "missed", 1, true) do
+        assert_true(string.find(index_names(Ownership.suit_index()), "during", 1, true) ~= nil,
+            "the old index takes new suits meanwhile")
+        w.think()
+        frames = frames + 1
+    end
+    assert_eq(frames, 6, "nine items, two a frame")
+    assert_list({ w.walks() }, { 0, 0 }, "read once")
+    local after = home_suit("after")
+    w.create(after, false)
+    local suits, dd = index_names(Ownership.suit_index()), index_names(Ownership.deepdiving_index())
+    assert_eq(suits, "one,spare,before,missed,during,after", "each once, oldest first, the removed one gone")
+    assert_eq(dd, suits)
+    for _ = 1, 5 do
+        w.think()
+        Ownership.suit_index()
+    end
+    assert_list({ w.walks() }, { 0, 0 }, "a finished rebuild is new: no other follows it")
+    Ownership.invalidate_suit_index()
+    assert_eq(index_names(Ownership.suit_index()), suits, "the same as a rebuild in one call")
+    assert_eq(index_names(Ownership.deepdiving_index()), dd)
+end))
+
+test("background rebuild: one list read a frame and nothing else in it; an invalidation drops the rebuild",
+    tracked_world(function(w)
+    Ownership.background = true
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    Ownership.INDEX_CHUNK = 2
+    w.now = w.now + Ownership.SUIT_INDEX_SECONDS
+    w.homes() -- both indexes are old: both rebuilds are asked for
+    assert_list({ w.walks() }, { 0, 0 })
+    w.think()
+    assert_list({ w.walks() }, { 1, 0 }, "frame 1: the item list only")
+    local crate = w.passes.crate
+    w.think()
+    assert_list({ w.walks() }, { 0, 1 }, "frame 2: the container list only")
+    assert_eq(w.passes.crate, crate, "no walk in a frame that read a list")
+    w.think()
+    w.think()
+    Ownership.invalidate_suit_index()
+    HomeLocker.invalidate_locker_index()
+    for _ = 1, 10 do w.think() end
+    assert_list({ w.walks() }, { 0, 0 }, "the rebuilds were dropped")
+    assert_eq(suit_names(), "one,spare,two")
+    assert_list({ w.walks() }, { 1, 0 }, "a call that finds no index builds it at once")
+    assert_eq(Ownership.stage("suit list copy").count, 1)
+    assert_eq(Ownership.stage("locker list copy").count, 1)
+    assert_true(Ownership.stage("suit list chunk").count >= 1)
+end))
+
+test("background rebuild: a container that becomes a home behind the walk is listed after the swap", tracked_world(
+    function(w)
+    Ownership.background = true
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    Ownership.INDEX_CHUNK = 1
+    local cabinet = make_locker("Cabinet", CABINET_TAGS) -- no suit locker: only a home tag lists it
+    table.insert(w.containers, 1, cabinet)
+    table.insert(w.items, 1, cabinet)
+    HomeLocker.invalidate_locker_index()
+    HomeLocker.locker_list()
+    w.now = w.now + HomeLocker.LOCKER_INDEX_SECONDS
+    HomeLocker.locker_list() -- old: a rebuild is asked for
+    w.think()
+    w.think() -- the walk passes the cabinet
+    assert_true(HomeLocker.set_home(w.one, cabinet))
+    for _ = 1, 40 do
+        HomeLocker.locker_list()
+        w.think()
+    end
+    assert_true(HomeLocker.find_home(w.one) == cabinet, "the new home is found")
+end))
+
+test("think hook: drains a waiting queue a chunk a frame; a caller that asks drains the rest", tracked_world(
+    function(w)
+    Ownership.background = true
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    Ownership.INDEX_CHUNK = 2
+    local read = 0
+    for i = 1, 7 do
+        local bar = make_item({ name = "Bar " .. i, tags = "smallitem" })
+        local has_tag = bar.HasTag
+        bar.HasTag = function(t)
+            if t == "deepdiving" then read = read + 1 end
+            return has_tag(t)
+        end
+        w.create(bar, false)
+    end
+    w.think()
+    assert_eq(read, 2, "one chunk in a frame")
+    w.think()
+    assert_eq(read, 4)
+    assert_eq(suit_names(), "one,spare,two")
+    assert_eq(read, 7, "the caller drained the rest, so its answer is complete")
+    w.think()
+    assert_eq(read, 7)
+    assert_list({ w.walks() }, { 0, 0 })
+end))
+
+test("think hook: idle, it reads neither clock nor list; it stops refreshing the reserved homes once nobody asks",
+    tracked_world(function(w)
+    Ownership.background = true
+    local function broken_clocks()
+        Ownership.clock = function() error("clock read") end
+        HomeLocker.clock = function() error("clock read") end
+        getmetatable(_G.Item).__index = function() error("list read") end
+    end
+    local clock, hl_clock, index = Ownership.clock, HomeLocker.clock, getmetatable(_G.Item).__index
+    broken_clocks()
+    for _ = 1, 5 do w.think() end
+    Ownership.clock, HomeLocker.clock, getmetatable(_G.Item).__index = clock, hl_clock, index
+    HomeLocker.reserved_homes()
+    w.think()
+    w.now = w.now + HomeLocker.RESERVE_IDLE_SECONDS
+    w.think() -- nobody asked: the set is dropped
+    broken_clocks()
+    for _ = 1, 5 do w.think() end
+    Ownership.clock, HomeLocker.clock, getmetatable(_G.Item).__index = clock, hl_clock, index
+    local builds = Ownership.stage("reservation sync build").count
+    HomeLocker.reserved_homes()
+    assert_eq(Ownership.stage("reservation sync build").count, builds + 1, "dropped: the next ask builds it")
+end))
+
+-- The reserved homes as "container=suit+suit;...".
+local function described(homes)
+    local out = {}
+    for _, home in ipairs(homes) do
+        local names = {}
+        for _, suit in ipairs(home.suits) do names[#names + 1] = suit.Name end
+        out[#out + 1] = home.container.Name .. "=" .. table.concat(names, "+")
+    end
+    return table.concat(out, ";")
+end
+
+test("reserved homes: refreshed in steps by the think hook while asked for, the last set served meanwhile, the same "
+    .. "as a one-call build; built in the call only when there is none or it is too old", tracked_world(function(w)
+    local three = home_suit("three")
+    w.create(three, false)
+    Ownership.set_suit_owner(three, "Third")
+    HomeLocker.set_home(three, w.crate)
+    Ownership.background = true
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    HomeLocker.RESERVE_STEP = 1
+    local function builds() return Ownership.stage("reservation sync build").count end
+    -- set_home added the crate to the locker index, after A and B.
+    assert_eq(described(HomeLocker.reserved_homes()), "Locker A=one;Locker B=two;Crate=three")
+    assert_eq(builds(), 1, "none yet: built in the call")
+    w.now = w.now + HomeLocker.RESERVE_CACHE_SECONDS
+    Ownership.clear_suit_owner(w.two)
+    assert_eq(described(HomeLocker.reserved_homes()), "Locker A=one;Locker B=two;Crate=three",
+        "the old set is served while it is refreshed")
+    local frames = 0
+    while frames < 30 and described(HomeLocker.reserved_homes()) ~= "Locker A=one;Crate=three" do
+        w.think()
+        frames = frames + 1
+    end
+    assert_eq(frames, 7, "a step a frame: three lockers, then the four suits")
+    assert_eq(builds(), 1, "no build in a call")
+    assert_eq(Ownership.stage("reservation step").count, 7)
+    local stepped = described(HomeLocker.reserved_homes())
+    Ownership.background = false
+    w.now = w.now + HomeLocker.RESERVE_CACHE_SECONDS
+    assert_eq(described(HomeLocker.reserved_homes()), stepped, "a one-call build gives the same set")
+    assert_eq(builds(), 2, "without the think hook: built in the call once a second old")
+    Ownership.background = true
+    w.now = w.now + HomeLocker.RESERVE_MAX_SECONDS
+    HomeLocker.reserved_homes()
+    assert_eq(builds(), 3, "older than RESERVE_MAX_SECONDS: built in the call")
+    HomeLocker.set_home(w.spare, w.b)
+    assert_eq(described(HomeLocker.reserved_homes()), "Locker A=one;Crate=three", "set_home: built again")
+    assert_eq(builds(), 4)
+    assert_list({ w.walks() }, { 0, 0 })
+end))
+
+-- One FindSuitableContainer Before call (the reservation, then the watch) for the spare at w.now.
+local function ask_find(w)
+    local ptable, writes, values = find_ptable(w.bot, w.spare, nil, nil)
+    w.hook.patches["AssignedSuits.HomeLockerReserve"].fn(nil, ptable)
+    return writes, values
+end
+
+-- Asks until the answer is not "still searching", with next_frame() (one frame of think hooks) after each wait, which
+-- must be false with the out slot null. Returns the answer's writes and values and the number of waits.
+local function wait_for_answer(w, next_frame)
+    for waits = 0, 50 do
+        local writes, values = ask_find(w)
+        if values.ReturnValue ~= false then return writes, values, waits end
+        assert_true(values.PreventExecution, "vanilla is held off while it waits")
+        assert_list(writes, { "ReturnValue", "PreventExecution" }, "a wait writes no slot")
+        assert_nil(values.suitableContainer, "a wait leaves the out slot null")
+        next_frame()
+    end
+    error("the search never got an answer")
+end
+
+-- tracked_world with the think hook on and both homed suits out of their lockers, so A and B are held and the spare
+-- goes to the crate.
+local function waiting_world(fn)
+    return tracked_world(function(w)
+        w.one.Container, w.two.Container = nil, nil
+        Ownership.background = true
+        fn(w)
+    end)
+end
+
+test("reserved homes, think hook on: a search with no set waits (false, the slot null) while the think hook builds "
+    .. "it, then gets what a one-call build gives; the set is never built in the call", waiting_world(function(w)
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    HomeLocker.RESERVE_STEP = 1
+    local _, values, waits = wait_for_answer(w, function() w.think() end)
+    assert_eq(waits, 5, "a step a frame: two lockers, then three suits")
+    assert_true(values.ReturnValue)
+    assert_eq(values.suitableContainer, w.crate)
+    assert_nil(Ownership.stage("reservation sync build"), "never built in the call")
+    assert_eq(Ownership.stage("reservation step").count, 5)
+    Ownership.background = false
+    w.now = w.now + HomeLocker.RESERVE_CACHE_SECONDS
+    local _, one_call = ask_find(w)
+    assert_eq(Ownership.stage("reservation sync build").count, 1, "control: built in the call")
+    assert_true(one_call.ReturnValue)
+    assert_eq(one_call.suitableContainer, values.suitableContainer, "the same container")
+end))
+
+test("reserved homes: a waiting search gets its step first every frame, through a new item every frame, both list "
+    .. "copies and the rebuilds' walks", waiting_world(function(w)
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    HomeLocker.RESERVE_STEP = 1
+    w.now = w.now + Ownership.SUIT_INDEX_SECONDS -- both indexes are old: their rebuilds start
+    local made = 0
+    local _, values, waits = wait_for_answer(w, function()
+        made = made + 1
+        w.create(make_item({ name = "Bar " .. made, tags = "smallitem" }), false)
+        w.think()
+    end)
+    assert_eq(waits, 5, "the same five frames as with nothing else to do")
+    assert_eq(values.suitableContainer, w.crate)
+    assert_nil(Ownership.stage("reservation sync build"))
+    assert_eq(Ownership.stage("suit list copy").count, 1, "control: the item list was copied meanwhile")
+    assert_eq(Ownership.stage("locker list copy").count, 1, "and the container list")
+end))
+
+test("reserved homes: a search waits at most RESERVE_WAIT_SECONDS, then the set is built in its call; at once when "
+    .. "the background work stops mid-wait", waiting_world(function(w)
+    local _, values = ask_find(w)
+    assert_false(values.ReturnValue, "no think frame: it waits")
+    w.now = w.now + HomeLocker.RESERVE_WAIT_SECONDS / 2
+    _, values = ask_find(w)
+    assert_false(values.ReturnValue, "still inside the wait")
+    w.now = w.now + HomeLocker.RESERVE_WAIT_SECONDS / 2
+    _, values = ask_find(w)
+    assert_true(values.ReturnValue, "a second: built in the call")
+    assert_eq(values.suitableContainer, w.crate)
+    assert_eq(Ownership.stage("reservation sync build").count, 1)
+    HomeLocker.set_home(w.one, w.a)
+    _, values = ask_find(w)
+    assert_false(values.ReturnValue, "the set is gone: it waits again")
+    Ownership.stop_background()
+    _, values = ask_find(w)
+    assert_true(values.ReturnValue, "the background work stopped: built in the call")
+    assert_eq(values.suitableContainer, w.crate)
+    assert_eq(Ownership.stage("reservation sync build").count, 2)
+end))
+
+test("reserved homes: set_home mid-wait starts the build again and an open scan job is kept; set_home every frame "
+    .. "cannot hold a search past RESERVE_WAIT_SECONDS", waiting_world(function(w)
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    HomeLocker.RESERVE_STEP = 1
+    HomeLocker.SCAN_BUDGET_SECONDS = 0 -- the scan runs a step a frame, in its think hook
+    ask_find(w)
+    for _ = 1, 5 do w.think() end
+    local _, values = ask_find(w)
+    assert_false(values.ReturnValue, "the scan runs on")
+    assert_eq(HomeLocker.open_scans(), 1, "control: a scan job is open")
+    HomeLocker.set_home(w.one, w.a)
+    _, values = ask_find(w)
+    assert_false(values.ReturnValue)
+    assert_eq(HomeLocker.open_scans(), 1, "the set is gone; the scan job is kept")
+    _, values = wait_for_answer(w, function()
+        w.think()
+        scan_think(w)
+    end)
+    assert_eq(values.suitableContainer, w.crate)
+    assert_eq(HomeLocker.open_scans(), 0, "answered once, the job dropped")
+    assert_nil(Ownership.stage("reservation sync build"))
+    HomeLocker.SCAN_BUDGET_SECONDS = SCAN_BUDGET
+    HomeLocker.set_home(w.one, w.a)
+    local held
+    _, values, held = wait_for_answer(w, function()
+        HomeLocker.set_home(w.one, w.a)
+        w.think()
+        w.now = w.now + HomeLocker.RESERVE_WAIT_SECONDS / 4
+    end)
+    assert_eq(held, 4, "the wait still ends after RESERVE_WAIT_SECONDS")
+    assert_eq(values.suitableContainer, w.crate)
+    assert_eq(Ownership.stage("reservation sync build").count, 1)
+end))
+
+test("reserved homes: reserve_off, home lockers disabled and a round end mid-wait leave no wait behind; the next "
+    .. "search waits afresh", waiting_world(function(w)
+    local function check(label, stop, restart)
+        local _, values = ask_find(w)
+        assert_false(values.ReturnValue, label .. ": control, it waits")
+        stop()
+        w.think()
+        restart()
+        w.now = w.now + HomeLocker.RESERVE_WAIT_SECONDS -- long after that wait began
+        _, values = ask_find(w)
+        assert_false(values.ReturnValue, label .. ": a new search waits afresh")
+        for _ = 1, 20 do w.think() end
+        _, values = ask_find(w)
+        assert_eq(values.suitableContainer, w.crate, label)
+        HomeLocker.set_home(w.one, w.a) -- no set for the next check
+    end
+    check("reserve_off", function() HomeLocker.reserve_off = true end,
+        function() HomeLocker.reserve_off = false end)
+    check("disabled", function() HomeLocker.disabled = true end, function() HomeLocker.disabled = false end)
+    check("round end", function()
+        Ownership.invalidate_suit_index()
+        HomeLocker.invalidate_locker_index()
+    end, function() end)
+    assert_nil(Ownership.stage("reservation sync build"), "never built in a call")
+end))
+
+test("reserved homes, think hook on: 20 s of searches, a quiet spell among them, never build the set in a call",
+    waiting_world(function(w)
+    local waits = 0
+    for at = 1, 1200 do
+        w.now = w.now + 1 / 60
+        if at <= 300 or at > 720 then -- 7 s with no search: the set is dropped
+            local _, values = ask_find(w)
+            if values.ReturnValue == false then waits = waits + 1 end
+        end
+        w.think()
+    end
+    assert_nil(Ownership.stage("reservation sync build"), "never built in a call")
+    assert_eq(waits, 2, "one frame at the start and one after the quiet spell")
+    local steps = Ownership.stage("reservation step").count
+    assert_true(steps > 15, "refreshed while asked for")
+    assert_true(steps < 60, "and about once a second, not every frame: " .. steps)
+end))
+
+test("reserved homes: a clock that goes back restarts a wait and drops an idle set", waiting_world(function(w)
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    w.now = 100
+    local _, first = ask_find(w)
+    assert_false(first.ReturnValue, "control: waits")
+    w.now = 10
+    local _, second = ask_find(w)
+    assert_false(second.ReturnValue)
+    w.now = 10 + HomeLocker.RESERVE_WAIT_SECONDS
+    ask_find(w)
+    assert_eq(Ownership.stage("reservation sync build").count, 1, "one second from the new time")
+    w.now = 5
+    w.think()
+    local _, third = ask_find(w)
+    assert_false(third.ReturnValue, "the set from a later time was dropped")
+end))
+
+test("reserved homes: an error in the refresh switches off only the reservation; the lists' upkeep goes on",
+    waiting_world(function(w)
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    local _, values = ask_find(w)
+    assert_false(values.ReturnValue, "control: waits")
+    local real = Ownership.suit_index
+    Ownership.suit_index = function() error("refresh broke") end
+    local ok, err = pcall(function() for _ = 1, 6 do w.think() end end)
+    Ownership.suit_index = real
+    assert_true(ok, tostring(err))
+    assert_true(Ownership.background)
+    assert_contains(w.AS.patches["HomeLockerReserve"], "refresh broke")
+    assert_eq(#w.AS.once, 1)
+    local _, after = ask_find(w)
+    assert_nil(after.PreventExecution, "vanilla runs untouched")
+end))
+
+test("reserved homes: with no home tag anywhere the wait is as short as the pass over 30 suit lockers; then vanilla "
+    .. "runs untouched", waiting_world(function(w)
+    HomeLocker.clear_homes()
+    for i = 1, 28 do w.create(make_locker("Locker " .. i), true) end
+    assert_eq(HomeLocker.locker_list().n, 30, "control: 30 suit lockers")
+    local writes, values, waits = wait_for_answer(w, function() w.think() end)
+    assert_eq(waits, 1, "the whole pass in one frame's budget")
+    assert_eq(#writes, 0, "nothing reserved: vanilla runs")
+    assert_nil(values.PreventExecution)
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    w.now = w.now + HomeLocker.RESERVE_IDLE_SECONDS
+    w.think() -- nobody asked: the set is dropped
+    local _, _, slow = wait_for_answer(w, function() w.think() end)
+    assert_eq(slow, 30, "a budget used up by each step: RESERVE_STEP lockers a frame")
+end))
+
+test("watch: a search waiting for the reserved homes is not recorded as an answer; the answer once", waiting_world(
+    function(w)
+    Watch.install(w.AS, true)
+    Watch.start(w.AS)
+    Ownership.INDEX_BUDGET_SECONDS = 0
+    HomeLocker.RESERVE_STEP = 1
+    local waits = 0
+    for _ = 1, 20 do
+        local chain = run_chain(w, w.spare, nil, w.a)
+        if chain.result == true then break end
+        waits = waits + 1
+        w.think()
+    end
+    assert_eq(waits, 5, "control: five waits")
+    local timeline = section(Watch.report(), "Timeline:")
+    assert_false(has_line(timeline, "vanilla pick"), "a wait is not vanilla's pick, which never ran")
+    assert_false(has_line(timeline, "no container"), "nor \"no container\"")
+    local diverted = 0
+    for _, line in ipairs(timeline) do
+        if string.find(line, "diverted from a reserved home to Crate", 1, true) then diverted = diverted + 1 end
+    end
+    assert_eq(diverted, 1, "the answer, once")
+end))
+
+test("a bot outside every sub: no error, no tier, vanilla's search as it is", function()
+    local AS, hook = install_ai()
+    local s = tier_items()
+    local bot = make_bot(BOT_NAME, s.list)
+    bot.Submarine = nil
+    local obj = make_objective(bot)
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_false(AI.disabled, table.concat(AS.once, " / "))
+    assert_nil(check_item(hook, obj, s.other))
+end)
+
+test("a suit on another sub, or removed, does not count for the bot's search", function()
+    local _, hook = install_ai()
+    local s = tier_items()
+    local bot = make_bot(BOT_NAME, { s.free })
+    local elsewhere = make_suit("away", BOT_NAME)
+    local gone = make_suit("gone", BOT_NAME)
+    gone.Removed = true
+    _G.Item.ItemList = { elsewhere, gone, s.free }
+    bot.Submarine = sub_holding({ gone, s.free })
+    local found = AI.deepdiving_on_sub(bot.Submarine, Ownership)
+    assert_eq(#found, 1)
+    assert_true(found[1] == s.free)
+    local obj = make_objective(bot)
+    run_patch(hook, "FindTargetItemBefore", obj)
+    assert_nil(check_item(hook, obj, s.free), "its own suit is not on this sub: an unassigned one is the best tier")
+end)
+
+test("FindTargetItemBefore reads neither Item.ItemList nor Item.ContainerItems, on a new search or later frames",
+    function()
+    local _, hook = install_ai()
+    _G.Item = {}
+    local s = tier_items()
+    local bot = make_bot(BOT_NAME, s.list)
+    _G.Item = {}
+    local items = copied_list(_G.Item, "ItemList", s.list)
+    local containers = copied_list(_G.Item, "ContainerItems", {})
+    Ownership.created_items_tracked = true
+    Ownership.suit_index() -- round start builds it
+    items.reads = 0
+    local obj = make_objective(bot)
+    for _ = 1, 3 do run_patch(hook, "FindTargetItemBefore", obj) end
+    assert_false(AI.disabled)
+    assert_true(obj.EvaluateAllItems, "control: the search is steered")
+    assert_list({ items.reads, containers.reads }, { 0, 0 })
+    assert_eq(bot.Submarine.scans, 1, "the sub is looked over once, for the new search")
+end)
+
+test("think hook: an error stops the background work, logged once; the calls then do the work themselves", function()
+    local AS = run_init(false)
+    local think = hook_by_id(_G.Hook, "AssignedSuits.IndexUpkeep")
+    local logs = {}
+    AS.log = function(message) logs[#logs + 1] = tostring(message) end
+    local now = 0
+    AS.Ownership.clock = function() return now end
+    _G.Item = {}
+    local items = { make_suit("first") }
+    copied_list(_G.Item, "ItemList", items)
+    assert_eq(AS.Ownership.suit_index().n, 1)
+    now = AS.Ownership.SUIT_INDEX_SECONDS
+    assert_eq(AS.Ownership.suit_index().n, 1, "old: served, a rebuild asked for")
+    getmetatable(_G.Item).copies.ItemList = function() error("list broke") end
+    think()
+    think()
+    assert_false(AS.Ownership.background)
+    assert_contains(AS.patches["IndexUpkeep"], "OFF: ")
+    assert_contains(AS.patches["IndexUpkeep"], "list broke")
+    assert_eq(#logs, 1, "logged once")
+    items[2] = make_suit("second")
+    local stats = copied_list(_G.Item, "ItemList", items)
+    assert_eq(AS.Ownership.suit_index().n, 2, "the old index is rebuilt in the call")
+    assert_eq(stats.reads, 1)
+    think()
+    assert_eq(stats.reads, 1, "the think hook does nothing more")
+end)
 
 -- Tests: PressureGate (ranking diving suits for other AI mods such as Crew Initiative) ----------------------
 
@@ -6688,6 +7807,36 @@ local function make_pressure_world(opts)
     }
 end
 
+-- Counts every read of a field or method of `suit` from now on, by name, in the table it returns.
+local function count_reads(suit)
+    local reads, fields = {}, {}
+    for key, value in pairs(suit) do fields[key] = value end
+    for key in pairs(fields) do suit[key] = nil end
+    setmetatable(suit, {
+        __index = function(_, key)
+            reads[key] = (reads[key] or 0) + 1
+            return fields[key]
+        end,
+        __newindex = function(_, key, value) fields[key] = value end,
+    })
+    return reads
+end
+
+-- "<table number>.<name>=<count>" for every read in count_reads' tables, sorted; empties the tables.
+local function take_reads(...)
+    local out = {}
+    for i, reads in ipairs({ ... }) do
+        local keys = {}
+        for key, count in pairs(reads) do
+            keys[#keys + 1] = key
+            out[#out + 1] = i .. "." .. key .. "=" .. count
+        end
+        for _, key in ipairs(keys) do reads[key] = nil end
+    end
+    table.sort(out)
+    return table.concat(out, ",")
+end
+
 test("pressure gate: gate conditions, one at a time", function()
     local w = make_pressure_world()
     -- Baseline: all conditions hold -> unassigned suit demoted below own suit.
@@ -6794,8 +7943,10 @@ end)
 
 test("pressure gate: safe-at-depth rule silences gate when any candidate fails pressure check", function()
     local w = make_pressure_world()
-    -- Own comes first in ItemList and IS suitable; other comes last and is UNSUITABLE.
+    -- Own comes first in ItemList and IS suitable; other comes last and is UNSUITABLE (distinct prefab so the
+    -- per-scan (prefab, rating) dedupe checks it independently).
     -- The scan must not early-exit on own: any unsuitable candidate silences the gate for every suit.
+    w.suits.other.Prefab.Identifier = "shallowsuit"
     w.set_rule(function(item) return item ~= w.suits.other end)
     assert_nil(w.call_gate(w.suits.free), "unassigned suit not demoted when another candidate is unsafe")
     assert_nil(w.call_gate(w.suits.other), "other suit not demoted while depth-silenced (cached)")
@@ -6876,6 +8027,8 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
         for k, v in pairs(sopts.sub_fields or {}) do w.sub2[k] = v end
         local own = w.make_pg_suit("Own", BOT_NAME)
         local free = w.make_pg_suit("Free", nil)
+        -- A prefab of its own, or the (prefab, rating) dedupe would skip its check after Own's.
+        sopts.identifier = sopts.identifier or "outsidesuit"
         local outside = w.make_pg_suit(sopts.name or "Outside", nil, sopts)
         if sopts.no_sub then outside.Submarine = nil end
         w.set_rule(function(item) return item ~= outside end)
@@ -6908,7 +8061,9 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
         if c.no_enum then _G.CharacterTeamType = nil end
         local own = w.make_pg_suit("Own", BOT_NAME)
         local free = w.make_pg_suit("Free", nil)
-        local on_drone = w.make_pg_suit("Drone Suit", nil, { sub_set = true, sub = drone })
+        local on_drone = w.make_pg_suit("Drone Suit", nil, {
+            sub_set = true, sub = drone, identifier = "dronesuit",
+        })
         _G.Item.ItemList = { own, free, on_drone }
         Ownership.invalidate_suit_index()
         assert_false(w.call_gate(free), c.label .. ": a safe drone suit leaves the gate on")
@@ -6946,7 +8101,9 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
     wshuttle.bot.Submarine = wshuttle.sub2
     local own_on_main = wshuttle.make_pg_suit("Own Main", BOT_NAME, { sub_set = true, sub = wshuttle.sub1 })
     local free_on_shuttle = wshuttle.make_pg_suit("Free Shuttle", nil, { sub_set = true, sub = wshuttle.sub2 })
-    local unsafe_on_wreck = wshuttle.make_pg_suit("Wreck Suit", nil, { sub_set = true, sub = sub3 })
+    local unsafe_on_wreck = wshuttle.make_pg_suit("Wreck Suit", nil, {
+        sub_set = true, sub = sub3, identifier = "wrecksuit",
+    })
     wshuttle.set_rule(function(item) return item ~= unsafe_on_wreck end)
     _G.Item.ItemList = { own_on_main, free_on_shuttle, unsafe_on_wreck }
     Ownership.invalidate_suit_index()
@@ -6960,7 +8117,9 @@ test("pressure gate: each best-tier scan exclusion, deepdiving tag, disposable f
     wown.bot.Submarine = wown.sub2
     local own_main2 = wown.make_pg_suit("Own Main", BOT_NAME, { sub_set = true, sub = wown.sub1 })
     local free_main2 = wown.make_pg_suit("Free Main", nil, { sub_set = true, sub = wown.sub1 })
-    local unsafe_here = wown.make_pg_suit("Unsafe Here", nil, { sub_set = true, sub = wown.sub2 })
+    local unsafe_here = wown.make_pg_suit("Unsafe Here", nil, {
+        sub_set = true, sub = wown.sub2, identifier = "shallowsuit",
+    })
     wown.set_rule(function(item) return item ~= unsafe_here end)
     _G.Item.ItemList = { own_main2, free_main2, unsafe_here }
     Ownership.invalidate_suit_index()
@@ -7013,6 +8172,36 @@ test("pressure gate: cache hits inside 1s, rescans after 1s, clear_state and rou
     assert_false(w.call_gate(w.suits.free), "still cached before roundEnd")
     hook_by_id(w.hook, "AssignedSuits.AIRoundEnd")()
     assert_nil(w.call_gate(w.suits.free), "roundEnd dropped cache")
+
+    -- A clock that went backwards drops the cache instead of keeping it until the old time comes round again.
+    _G.Item.ItemList = { w.suits.own, w.suits.free }
+    Ownership.invalidate_suit_index()
+    w.set_now(50)
+    assert_false(w.call_gate(w.suits.free), "rescans when the clock is behind the cache")
+end)
+
+test("pressure gate: suit facts built after roundEnd are dropped at roundStart", function()
+    local w = make_pressure_world()
+    local root_calls = 0
+    local orig_root = w.suits.own.GetRootInventoryOwner
+    w.suits.own.GetRootInventoryOwner = function()
+        root_calls = root_calls + 1
+        return orig_root()
+    end
+    local tag = identifier("deepdiving")
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_eq(root_calls, 1)
+    for _, add in ipairs(w.hook.adds) do
+        if add.event == "roundEnd" then add.fn() end
+    end
+    -- Bots may still ask after roundEnd.
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_eq(root_calls, 2, "roundEnd dropped the facts and the ask built them again")
+    for _, add in ipairs(w.hook.adds) do
+        if add.event == "roundStart" then add.fn() end
+    end
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_eq(root_calls, 3, "roundStart dropped the facts built after roundEnd")
 end)
 
 test("pressure gate: FindTargetItem and TakeItem brackets silence gate, Before sets flag when AI.disabled", function()
@@ -7104,6 +8293,7 @@ test("pressure gate: counters, status segment and clear_state reset of counters 
 
     -- Depth-silenced ask after cache expiry.
     w.set_now(102)
+    w.suits.other.Prefab.Identifier = "shallowsuit"
     w.set_rule(function(item) return item ~= w.suits.other end)
     assert_nil(w.call_gate(w.suits.free))
     assert_eq(AI.gate_stats.asked, 3)
@@ -7311,8 +8501,11 @@ test("pressure gate: assignedsuits perf timing lines, error branches and turned-
         "worn suit line")
     assert_true(find_match("^Pressure gate, locker suit %(warm cache, 200 calls%): [%d.]+ us$") ~= nil,
         "locker suit line")
-    local cold_pat = "^Pressure gate, cold best%-tier scan %(at most once a second per bot, 5 calls%): [%d.]+ us$"
+    local cold_pat = "^Pressure gate, cold best%-tier scan %(builds the shared suit facts, at most once a second for "
+        .. "all bots, 5 calls%): [%d.]+ us$"
     assert_true(find_match(cold_pat) ~= nil, "cold scan line")
+    local warm_pat = "^Pressure gate, best%-tier scan %(shared suit facts warm, 5 calls%): [%d.]+ us$"
+    assert_true(find_match(warm_pat) ~= nil, "warm-facts scan line")
     assert_eq(AI.gate_stats.asked, 0, "perf leaves live gate_stats untouched")
     assert_true(has_line(Commands.help_lines(),
         "  perf - time the mod's scans and the pressure gate (ms and us, for stutter reports)"), "perf help text")
@@ -7551,7 +8744,10 @@ test("pressure gate: non-tier items never set best tier; those in the safety set
         local w1 = make_pressure_world({ suits = {}, world_items = {} })
         local own1 = w1.make_pg_suit("Own", BOT_NAME)
         local free1 = w1.make_pg_suit("Free", nil)
-        local extra1 = w1.make_pg_suit(c.sopts.name or "Extra", nil, c.sopts)
+        local sopts_a = {}
+        for k, v in pairs(c.sopts) do sopts_a[k] = v end
+        if sopts_a.identifier == nil then sopts_a.identifier = "safety_extra" end
+        local extra1 = w1.make_pg_suit(sopts_a.name or "Extra", nil, sopts_a)
         if c.not_suit then assert_false(Ownership.is_diving_suit(extra1), c.label) end
         w1.set_rule(function(item) return item ~= extra1 end)
         _G.Item.ItemList = { own1, free1, extra1 }
@@ -7621,6 +8817,988 @@ test("deepdiving_index: an item whose HasTag raises is listed, so the pressure g
     end
     assert_true(seen, "an item whose HasTag raises is in deepdiving_index")
     assert_nil(w.call_gate(free), "the gate does not demote while such an item is aboard")
+    assert_true(AI.pressure_gate_disabled, "an error reading a suit's details turns the gate off")
+    assert_false(AI.disabled, "and only the gate")
+end)
+
+test("pressure gate: shared suit facts read once across five bots in one second, rebuilt after 1s", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local drone_team_reads = 0
+    local drone = setmetatable({ ID = 9, Name = "Drone", Info = { IsOutpost = false } }, {
+        __index = function(_, key)
+            if key == "TeamID" then
+                drone_team_reads = drone_team_reads + 1
+                return "Team1"
+            end
+            return nil
+        end,
+    })
+    local suits = {
+        w.make_pg_suit("Own", BOT_NAME),
+        w.make_pg_suit("Free", nil),
+        w.make_pg_suit("Other", OTHER_NAME),
+        w.make_pg_suit("Extra", OTHER_NAME),
+        w.make_pg_suit("Drone 1", nil, { sub_set = true, sub = drone }),
+        w.make_pg_suit("Drone 2", nil, { sub_set = true, sub = drone }),
+        w.make_pg_suit("Drone 3", nil, { sub_set = true, sub = drone }),
+    }
+    _G.Item.ItemList = suits
+    Ownership.invalidate_suit_index()
+    -- Warm deepdiving_index before counting per-suit reads inside best_pressure_tier.
+    Ownership.deepdiving_index()
+
+    local has_tag_calls, root_calls = 0, 0
+    for _, suit in ipairs(suits) do
+        local orig_has_tag = suit.HasTag
+        suit.HasTag = function(t)
+            has_tag_calls = has_tag_calls + 1
+            return orig_has_tag(t)
+        end
+        local orig_root = suit.GetRootInventoryOwner
+        suit.GetRootInventoryOwner = function()
+            root_calls = root_calls + 1
+            return orig_root()
+        end
+    end
+
+    local bots = {
+        w.bot,
+        w.make_pg_char({ name = "Bot Two", id = 3002 }),
+        w.make_pg_char({ name = "Bot Three", id = 3003 }),
+        w.make_pg_char({ name = "Bot Four", id = 3004 }),
+        w.make_pg_char({ name = "Bot Five", id = 3005 }),
+    }
+    local tag = identifier("deepdiving")
+    for i, bot in ipairs(bots) do
+        w.set_now(100 + (i - 1) * 0.1)
+        local tier = AI.best_pressure_tier(bot, tag, Ownership)
+        assert_eq(tier, i == 1 and "own" or "unassigned", "bot " .. i .. " tier")
+    end
+    assert_eq(has_tag_calls, #suits, "five bots in one second read HasTag once per suit, not 5x")
+    assert_eq(root_calls, #suits, "five bots in one second read GetRootInventoryOwner once per suit, not 5x")
+    assert_eq(drone_team_reads, #bots, "is_in_safety_sub checks drone TeamID once per bot scan, not once per suit")
+
+    -- At +1.0s the shared facts expire and are rebuilt once for the next window.
+    w.set_now(101.0)
+    assert_eq(AI.best_pressure_tier(bots[1], tag, Ownership), "own")
+    assert_eq(has_tag_calls, #suits * 2, "facts rebuilt after 1s")
+    assert_eq(root_calls, #suits * 2, "root owner re-read after 1s")
+
+    w.set_now(101.1)
+    assert_eq(AI.best_pressure_tier(bots[2], tag, Ownership), "unassigned")
+    assert_eq(has_tag_calls, #suits * 2, "second bot in new window reuses rebuilt facts")
+    assert_eq(root_calls, #suits * 2)
+end)
+
+test("pressure gate: pressure check deduped per (prefab, rating) in a scan, nil key always checked", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local list = {}
+    local specs = {
+        { id = "divingsuit", rating = 4000 },
+        { id = "divingsuit", rating = 5000 },
+        { id = "abyssdivingsuit", rating = 6650 },
+    }
+    for _, sp in ipairs(specs) do
+        for i = 1, 4 do
+            local owner = (sp.id == "divingsuit" and sp.rating == 4000 and i == 1) and BOT_NAME or nil
+            list[#list + 1] = w.make_pg_suit(sp.id .. "_" .. sp.rating .. "_" .. i, owner, {
+                identifier = sp.id,
+                rating = sp.rating,
+            })
+        end
+    end
+    assert_eq(#list, 12)
+    _G.Item.ItemList = list
+    Ownership.invalidate_suit_index()
+
+    local checked = {}
+    w.set_rule(function(item)
+        local wearable = item.GetComponentString("Wearable")
+        local key = tostring(item.Prefab and item.Prefab.Identifier) .. ":" .. tostring(wearable.PressureProtection)
+        checked[key] = (checked[key] or 0) + 1
+        return true
+    end)
+
+    local tag = identifier("deepdiving")
+    local bot2 = w.make_pg_char({ name = "Bot Two", id = 3102 })
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(w.calls(), 3, "12 suits of 3 (prefab, rating) pairs call IsSuitablePressureProtection 3 times")
+    assert_eq(checked["divingsuit:4000"], 1, "divingsuit@4000 checked once")
+    assert_eq(checked["divingsuit:5000"], 1, "same prefab with different rating checked too")
+    assert_eq(checked["abyssdivingsuit:6650"], 1, "abyssdivingsuit@6650 checked once")
+
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned")
+    assert_eq(w.calls(), 6, "second bot scan also calls IsSuitablePressureProtection 3 times")
+
+    -- Two suits of the same prefab with different ratings: failing the second rating silences the gate.
+    AI.clear_pressure_cache()
+    w.set_rule(function(item)
+        local wearable = item.GetComponentString("Wearable")
+        return wearable.PressureProtection ~= 5000
+    end)
+    local tier_fail, reason_fail = AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_nil(tier_fail)
+    assert_eq(reason_fail, "depth", "failing second rating of same prefab silences gate")
+
+    -- Suits with a nil dedupe key (unreadable prefab identifier) are never deduped against each other.
+    local no_prefab_1 = w.make_pg_suit("No Prefab 1", nil, { rating = 4000 })
+    local no_prefab_2 = w.make_pg_suit("No Prefab 2", nil, { rating = 4000 })
+    no_prefab_1.Prefab = nil
+    no_prefab_2.Prefab = nil
+    list[#list + 1] = no_prefab_1
+    list[#list + 1] = no_prefab_2
+    _G.Item.ItemList = list
+    Ownership.invalidate_suit_index()
+    AI.clear_pressure_cache()
+    w.set_rule(function() return true end)
+    w.set_calls(0)
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(w.calls(), 5, "3 keyed combinations + 2 nil-key suits = 5 checks")
+end)
+
+test("pressure gate: table-driven parity with reference old best_pressure_tier", function()
+    local tier_rank = { own = 3, unassigned = 2, other = 1 }
+
+    local function ref_try_call(fn, ...)
+        local ok, a = pcall(fn, ...)
+        if ok then return a end
+        return nil
+    end
+
+    local function ref_in_char_inv(item)
+        if item == nil then return false end
+        local owner = item.GetRootInventoryOwner()
+        if owner == nil or owner == item then return false end
+        return LuaUserData.IsTargetType(owner, "Barotrauma.Character") == true
+    end
+
+    local function ref_disposable(item)
+        local id = ref_try_call(function() return item.Prefab and item.Prefab.Identifier end)
+        if id ~= nil then
+            local low = string.lower(tostring(id))
+            if string.find(low, "brokendivingsuit", 1, true) ~= nil
+                or string.find(low, "disposable", 1, true) ~= nil
+            then
+                return true
+            end
+        end
+        local prefab_name = ref_try_call(function() return item.Prefab and item.Prefab.Name end)
+        if prefab_name ~= nil and string.find(string.lower(tostring(prefab_name)), "disposable", 1, true) ~= nil then
+            return true
+        end
+        local name = ref_try_call(function() return item.Name end)
+        if name ~= nil and string.find(string.lower(tostring(name)), "disposable", 1, true) ~= nil then
+            return true
+        end
+        return false
+    end
+
+    local function ref_pressure_suitable(item, tag, character)
+        local target = AI.diving_gear_type or _G.AIObjectiveFindDivingGear
+        if target == nil or target.IsSuitablePressureProtection == nil then
+            error("AIObjectiveFindDivingGear.IsSuitablePressureProtection is unavailable")
+        end
+        AI._in_pressure_scan = true
+        local ok, suitable = pcall(target.IsSuitablePressureProtection, item, tag, character)
+        AI._in_pressure_scan = false
+        if not ok then error(suitable) end
+        return suitable == true
+    end
+
+    local function ref_read_depth(character)
+        local ok_lvl, loaded = pcall(function() return _G.Level ~= nil and _G.Level.Loaded or nil end)
+        if not ok_lvl then return nil end
+        if loaded == nil then return 0 end
+        local ok_d, d = pcall(function() return loaded.GetRealWorldDepth(character.WorldPosition.Y) end)
+        if not ok_d or type(d) ~= "number" or d ~= d then return nil end
+        return d
+    end
+
+    local function ref_read_rating(item)
+        local ok, rating = pcall(function()
+            if item.GetComponentString == nil then return nil end
+            local wearable = item.GetComponentString("Wearable")
+            if wearable == nil then return nil end
+            return wearable.PressureProtection
+        end)
+        if not ok or type(rating) ~= "number" or rating ~= rating then return nil end
+        return rating
+    end
+
+    local function ref_in_safety_sub(suit_sub, sub, main_sub)
+        if suit_sub == sub or suit_sub == main_sub then return true end
+        local ok, hit = pcall(function()
+            local team1 = _G.CharacterTeamType.Team1
+            if suit_sub.TeamID ~= team1 then return false end
+            local info = suit_sub.Info
+            return info == nil or info.IsOutpost ~= true
+        end)
+        return not ok or hit == true
+    end
+
+    local function old_best_pressure_tier(character, tag, ownership)
+        local best = nil
+        local best_rank = 0
+        local reason = "none"
+        local main_sub = _G.Submarine ~= nil and _G.Submarine.MainSub or nil
+        local sub = character.Submarine or main_sub
+        local bot_name = sub ~= nil and ownership.character_name(character) or nil
+        if bot_name ~= nil then
+            local depth_read = false
+            local depth = nil
+            for _, suit in ipairs(ownership.deepdiving_index()) do
+                local suit_sub = suit.Submarine
+                if suit.Removed ~= true
+                    and suit_sub ~= nil and ref_in_safety_sub(suit_sub, sub, main_sub)
+                    and suit.OrderedToBeIgnored ~= true
+                    and suit.HasTag("ignorebyai") ~= true
+                    and not ref_disposable(suit)
+                    and not ref_in_char_inv(suit)
+                then
+                    if not ref_pressure_suitable(suit, tag, character) then
+                        best = nil
+                        reason = "depth"
+                        break
+                    end
+                    if not depth_read then
+                        depth_read = true
+                        depth = ref_read_depth(character)
+                    end
+                    local rating = depth ~= nil and ref_read_rating(suit) or nil
+                    if depth == nil or rating == nil or rating < depth + 500 + AI.PRESSURE_HEADROOM then
+                        best = nil
+                        reason = "depth"
+                        break
+                    end
+                    if (suit_sub == sub or suit_sub == main_sub)
+                        and (tonumber(suit.ConditionPercentage) or 0) > 10
+                        and ownership.is_diving_suit(suit)
+                    then
+                        local tier = AI.classify_suit(suit, bot_name, ownership)
+                        local rank = tier_rank[tier] or 0
+                        if rank > best_rank then
+                            best = tier
+                            best_rank = rank
+                            reason = nil
+                        end
+                    end
+                end
+            end
+        end
+        return best, reason
+    end
+
+    local function raise_on(suit, field)
+        suit[field] = nil
+        return setmetatable(suit, { __index = function(_, key)
+            if key == field then error(field .. " boom") end
+            return nil
+        end })
+    end
+
+    local cases = {
+        {
+            label = "every suit fine",
+            expect_tier = "own",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Other", OTHER_NAME),
+                    w.make_pg_suit("Free", nil),
+                    w.make_pg_suit("Own", BOT_NAME),
+                }
+            end,
+        },
+        {
+            label = "one suit too weak listed last (headroom)",
+            depth = 3250,
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own Abyss", BOT_NAME, { identifier = "abyssdivingsuit", rating = 6650 }),
+                    w.make_pg_suit("Free Abyss", nil, { identifier = "abyssdivingsuit", rating = 6650 }),
+                    w.make_pg_suit("Weak Last", nil, { identifier = "divingsuit", rating = 3999 }),
+                }
+            end,
+        },
+        {
+            label = "one suit too weak listed last (game rule)",
+            expect_reason = "depth",
+            setup = function(w)
+                local weak = w.make_pg_suit("Weak Last", nil, { identifier = "shallowsuit", rating = 4000 })
+                w.set_rule(function(item) return item ~= weak end)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Free", nil),
+                    weak,
+                }
+            end,
+        },
+        {
+            label = "one suit with an unreadable rating",
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Unreadable", nil, { rating = false }),
+                }
+            end,
+        },
+        {
+            label = "a suit on a non-crew submarine (other team)",
+            expect_tier = "own",
+            setup = function(w)
+                local enemy = { ID = 8, Name = "Enemy", TeamID = "Team2" }
+                local weak_enemy = w.make_pg_suit("Enemy Weak", nil, {
+                    sub_set = true, sub = enemy, identifier = "shallowsuit", rating = 100,
+                })
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Free", nil),
+                    weak_enemy,
+                }
+            end,
+        },
+        {
+            label = "a suit on a non-crew submarine (crew outpost)",
+            expect_tier = "own",
+            setup = function(w)
+                local outpost = { ID = 9, Name = "Outpost", TeamID = "Team1", Info = { IsOutpost = true } }
+                local weak_outpost = w.make_pg_suit("Outpost Weak", nil, {
+                    sub_set = true, sub = outpost, identifier = "shallowsuit", rating = 100,
+                })
+                -- A key of its own, so only the remembered answer for the outpost keeps it out of the scan.
+                local weak_outpost_2 = w.make_pg_suit("Outpost Weak 2", nil, {
+                    sub_set = true, sub = outpost, identifier = "shallowsuit2", rating = 200,
+                })
+                return {
+                    w.make_pg_suit("Own", string.lower(BOT_NAME)), -- owner names match in any case
+                    weak_outpost,
+                    weak_outpost_2,
+                }
+            end,
+        },
+        {
+            label = "an outpost, then an unsafe suit on a crew drone",
+            expect_reason = "depth",
+            setup = function(w)
+                local outpost = { ID = 9, Name = "Outpost", TeamID = "Team1", Info = { IsOutpost = true } }
+                local drone = { ID = 10, Name = "Drone", TeamID = "Team1" }
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Outpost", nil, { sub_set = true, sub = outpost }),
+                    w.make_pg_suit("Drone Weak", nil, { sub_set = true, sub = drone, rating = 100 }),
+                }
+            end,
+        },
+        {
+            label = "a crew drone, then an unsafe suit on an outpost",
+            expect_tier = "own",
+            setup = function(w)
+                local outpost = { ID = 9, Name = "Outpost", TeamID = "Team1", Info = { IsOutpost = true } }
+                local drone = { ID = 10, Name = "Drone", TeamID = "Team1" }
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Drone", nil, { sub_set = true, sub = drone }),
+                    w.make_pg_suit("Outpost Weak", nil, { sub_set = true, sub = outpost, rating = 100 }),
+                }
+            end,
+        },
+        {
+            label = "a held suit",
+            expect_tier = "unassigned",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Held Own", BOT_NAME, { root_owner = w.player, rating = 100 }),
+                    w.make_pg_suit("Free", nil),
+                }
+            end,
+        },
+        {
+            label = "an ignored suit (OrderedToBeIgnored and ignorebyai)",
+            expect_tier = "unassigned",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Ignored 1", BOT_NAME, { ordered_ignored = true, rating = 100 }),
+                    w.make_pg_suit("Ignored 2", BOT_NAME, { tags = SUIT_TAGS .. ",ignorebyai", rating = 100 }),
+                    w.make_pg_suit("Free", nil),
+                }
+            end,
+        },
+        {
+            label = "a disposable suit",
+            expect_tier = "unassigned",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Broken", BOT_NAME, { identifier = "BrokenDivingSuit", rating = 100 }),
+                    w.make_pg_suit("Disposable", BOT_NAME, { prefab_name = "Disposable Diving Suit", rating = 100 }),
+                    w.make_pg_suit("Free", nil),
+                }
+            end,
+        },
+        {
+            label = "an empty tier set (no suits)",
+            expect_reason = "none",
+            setup = function()
+                return {}
+            end,
+        },
+        {
+            label = "an empty tier set (10% condition safety-only suit)",
+            expect_reason = "none",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Low Cond", BOT_NAME, { cond = 10 }),
+                }
+            end,
+        },
+        {
+            label = "ConditionPercentage raises on a crew drone's suit",
+            expect_tier = "own",
+            setup = function(w)
+                local drone = { ID = 10, Name = "Drone", TeamID = "Team1" }
+                return {
+                    raise_on(w.make_pg_suit("Drone", nil, { sub_set = true, sub = drone }), "ConditionPercentage"),
+                    w.make_pg_suit("Own", BOT_NAME),
+                }
+            end,
+        },
+        {
+            label = "ConditionPercentage raises on a main-sub suit that fails the pressure check",
+            expect_reason = "depth",
+            setup = function(w)
+                local weak = w.make_pg_suit("Weak", nil, { identifier = "shallowsuit" })
+                raise_on(weak, "ConditionPercentage")
+                w.set_rule(function(item) return item ~= weak end)
+                return { w.make_pg_suit("Own", BOT_NAME), weak }
+            end,
+        },
+        {
+            label = "ConditionPercentage raises on a main-sub suit that fails the headroom check",
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    raise_on(w.make_pg_suit("Weak", nil, { rating = 100 }), "ConditionPercentage"),
+                }
+            end,
+        },
+        {
+            label = "ConditionPercentage raises on a main-sub suit that holds the depth",
+            expect_off = true,
+            setup = function(w)
+                return { w.make_pg_suit("Own", BOT_NAME), raise_on(w.make_pg_suit("Free"), "ConditionPercentage") }
+            end,
+        },
+        {
+            label = "Submarine raises on a suit after an unsuitable one",
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Weak", nil, { rating = 100 }),
+                    raise_on(w.make_pg_suit("Free"), "Submarine"),
+                }
+            end,
+        },
+        {
+            label = "Removed raises on a suit after an unsuitable one",
+            expect_reason = "depth",
+            setup = function(w)
+                return {
+                    w.make_pg_suit("Own", BOT_NAME),
+                    w.make_pg_suit("Weak", nil, { rating = 100 }),
+                    raise_on(w.make_pg_suit("Free"), "Removed"),
+                }
+            end,
+        },
+        {
+            label = "Submarine raises on a suit before an unsuitable one",
+            expect_off = true,
+            setup = function(w)
+                return { raise_on(w.make_pg_suit("Free"), "Submarine"), w.make_pg_suit("Weak", nil, { rating = 100 }) }
+            end,
+        },
+        {
+            label = "Submarine raises on a removed suit",
+            expect_off = true,
+            setup = function(w)
+                return { w.make_pg_suit("Own", BOT_NAME), raise_on(w.make_pg_suit("Gone", nil, { removed = true }),
+                    "Submarine") }
+            end,
+        },
+    }
+
+    local tag = identifier("deepdiving")
+    for _, c in ipairs(cases) do
+        reset_globals()
+        local w = make_pressure_world({ suits = {}, world_items = {}, depth = c.depth })
+        _G.Item.ItemList = c.setup(w)
+        Ownership.invalidate_suit_index()
+        local ref_ok, ref_tier, ref_reason = pcall(old_best_pressure_tier, w.bot, tag, Ownership)
+        AI.clear_pressure_cache()
+        local got_ok, got_tier, got_reason = pcall(AI.best_pressure_tier, w.bot, tag, Ownership)
+        assert_eq(ref_ok, c.expect_off ~= true, c.label .. ": the reference raises or not")
+        assert_eq(got_ok, ref_ok, c.label .. ": raises as the reference does: " .. tostring(got_tier))
+        if ref_ok then
+            assert_eq(got_tier, ref_tier, c.label .. ": tier matches reference")
+            assert_eq(got_reason, ref_reason, c.label .. ": reason matches reference")
+            assert_eq(got_tier, c.expect_tier, c.label .. ": expected tier")
+            assert_eq(got_reason, c.expect_reason, c.label .. ": expected reason")
+        end
+        AI.clear_pressure_cache()
+        w.call_gate(w.make_pg_suit("Asked About", nil))
+        assert_eq(AI.pressure_gate_disabled, not ref_ok, c.label .. ": the gate is off only if the old scan raised")
+    end
+end)
+
+test("pressure gate: bot cache drops when facts rebuild, and clear_pressure_cache forces both to rebuild", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local bot2 = w.make_pg_char({ name = "Bot Two", id = 3202 })
+    local own = w.make_pg_suit("Own", BOT_NAME)
+    local free = w.make_pg_suit("Free", nil)
+    _G.Item.ItemList = { own, free }
+    Ownership.invalidate_suit_index()
+    Ownership.deepdiving_index()
+
+    local has_tag_calls = 0
+    for _, suit in ipairs({ own, free }) do
+        local orig = suit.HasTag
+        suit.HasTag = function(t)
+            has_tag_calls = has_tag_calls + 1
+            return orig(t)
+        end
+    end
+
+    local tag = identifier("deepdiving")
+    -- t=100.0: bot1 builds facts; t=100.6: bot2 caches against those facts.
+    w.set_now(100.0)
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(has_tag_calls, 2)
+    w.set_now(100.6)
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned")
+    assert_eq(has_tag_calls, 2, "bot2 reuses bot1's facts")
+
+    -- Assign free to bot2; inside 1s bot2 still sees its cached answer.
+    Ownership.set_suit_owner(free, "Bot Two")
+    w.set_now(100.7)
+    local calls_before = w.calls()
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned")
+    assert_eq(w.calls(), calls_before, "bot2 hits cache at +0.1s")
+
+    -- t=101.0: bot1 triggers a facts rebuild. At t=101.1 bot2's own entry is only 0.5s old,
+    -- yet it was made from the old facts and must be dropped and rescanned.
+    w.set_now(101.0)
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(has_tag_calls, 4, "facts rebuilt at +1.0s")
+    w.set_now(101.1)
+    local calls_before_bot2 = w.calls()
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own", "bot2 cache dropped when facts rebuilt")
+    assert_true(w.calls() > calls_before_bot2, "bot2 rescanned against rebuilt facts")
+    assert_eq(has_tag_calls, 4, "bot2 reused the 101.0 facts")
+
+    -- Single-bot expiry through aged facts: bot2 cached at 101.1 against the 101.0 facts, then asks alone at 102.05,
+    -- when its own entry is 0.95s old but the facts are 1.05s old.
+    Ownership.clear_suit_owner(free)
+    w.set_now(102.05)
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned", "expired facts invalidate bot2 even <1s old")
+    assert_eq(has_tag_calls, 6, "facts rebuilt at 102.05")
+
+    -- clear_pressure_cache forces BOTH facts and bot cache to rebuild inside 1s.
+    Ownership.set_suit_owner(free, "Bot Two")
+    w.set_now(102.2)
+    local calls_before_clear = w.calls()
+    AI.clear_pressure_cache()
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own", "clear_pressure_cache drops bot cache")
+    assert_eq(has_tag_calls, 8, "clear_pressure_cache drops shared suit facts")
+    assert_true(w.calls() > calls_before_clear, "rescan ran after clear_pressure_cache")
+
+    -- Runtime error through the gate (disable_pressure_gate) drops shared suit facts too.
+    local broken = make_suit("Broken")
+    broken.GetRootInventoryOwner = function() error("gate boom") end
+    assert_nil(w.call_gate(broken))
+    assert_true(AI.pressure_gate_disabled)
+    AI.pressure_gate_disabled = false
+    w.set_now(102.3)
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own")
+    assert_eq(has_tag_calls, 10, "disable_pressure_gate dropped shared suit facts")
+end)
+
+test("pressure gate: five bots' scans over suits already read read nothing from any suit", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    -- MainSub holds only BOT_NAME's suit and the shuttle a free one: BOT_NAME gets own, a bot on the shuttle
+    -- unassigned, any other bot on MainSub other.
+    local suits = {
+        w.make_pg_suit("Own", BOT_NAME),
+        w.make_pg_suit("Free Shuttle", nil, { sub_set = true, sub = w.sub2 }),
+    }
+    _G.Item.ItemList = suits
+    Ownership.invalidate_suit_index()
+    Ownership.deepdiving_index()
+
+    local own_reads, free_reads = count_reads(suits[1]), count_reads(suits[2])
+    local owner_reads = 0
+    local counting = setmetatable({
+        get_suit_owner = function(item)
+            owner_reads = owner_reads + 1
+            return Ownership.get_suit_owner(item)
+        end,
+    }, { __index = Ownership })
+
+    local tag = identifier("deepdiving")
+    local builder = w.make_pg_char({ name = "Bot Builder", id = 3400 })
+    local shuttle_builder = w.make_pg_char({ name = "Bot Builder 2", id = 3401, sub_set = true, sub = w.sub2 })
+    assert_eq(AI.best_pressure_tier(builder, tag, counting), "other")
+    assert_eq(AI.best_pressure_tier(shuttle_builder, tag, counting), "unassigned")
+    assert_eq(owner_reads, #suits, "the first scans read each suit's owner once")
+    for _, key in ipairs({ "GetTags", "Tags", "HasTag", "GetComponentString", "Submarine", "ConditionPercentage",
+        "Prefab" }) do
+        assert_true((own_reads[key] or 0) > 0 and (free_reads[key] or 0) > 0, key .. " is counted")
+    end
+
+    take_reads(own_reads, free_reads)
+    owner_reads = 0
+    w.set_calls(0)
+    local bots = {
+        { char = w.bot, tier = "own" },
+        { char = w.make_pg_char({ name = "Bot Two", id = 3402, sub_set = true, sub = w.sub2 }), tier = "unassigned" },
+        { char = w.make_pg_char({ name = "Bot Three", id = 3403 }), tier = "other" },
+        { char = w.make_pg_char({ name = "Bot Four", id = 3404, sub_set = true, sub = w.sub2 }), tier = "unassigned" },
+        { char = w.make_pg_char({ name = "Bot Five", id = 3405 }), tier = "other" },
+    }
+    for i, b in ipairs(bots) do
+        w.set_now(100 + i * 0.1)
+        assert_eq(AI.best_pressure_tier(b.char, tag, counting), b.tier, "bot " .. i .. " tier")
+    end
+    assert_eq(w.calls(), #bots, "every bot ran a scan of its own (one pressure check each)")
+    assert_eq(take_reads(own_reads, free_reads), "", "reads of the suits")
+    assert_eq(owner_reads, 0, "owner reads")
+end)
+
+test("pressure gate: suits that count for nothing are read once for five bots too, and never for an owner", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local no_sub = w.make_pg_suit("No Sub", nil)
+    no_sub.Submarine = nil
+    local suits = {
+        w.make_pg_suit("Removed", nil, { removed = true }),
+        no_sub,
+        w.make_pg_suit("Held", nil, { root_owner = w.player }),
+        w.make_pg_suit("Ignored", nil, { ordered_ignored = true }),
+        w.make_pg_suit("Worn Out", nil, { cond = 5 }),
+    }
+    local reads = {}
+    for i, suit in ipairs(suits) do reads[i] = count_reads(suit) end
+    local owner_reads = 0
+    local ownership = setmetatable({
+        deepdiving_index = function() return suits end,
+        get_suit_owner = function(item)
+            owner_reads = owner_reads + 1
+            return Ownership.get_suit_owner(item)
+        end,
+    }, { __index = Ownership })
+
+    local tag = identifier("deepdiving")
+    for i = 1, 5 do
+        local bot = w.make_pg_char({ name = "Bot " .. i, id = 3430 + i })
+        local tier, reason = AI.best_pressure_tier(bot, tag, ownership)
+        assert_nil(tier)
+        assert_eq(reason, "none")
+        if i == 1 then
+            for n, suit_reads in ipairs(reads) do assert_eq(suit_reads.Submarine, 1, "suit " .. n .. " is read") end
+            assert_eq(reads[3].GetRootInventoryOwner, 1, "held")
+            assert_eq(reads[4].OrderedToBeIgnored, 1, "ignored")
+            assert_eq(reads[5].ConditionPercentage, 1, "worn out")
+            take_reads(reads[1], reads[2], reads[3], reads[4], reads[5])
+        end
+    end
+    assert_eq(take_reads(reads[1], reads[2], reads[3], reads[4], reads[5]), "", "reads by the four later bots")
+    assert_eq(owner_reads, 0, "owner reads")
+end)
+
+test("pressure gate: a suit on an outpost is read only for Removed and Submarine", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local outpost = { ID = 9, Name = "Outpost", TeamID = "Team1", Info = { IsOutpost = true } }
+    local own = w.make_pg_suit("Own", BOT_NAME)
+    local station = w.make_pg_suit("Station Suit", nil, { sub_set = true, sub = outpost })
+    _G.Item.ItemList = { station, own }
+    Ownership.invalidate_suit_index()
+    Ownership.deepdiving_index()
+    local reads = count_reads(station)
+
+    local tag = identifier("deepdiving")
+    assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "own")
+    assert_eq(AI.best_pressure_tier(w.make_pg_char({ name = "Bot Two", id = 3412 }), tag, Ownership), "other")
+    assert_eq(take_reads(reads), "1.Removed=1,1.Submarine=1")
+end)
+
+test("pressure gate: a suit whose HasTag raises turns the gate off on the main sub, not on an outpost", function()
+    for _, on_outpost in ipairs({ true, false }) do
+        reset_globals()
+        local w = make_pressure_world({ suits = {}, world_items = {} })
+        local outpost = { ID = 9, Name = "Outpost", TeamID = "Team1", Info = { IsOutpost = true } }
+        local own = w.make_pg_suit("Own", BOT_NAME)
+        local free = w.make_pg_suit("Free", nil)
+        local broken = w.make_pg_suit("Broken", nil, { sub_set = true, sub = on_outpost and outpost or w.sub1 })
+        broken.HasTag = function() error("tag boom") end
+        _G.Item.ItemList = { broken, own, free }
+        Ownership.invalidate_suit_index()
+        local result = w.call_gate(free)
+        if on_outpost then
+            assert_false(result, "outpost: the unassigned suit is still demoted")
+            assert_false(AI.pressure_gate_disabled, "outpost: the gate stays on")
+        else
+            assert_nil(result, "main sub: the game's answer is kept")
+            assert_true(AI.pressure_gate_disabled, "main sub: the gate turns off")
+            assert_false(AI.disabled, "main sub: only the gate")
+        end
+    end
+end)
+
+test("pressure gate: suits listed after the first unsuitable one are not read until a scan reaches them", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local own = w.make_pg_suit("Own", BOT_NAME)
+    local weak = w.make_pg_suit("Weak", nil, { identifier = "shallowsuit" })
+    local last = w.make_pg_suit("Last", OTHER_NAME)
+    _G.Item.ItemList = { own, weak, last }
+    Ownership.invalidate_suit_index()
+    Ownership.deepdiving_index()
+    local own_reads, reads = count_reads(own), count_reads(last)
+
+    local tag = identifier("deepdiving")
+    w.set_rule(function(item) return item ~= weak end)
+    local tier, reason = AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_nil(tier)
+    assert_eq(reason, "depth")
+    assert_eq(take_reads(reads), "", "the scan stopped before it")
+    take_reads(own_reads)
+
+    -- A bot the weak suit is fine for (shallower, say) gets further on the same facts.
+    w.set_rule(function() return true end)
+    local bot2 = w.make_pg_char({ name = OTHER_NAME, id = 3422 })
+    assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own", "read once a scan reaches it")
+    assert_eq(reads.Submarine, 1)
+    assert_eq(take_reads(own_reads), "", "on the facts already built")
+end)
+
+test("pressure gate: an ask after a read raised reads the suit again instead of using half its details", function()
+    local tag = identifier("deepdiving")
+    for _, c in ipairs({
+        { field = "Submarine", tier = "own" },
+        { field = "Removed", tier = "own" },
+        { field = "Removed", removed = true, reason = "none" },
+        { field = "HasTag", tier = "own" },
+        { field = "GetRootInventoryOwner", tier = "own" },
+        { field = "ConditionPercentage", tier = "own" },
+        { field = "owner", tier = "own" },
+    }) do
+        reset_globals()
+        local field = c.field
+        local w = make_pressure_world({ suits = {}, world_items = {} })
+        local own = w.make_pg_suit("Own", BOT_NAME, { removed = c.removed })
+        local raised = false
+        local function raise_once()
+            if raised then return end
+            raised = true
+            error(field .. " boom")
+        end
+        local value = own[field]
+        own[field] = nil
+        setmetatable(own, { __index = function(_, key)
+            if key ~= field then return nil end
+            raise_once()
+            return value
+        end })
+        local ownership = setmetatable({
+            deepdiving_index = function() return { own } end,
+            get_suit_owner = function(item)
+                if field == "owner" then raise_once() end
+                return Ownership.get_suit_owner(item)
+            end,
+        }, { __index = Ownership })
+        assert_false((pcall(AI.best_pressure_tier, w.bot, tag, ownership)), field .. ": the first ask raises")
+        local tier, reason = AI.best_pressure_tier(w.bot, tag, ownership)
+        local label = field .. (c.removed and " (removed suit)" or "")
+        assert_eq(tier, c.tier, label .. ": the next one reads it again")
+        assert_eq(reason, c.reason, label .. ": reason")
+    end
+end)
+
+test("pressure gate: a suit taken, reassigned, removed or ignored after it was read is seen a second later", function()
+    local cases = {
+        {
+            label = "taken by another bot",
+            change = function(w, own)
+                own.GetRootInventoryOwner = function() return w.bot end
+            end,
+        },
+        {
+            label = "reassigned",
+            change = function(_, own) Ownership.set_suit_owner(own, OTHER_NAME) end,
+        },
+        {
+            label = "removed",
+            change = function(_, own) own.Removed = true end,
+        },
+        {
+            label = "ordered to be ignored",
+            change = function(_, own) own.OrderedToBeIgnored = true end,
+        },
+    }
+    local tag = identifier("deepdiving")
+    for _, c in ipairs(cases) do
+        reset_globals()
+        local w = make_pressure_world({ suits = {}, world_items = {} })
+        local bot2 = w.make_pg_char({ name = "Bot Two", id = 3502 })
+        local own = w.make_pg_suit("Own", "Bot Two")
+        _G.Item.ItemList = { own, w.make_pg_suit("Free", nil) }
+        Ownership.invalidate_suit_index()
+
+        w.set_now(100.0)
+        assert_eq(AI.best_pressure_tier(w.bot, tag, Ownership), "unassigned", c.label .. ": builds the facts")
+        c.change(w, own)
+        w.set_now(100.5)
+        assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "own", c.label .. ": first scan uses the built facts")
+        -- bot2's own answer is only 0.5s old here: the facts' age is what ends it.
+        w.set_now(101.0)
+        assert_eq(AI.best_pressure_tier(bot2, tag, Ownership), "unassigned", c.label .. ": seen after a second")
+    end
+end)
+
+test("pressure gate: stage timers record facts and scan separately, and perf does not add to them", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    local bot2 = w.make_pg_char({ name = "Bot Two", id = 3302 })
+    local worn = w.make_pg_suit("Worn Suit", BOT_NAME, { root_owner = w.bot })
+    local locker_suit = w.make_pg_suit("Locker Suit", nil, { container = w.locker })
+    _G.Item.ItemList = { worn, locker_suit }
+    Ownership.invalidate_suit_index()
+    Ownership.deepdiving_index()
+    Ownership.reset_stages()
+
+    local now = 100.0
+    Ownership.clock = function() return now end
+    local facts_has_tag = 0
+    local orig_has_tag = locker_suit.HasTag
+    locker_suit.HasTag = function(t)
+        facts_has_tag = facts_has_tag + 1
+        now = now + 0.003 -- 3 ms to read the suit's details
+        return orig_has_tag(t)
+    end
+    local real_index = Ownership.deepdiving_index
+    Ownership.deepdiving_index = function()
+        now = now + 0.010 -- 10 ms facts build
+        return real_index()
+    end
+    w.set_rule(function()
+        now = now + 0.002 -- 2 ms bot scan
+        return true
+    end)
+
+    local tag = identifier("deepdiving")
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    local facts_stage = Ownership.stage("pressure suit facts")
+    local scan_stage = Ownership.stage("pressure scan")
+    assert_true(facts_stage ~= nil, "pressure suit facts recorded")
+    assert_true(scan_stage ~= nil, "pressure scan recorded")
+    assert_eq(facts_stage.count, 1)
+    assert_eq(scan_stage.count, 1)
+    assert_eq(string.format("%.2f", facts_stage.worst), "10.00", "facts stage timed its 10 ms build")
+    assert_eq(string.format("%.2f", scan_stage.worst), "5.00",
+        "scan stage counts reading the suit's details and excludes the 10 ms facts build")
+
+    -- Second bot in the same second: facts not rebuilt, scan recorded a second time.
+    AI.best_pressure_tier(bot2, tag, Ownership)
+    assert_eq(Ownership.stage("pressure suit facts").count, 1, "facts not rebuilt for second bot")
+    assert_eq(Ownership.stage("pressure scan").count, 2, "second bot scan recorded")
+    assert_eq(string.format("%.1f", Ownership.stage("pressure scan").total), "7.0")
+
+    -- Warm bot cache hit records neither stage.
+    AI.best_pressure_tier(w.bot, tag, Ownership)
+    assert_eq(Ownership.stage("pressure suit facts").count, 1)
+    assert_eq(Ownership.stage("pressure scan").count, 2)
+
+    local stage_snapshot = Ownership.stage_lines()
+    local joined = table.concat(stage_snapshot, "\n")
+    assert_contains(joined, "pressure suit facts: worst 10.00 ms, 1 call, 10.0 ms in all")
+    assert_contains(joined, "pressure scan: worst 5.00 ms, 2 calls, 7.0 ms in all")
+
+    -- assignedsuits perf (and direct perf_pressure_gate) must not add to stage timers, and the 4th line runs with
+    -- facts already built (HasTag not called during its 5 timed runs).
+    HomeLocker.authoritative = true
+    local ticks = 0
+    HomeLocker.clock = function()
+        ticks = ticks + 1
+        return ticks * 0.001
+    end
+    Commands.console({ "perf" }, w.AS)
+    assert_list(Ownership.stage_lines(), stage_snapshot, "assignedsuits perf does not add to stage timers")
+    assert_false(Ownership.stages_paused, "stages_paused restored after perf")
+
+    facts_has_tag = 0
+    local gate_lines = AI.perf_pressure_gate(w.AS, HomeLocker.clock, 5)
+    assert_list(Ownership.stage_lines(), stage_snapshot, "direct perf_pressure_gate does not add to stage timers")
+    assert_false(Ownership.stages_paused, "stages_paused restored after direct perf_pressure_gate")
+    assert_eq(#gate_lines, 4, "perf_pressure_gate returns 4 lines")
+    assert_true(string.match(gate_lines[4],
+        "^Pressure gate, best%-tier scan %(shared suit facts warm, 5 calls%): [%d.]+ us$") ~= nil,
+        "4th line format: " .. tostring(gate_lines[4]))
+    -- 1 (locker warmup) + 6 (cold warmup + 5 cold runs) + 1 (warm-facts warmup) = 8; NOT 13.
+    assert_eq(facts_has_tag, 8, "warm-facts timing runs reuse built facts instead of rebuilding")
+    Ownership.deepdiving_index = real_index
+end)
+
+test("pressure gate: perf says when the best-tier scans stopped early", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    _G.Item.ItemList = { w.make_pg_suit("Locker Suit", nil, { container = w.locker }) }
+    Ownership.invalidate_suit_index()
+    local ticks = 0
+    local function clock()
+        ticks = ticks + 1
+        return ticks * 0.001
+    end
+    -- One pressure check a scan: 1 is the locker line's, 2 the cold line's warm-up, 3 to 7 its timed scans, 8 the warm
+    -- line's warm-up, 9 to 13 its timed scans.
+    local plain, marked = " us$", " us %(stopped early: depth%)$"
+    for _, c in ipairs({
+        { fails = function() return false end, ending = plain },
+        { fails = function() return true end, ending = marked },
+        { fails = function(n) return n == 2 or n == 8 end, ending = plain }, -- the warm-ups only
+        { fails = function(n) return n == 7 or n == 13 end, ending = marked }, -- the last timed scans only
+    }) do
+        w.set_calls(0)
+        w.set_rule(function() return not c.fails(w.calls()) end)
+        local lines = AI.perf_pressure_gate(w.AS, clock, 5)
+        assert_eq(#lines, 4)
+        assert_eq(w.calls(), 13)
+        assert_true(string.match(lines[2], " us$") ~= nil, "a cached answer is never marked: " .. lines[2])
+        assert_true(string.match(lines[3], "^Pressure gate, cold .*" .. c.ending) ~= nil, lines[3])
+        assert_true(string.match(lines[4], "^Pressure gate, best%-tier .*" .. c.ending) ~= nil, lines[4])
+    end
+end)
+
+test("pressure gate: perf restores the stage timers and counters when a timed scan raises", function()
+    local w = make_pressure_world({ suits = {}, world_items = {} })
+    _G.Item.ItemList = { w.make_pg_suit("Locker Suit", nil, { container = w.locker }) }
+    Ownership.invalidate_suit_index()
+    AI.gate_stats = { asked = 7, demoted = 5, depth = 3 }
+    local real_best = AI.best_pressure_tier
+    local calls, asked_at_error = 0, nil
+    AI.best_pressure_tier = function()
+        calls = calls + 1
+        -- The locker line asks 201 times (through the gate, which counts) and the cold line's warm-up once.
+        if calls > 202 then
+            asked_at_error = AI.gate_stats.asked
+            error("scan boom")
+        end
+        return nil, "depth"
+    end
+    local ok, err = pcall(AI.perf_pressure_gate, w.AS, function() return 0 end, 5)
+    AI.best_pressure_tier = real_best
+    assert_false(ok, "the error reaches the caller")
+    assert_contains(tostring(err), "scan boom")
+    assert_eq(asked_at_error, 208, "perf had moved the counters")
+    assert_false(Ownership.stages_paused, "stage timers count again")
+    assert_eq(AI.gate_stats.asked, 7)
+    assert_eq(AI.gate_stats.demoted, 5)
+    assert_eq(AI.gate_stats.depth, 3)
 end)
 
 test("deepdiving_index: built in one pass with suit_index, includes non-suit deepdiving, shares cache", function()
@@ -7674,10 +9852,10 @@ test("deepdiving_index: built in one pass with suit_index, includes non-suit dee
     Ownership.deepdiving_index()
     assert_eq(w.walks(), 1, "rebuilt on clock rollback")
 
-    -- Item count change rebuilds deepdiving_index immediately.
-    w.items[#w.items + 1] = make_item({ name = "Added DD", tags = "deepdiving", allowed_slots = { "InnerClothes" } })
+    -- A new item joins deepdiving_index at once, from item.created.
+    w.create(make_item({ name = "Added DD", tags = "deepdiving", allowed_slots = { "InnerClothes" } }), false)
     assert_contains(names_of(Ownership.deepdiving_index()), "Added DD")
-    assert_eq(w.walks(), 1, "rebuilt on count change")
+    assert_eq(w.walks(), 0, "added from the queue, no list read")
 
     -- keep_in_suit_index (via set_suit_owner on an unlisted suit) invalidates deepdiving_index too.
     local unlisted = home_suit("ModzUnlisted")
@@ -8174,7 +10352,7 @@ test("A5: away suits hold no home slot, tidy never moves them or station suits, 
     local station_stock = w.away_suit("Station Suit", nil, w.outpost, station_locker, station_locker)
     local away_in_station_locker = w.away_suit("Left Behind", "Avril", w.outpost, station_locker, station_locker)
 
-    -- Track GetRootInventoryOwner calls on suits without a token/owner: live_home_suits must not call away_reason.
+    -- Track GetRootInventoryOwner calls on suits without a token/owner: add_live_home_suit must not call away_reason.
     local spare_root_calls, untagged_root_calls = 0, 0
     local orig_spare_root = spare.GetRootInventoryOwner
     spare.GetRootInventoryOwner = function()
@@ -8199,7 +10377,7 @@ test("A5: away suits hold no home slot, tidy never moves them or station suits, 
     station_stock.Container = station_locker
     station_stock.ParentInventory = station_locker.OwnInventory
 
-    -- 1. Reservation (live_home_suits): locker_a is NOT reserved while away_suit is away.
+    -- 1. Reservation (add_live_home_suit): locker_a is NOT reserved while away_suit is away.
     local now = 10
     HomeLocker.clock = function() return now end
     _G.Item.ItemList = { away_suit, spare, untagged_owned }
@@ -8207,8 +10385,8 @@ test("A5: away suits hold no home slot, tidy never moves them or station suits, 
     local pt, _, values = find_ptable(bot, spare)
     before_fn(nil, pt)
     assert_nil(values.PreventExecution, "locker A is not reserved while its suit is away")
-    assert_eq(spare_root_calls, 0, "live_home_suits never calls away_reason on an untagged unassigned suit")
-    assert_eq(untagged_root_calls, 0, "live_home_suits never calls away_reason on a suit without a home token")
+    assert_eq(spare_root_calls, 0, "add_live_home_suit never calls away_reason on an untagged unassigned suit")
+    assert_eq(untagged_root_calls, 0, "add_live_home_suit never calls away_reason on a suit without a home token")
 
     -- 2. Put spare in locker A while away_suit is away: stow_worn_suit can also use locker A, tidy leaves spare alone.
     place(spare, locker_a)

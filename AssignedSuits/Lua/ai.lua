@@ -40,6 +40,7 @@ AI._in_take_item = false
 AI._in_pressure_scan = false
 AI.diving_gear_type = nil
 local pressure_tier_cache = {}
+local pressure_suit_facts = nil
 local PRESSURE_GATE_ERROR_STATUS = "OFF: disabled after an error; other mods use their own suit choice"
 
 local function get_ownership()
@@ -63,16 +64,15 @@ function AI.is_bot(character)
     return true
 end
 
+local function get_owner_tier(owner, bot_name, ownership)
+    if owner == nil then return "unassigned" end
+    if ownership.same_owner(owner, bot_name) then return "own" end
+    return "other"
+end
+
 function AI.classify_suit(item, bot_name, ownership)
     ownership = ownership or get_ownership()
-    local owner = ownership.get_suit_owner(item)
-    if owner == nil then
-        return "unassigned"
-    end
-    if ownership.same_owner(owner, bot_name) then
-        return "own"
-    end
-    return "other"
+    return get_owner_tier(ownership.get_suit_owner(item), bot_name, ownership)
 end
 
 -- Pure tier rules ------------------------------------------------------------------------------------
@@ -112,6 +112,22 @@ local function is_held_by_other(item, bot_id)
     end) == true
 end
 
+-- The deepdiving items on `sub` and the crew subs docked to it: what sub.GetItems(true) holds of them, by the same test
+-- (Submarine.GetEntities), without copying every item of the sub into a Lua table (10 to 40 ms on a big one).
+function AI.deepdiving_on_sub(sub, ownership)
+    local out, n = {}, 0
+    if sub == nil then return out end -- a bot outside: no suit counts, and vanilla's search runs as it is
+    local list = ownership.deepdiving_index()
+    for i = 1, list.n do
+        local item = list[i]
+        if item.Removed ~= true and sub.IsEntityFoundOnThisSub(item, true) == true then
+            n = n + 1
+            out[n] = item
+        end
+    end
+    return out
+end
+
 -- Which tiers have at least one suit the bot could use: not removed, not broken, not held by someone else.
 -- HasTag("deepdiving") is a cheap prefilter: vanilla's suit search looks for that tag (Tags.HeavyDivingGear), so an
 -- item without it is never found. LuaCs converts the string to an Identifier. If the read fails, the tag scan decides.
@@ -134,7 +150,7 @@ function AI.scan_available(items, bot, ownership)
     return available
 end
 
--- Starts (or keeps) the state for this bot's search. items is the sub's item list, the one vanilla searches.
+-- Starts (or keeps) the state for this bot's search. items holds the sub's deepdiving items (deepdiving_on_sub).
 -- A pass that starts over (currentSearchIndex 0) forgets the previous pass's rejections.
 function AI.begin_search(objective, bot, items, ownership)
     local id = bot.ID
@@ -227,6 +243,7 @@ function AI.clear_state()
     AI.state = {}
     AI.skipped = {} -- per bot ID: the last search that didn't qualify
     pressure_tier_cache = {}
+    pressure_suit_facts = nil
     AI.gate_stats = { asked = 0, demoted = 0, depth = 0 }
     AI._in_find_target = false
     AI._in_take_item = false
@@ -235,6 +252,7 @@ end
 
 function AI.clear_pressure_cache()
     pressure_tier_cache = {}
+    pressure_suit_facts = nil
 end
 
 -- True when `item` is worn, carried, or inside something a character carries. Non-raising on Item and Character
@@ -246,18 +264,26 @@ local function is_in_character_inventory(item)
     return LuaUserData.IsTargetType(owner, "Barotrauma.Character") == true
 end
 
+local function read_prefab_id(prefab)
+    if prefab == nil then return nil end
+    local id = try_call(function() return prefab.Identifier end)
+    if id == nil then return nil end
+    local str = try_call(tostring, id)
+    if str == nil or str == "" then return nil end
+    return str
+end
+
 -- Mirrors Crew Initiative's DivingSuits.IsDisposable: broken or disposable suits are excluded from candidates.
-local function is_disposable_suit(item)
-    local id = try_call(function() return item.Prefab and item.Prefab.Identifier end)
-    if id ~= nil then
-        local low = string.lower(tostring(id))
+local function is_disposable_suit(item, prefab, prefab_id)
+    if prefab_id ~= nil then
+        local low = string.lower(prefab_id)
         if string.find(low, "brokendivingsuit", 1, true) ~= nil
             or string.find(low, "disposable", 1, true) ~= nil
         then
             return true
         end
     end
-    local prefab_name = try_call(function() return item.Prefab and item.Prefab.Name end)
+    local prefab_name = prefab ~= nil and try_call(function() return prefab.Name end) or nil
     if prefab_name ~= nil and string.find(string.lower(tostring(prefab_name)), "disposable", 1, true) ~= nil then
         return true
     end
@@ -321,11 +347,91 @@ end
 
 -- Whether another mod's picker could take a suit from suit_sub: the bot's submarine, MainSub, or a crew-team
 -- submarine that is not an outpost, such as a docked drone (Crew Initiative, SecurityGear.GetCandidateItems). A team
--- or outpost flag that cannot be read counts as yes.
-local function in_safety_sub(suit_sub, sub, main_sub)
+-- or outpost flag that cannot be read counts as yes. Remembered per distinct submarine for one scan (compared with ==
+-- in a short list, never as table keys).
+local function is_in_safety_sub(suit_sub, sub, main_sub, subs, results)
     if suit_sub == sub or suit_sub == main_sub then return true end
+    for i = 1, #subs do
+        if subs[i] == suit_sub then return results[i] end
+    end
     local ok, hit = pcall(is_crew_sub, suit_sub)
-    return not ok or hit == true
+    local ans = not ok or hit == true
+    local n = #subs + 1
+    subs[n] = suit_sub
+    results[n] = ans
+    return ans
+end
+
+local function is_cache_fresh(at, now)
+    return now >= at and now - at < AI.PRESSURE_CACHE_SECONDS
+end
+
+-- The shared facts hold one entry per listed suit, and the first scan of any bot that reaches a step below reads it for
+-- all of them. A step stores what it read only once every read has worked, so after an error the next scan reads it
+-- again, and a suit no scan reaches is never read.
+
+-- Step 1: the suit's submarine, or false when it was removed or is on none.
+local function get_entry_sub(entry)
+    if entry.sub == nil then
+        local suit_sub = entry.suit.Submarine
+        local removed = entry.suit.Removed == true
+        entry.sub = not removed and suit_sub ~= nil and suit_sub or false
+    end
+    return entry.sub
+end
+
+-- Step 2 (is_entry_usable): false for a suit no scan counts (ignored, disposable or held), otherwise its pressure
+-- rating and the key its pressure check is remembered by.
+local function read_suit_details(entry)
+    local suit = entry.suit
+    if suit.OrderedToBeIgnored == true or suit.HasTag("ignorebyai") == true then return false end
+    local prefab = try_call(function() return suit.Prefab end)
+    local prefab_id = read_prefab_id(prefab)
+    if is_disposable_suit(suit, prefab, prefab_id) or is_in_character_inventory(suit) then return false end
+    local rating = read_pressure_protection(suit)
+    local dedupe_key = nil
+    if prefab_id ~= nil and rating ~= nil then
+        dedupe_key = string.lower(prefab_id) .. "|" .. tostring(rating)
+    end
+    entry.rating = rating
+    entry.dedupe_key = dedupe_key
+    return true
+end
+
+local function is_entry_usable(entry)
+    if entry.usable == nil then entry.usable = read_suit_details(entry) end
+    return entry.usable
+end
+
+-- Step 3, for a suit on the bot's submarine or MainSub that holds the depth: whether it can count for a tier, and if so
+-- its owner.
+local function is_entry_tier_eligible(entry, ownership)
+    if entry.tier_eligible == nil then
+        local suit = entry.suit
+        local eligible = (tonumber(suit.ConditionPercentage) or 0) > 10 and ownership.is_diving_suit(suit)
+        local owner = nil
+        if eligible then owner = ownership.get_suit_owner(suit) end
+        entry.owner = owner
+        entry.tier_eligible = eligible
+    end
+    return entry.tier_eligible
+end
+
+-- The suits every bot scan shares, listed from deepdiving_index() at most once per PRESSURE_CACHE_SECONDS without
+-- reading them. A change to a suit that was already read reaches the scans when the list is next built.
+local function build_pressure_suit_facts(ownership, now)
+    local list = ownership.deepdiving_index()
+    local entries = {}
+    for i, suit in ipairs(list) do entries[i] = { suit = suit } end
+    local done = ownership.clock()
+    ownership.stage_add("pressure suit facts", done - now)
+    local facts = {
+        at = now,
+        entries = entries,
+    }
+    pressure_suit_facts = facts
+    pressure_tier_cache = {}
+    return facts, done
 end
 
 -- Best tier ("own", "unassigned", "other", or nil) among tier-set suits on the bot's submarine or MainSub, gated by
@@ -333,14 +439,22 @@ end
 -- or another crew-team submarine, that is not ignored and not disposable (no Crew Initiative picker takes an ignored
 -- or disposable suit, and it stocks lockers with disposable ones). Returns nil, "depth" if any safety-set item fails
 -- the game's pressure check or the headroom margin (or has unreadable depth/rating), or nil, "none" when the tier set
--- is empty. Cached per bot ID for PRESSURE_CACHE_SECONDS on Ownership.clock().
+-- is empty. Cached per bot ID for PRESSURE_CACHE_SECONDS on Ownership.clock(), over shared suit facts: a suit
+-- whose details an earlier scan read is not read again, only passed to the game's pressure check (once per distinct
+-- prefab and rating a scan). The scan stops at the first suit that fails, leaving the ones after it unread.
 function AI.best_pressure_tier(character, tag, ownership)
     ownership = ownership or get_ownership()
     local bot_id = character.ID
     local now = ownership.clock()
+    local facts = pressure_suit_facts
+    if facts ~= nil and not is_cache_fresh(facts.at, now) then
+        pressure_suit_facts = nil
+        pressure_tier_cache = {}
+        facts = nil
+    end
     if bot_id ~= nil then
         local cached = pressure_tier_cache[bot_id]
-        if cached ~= nil and now >= cached.at and now - cached.at < AI.PRESSURE_CACHE_SECONDS then
+        if cached ~= nil and is_cache_fresh(cached.at, now) and cached.facts == facts then
             return cached.tier, cached.reason
         end
     end
@@ -351,37 +465,41 @@ function AI.best_pressure_tier(character, tag, ownership)
     local sub = character.Submarine or main_sub
     local bot_name = sub ~= nil and ownership.character_name(character) or nil
     if bot_name ~= nil then
+        local scan_start = now
+        if facts == nil then
+            facts, scan_start = build_pressure_suit_facts(ownership, now)
+        end
         local depth_read = false
         local depth = nil
-        for _, suit in ipairs(ownership.deepdiving_index()) do
-            local suit_sub = suit.Submarine
-            if suit.Removed ~= true
-                and suit_sub ~= nil and in_safety_sub(suit_sub, sub, main_sub)
-                and suit.OrderedToBeIgnored ~= true
-                and suit.HasTag("ignorebyai") ~= true
-                and not is_disposable_suit(suit)
-                and not is_in_character_inventory(suit)
+        local checked_subs = {}
+        local checked_sub_ans = {}
+        local checked_keys = {}
+        for _, entry in ipairs(facts.entries) do
+            local suit_sub = get_entry_sub(entry)
+            if suit_sub and is_in_safety_sub(suit_sub, sub, main_sub, checked_subs, checked_sub_ans)
+                and is_entry_usable(entry)
             then
-                if not is_pressure_suitable(suit, tag, character) then
-                    best = nil
-                    reason = "depth"
-                    break
+                local key = entry.dedupe_key
+                if key == nil or not checked_keys[key] then
+                    if not is_pressure_suitable(entry.suit, tag, character) then
+                        best = nil
+                        reason = "depth"
+                        break
+                    end
+                    if key ~= nil then checked_keys[key] = true end
                 end
                 if not depth_read then
                     depth_read = true
                     depth = read_character_depth(character)
                 end
-                local rating = depth ~= nil and read_pressure_protection(suit) or nil
+                local rating = entry.rating
                 if depth == nil or rating == nil or rating < depth + 500 + AI.PRESSURE_HEADROOM then
                     best = nil
                     reason = "depth"
                     break
                 end
-                if (suit_sub == sub or suit_sub == main_sub)
-                    and (tonumber(suit.ConditionPercentage) or 0) > 10
-                    and ownership.is_diving_suit(suit)
-                then
-                    local tier = AI.classify_suit(suit, bot_name, ownership)
+                if (suit_sub == sub or suit_sub == main_sub) and is_entry_tier_eligible(entry, ownership) then
+                    local tier = get_owner_tier(entry.owner, bot_name, ownership)
                     local rank = TIER_RANK[tier] or 0
                     if rank > best_rank then
                         best = tier
@@ -391,9 +509,15 @@ function AI.best_pressure_tier(character, tag, ownership)
                 end
             end
         end
+        ownership.stage_add("pressure scan", ownership.clock() - scan_start)
     end
     if bot_id ~= nil then
-        pressure_tier_cache[bot_id] = { tier = best, reason = reason, at = now }
+        pressure_tier_cache[bot_id] = {
+            tier = best,
+            reason = reason,
+            at = now,
+            facts = facts,
+        }
     end
     return best, reason
 end
@@ -401,6 +525,7 @@ end
 local function disable_pressure_gate(AS, context, err)
     AI.pressure_gate_disabled = true
     pressure_tier_cache = {}
+    pressure_suit_facts = nil
     if AS ~= nil then
         if AS.patches ~= nil then
             AS.patches["PressureGate"] = PRESSURE_GATE_ERROR_STATUS
@@ -458,7 +583,10 @@ local function make_pressure_gate(AS)
 end
 
 -- `assignedsuits perf` lines for the pressure gate: microseconds per call for (a) a worn suit,
--- (b) a locker suit with a warm cache, and (c) one cold best-tier scan, on the real objects in the round.
+-- (b) a locker suit with a warm cache, (c) one cold best-tier scan (lists the suits and reads their details), and
+-- (d) one best-tier scan with the shared suit facts already read, on the real objects in the round. A time from (c) or
+-- (d) that is not a full scan's, because the scan stopped at a suit that fails at this depth, says so.
+-- Its own runs are not counted in the stage timers.
 function AI.perf_pressure_gate(AS, clock_fn, runs)
     local own = (AS ~= nil and AS.Ownership) or get_ownership()
     clock_fn = clock_fn or own.clock
@@ -471,118 +599,140 @@ function AI.perf_pressure_gate(AS, clock_fn, runs)
         return { "Pressure gate: off in config." }
     end
 
-    local bot = nil
-    local chars = try_call(function() return _G.Character and _G.Character.CharacterList or nil end)
-    local team = own.local_team()
-    for _, ch in ipairs(own.to_array(chars)) do
-        if own.on_crew_team(ch, team) and AI.is_bot(ch) then
-            bot = ch
-            break
-        end
-    end
-    if bot == nil then
-        return { "Pressure gate: no crew bot to time with." }
-    end
-
-    local ok_suits, suit_list = pcall(own.suit_index)
-    if not ok_suits then
-        return { "Pressure gate: suit list unavailable: " .. tostring(suit_list) }
-    end
-
-    local worn_suit, locker_suit, lookup_err = nil, nil, nil
-    for _, suit in ipairs(suit_list or {}) do
-        if try_call(function() return suit.Removed end) ~= true then
-            local ok_held, held = pcall(is_in_character_inventory, suit)
-            if ok_held and held then
-                if worn_suit == nil then worn_suit = suit end
-            elseif ok_held then
-                if locker_suit == nil or (suit.Container ~= nil and locker_suit.Container == nil) then
-                    locker_suit = suit
-                end
-            elseif lookup_err == nil then
-                lookup_err = held
-            end
-        end
-    end
-
-    if worn_suit == nil and locker_suit == nil then
-        if lookup_err ~= nil then
-            return { "Pressure gate: suit lookup failed: " .. tostring(lookup_err) }
-        end
-        return { "Pressure gate: no suits to time." }
-    end
-
-    local tag = "deepdiving"
-    if _G.Identifier ~= nil then
-        local ok_id, id = pcall(_G.Identifier, "deepdiving")
-        if ok_id and id ~= nil then tag = id end
-    end
-
     local saved_stats = {
         asked = AI.gate_stats.asked,
         demoted = AI.gate_stats.demoted,
         depth = AI.gate_stats.depth,
     }
-    local gate = make_pressure_gate(AS)
-    local lines = {}
-    local function time_us(label, n, warmup_fn, fn)
-        if AI.pressure_gate_disabled then
-            lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
-            return
+    local paused = own.stages_paused
+    own.stages_paused = true
+    local ok_perf, perf_result = pcall(function()
+        local bot = nil
+        local chars = try_call(function() return _G.Character and _G.Character.CharacterList or nil end)
+        local team = own.local_team()
+        for _, ch in ipairs(own.to_array(chars)) do
+            if own.on_crew_team(ch, team) and AI.is_bot(ch) then
+                bot = ch
+                break
+            end
         end
-        local ok, err = pcall(warmup_fn)
-        if not ok then
-            lines[#lines + 1] = label .. ": failed: " .. tostring(err)
-            return
+        if bot == nil then
+            return { "Pressure gate: no crew bot to time with." }
         end
-        if AI.pressure_gate_disabled then
-            lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
-            return
+
+        local ok_suits, suit_list = pcall(own.suit_index)
+        if not ok_suits then
+            return { "Pressure gate: suit list unavailable: " .. tostring(suit_list) }
         end
-        local start = clock_fn()
-        for _ = 1, n do
-            fn()
+
+        local worn_suit, locker_suit, lookup_err = nil, nil, nil
+        for _, suit in ipairs(suit_list or {}) do
+            if try_call(function() return suit.Removed end) ~= true then
+                local ok_held, held = pcall(is_in_character_inventory, suit)
+                if ok_held and held then
+                    if worn_suit == nil then worn_suit = suit end
+                elseif ok_held then
+                    if locker_suit == nil or (suit.Container ~= nil and locker_suit.Container == nil) then
+                        locker_suit = suit
+                    end
+                elseif lookup_err == nil then
+                    lookup_err = held
+                end
+            end
+        end
+
+        if worn_suit == nil and locker_suit == nil then
+            if lookup_err ~= nil then
+                return { "Pressure gate: suit lookup failed: " .. tostring(lookup_err) }
+            end
+            return { "Pressure gate: no suits to time." }
+        end
+
+        local tag = "deepdiving"
+        if _G.Identifier ~= nil then
+            local ok_id, id = pcall(_G.Identifier, "deepdiving")
+            if ok_id and id ~= nil then tag = id end
+        end
+
+        local gate = make_pressure_gate(AS)
+        local lines = {}
+        local function time_us(label, n, warmup_fn, fn)
             if AI.pressure_gate_disabled then
                 lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
                 return
             end
+            local ok, result = pcall(warmup_fn)
+            if not ok then
+                lines[#lines + 1] = label .. ": failed: " .. tostring(result)
+                return
+            end
+            if AI.pressure_gate_disabled then
+                lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
+                return
+            end
+            local start = clock_fn()
+            for _ = 1, n do
+                result = fn()
+                if AI.pressure_gate_disabled then
+                    lines[#lines + 1] = label .. ": failed: the gate turned itself off (see the log)"
+                    return
+                end
+            end
+            local per_call = (clock_fn() - start) * 1000000 / n
+            -- `result` is the last timed call's: a best-tier scan returns its reason, the other lines nothing.
+            local note = result == "depth" and " (stopped early: depth)" or ""
+            lines[#lines + 1] = string.format("%s: %.1f us%s", label, per_call, note)
         end
-        lines[#lines + 1] = string.format("%s: %.1f us", label, (clock_fn() - start) * 1000000 / n)
-    end
 
-    local worn_label = "Pressure gate, worn suit (every frame per suited bot, 1000 calls)"
-    if worn_suit ~= nil then
-        local ptable = { item = worn_suit, tag = tag, character = bot, OriginalReturnValue = true }
-        time_us(worn_label, 1000,
-            function() pressure_gate_body(ptable, AS) end,
-            function() gate(nil, ptable) end)
-    else
-        lines[#lines + 1] = worn_label .. ": no suits to time."
-    end
+        local worn_label = "Pressure gate, worn suit (every frame per suited bot, 1000 calls)"
+        if worn_suit ~= nil then
+            local ptable = { item = worn_suit, tag = tag, character = bot, OriginalReturnValue = true }
+            time_us(worn_label, 1000,
+                function() pressure_gate_body(ptable, AS) end,
+                function() gate(nil, ptable) end)
+        else
+            lines[#lines + 1] = worn_label .. ": no suits to time."
+        end
 
-    local locker_label = "Pressure gate, locker suit (warm cache, 200 calls)"
-    if locker_suit ~= nil then
-        local ptable = { item = locker_suit, tag = tag, character = bot, OriginalReturnValue = true }
+        local locker_label = "Pressure gate, locker suit (warm cache, 200 calls)"
+        if locker_suit ~= nil then
+            local ptable = { item = locker_suit, tag = tag, character = bot, OriginalReturnValue = true }
+            AI.clear_pressure_cache()
+            time_us(locker_label, 200,
+                function() pressure_gate_body(ptable, AS) end,
+                function() gate(nil, ptable) end)
+        else
+            lines[#lines + 1] = locker_label .. ": no suits to time."
+        end
+
+        local function cold_scan()
+            AI.clear_pressure_cache()
+            local _, reason = AI.best_pressure_tier(bot, tag, own)
+            return reason
+        end
+        local run_word = runs == 1 and " call)" or " calls)"
+        local cold_label = "Pressure gate, cold best-tier scan (builds the shared suit facts, at most once a second "
+            .. "for all bots, "
+            .. runs .. run_word
+        time_us(cold_label, runs, cold_scan, cold_scan)
+
+        local function warm_facts_scan()
+            pressure_tier_cache = {}
+            local _, reason = AI.best_pressure_tier(bot, tag, own)
+            return reason
+        end
+        local warm_label = "Pressure gate, best-tier scan (shared suit facts warm, " .. runs .. run_word
+        time_us(warm_label, runs, cold_scan, warm_facts_scan)
+
         AI.clear_pressure_cache()
-        time_us(locker_label, 200,
-            function() pressure_gate_body(ptable, AS) end,
-            function() gate(nil, ptable) end)
-    else
-        lines[#lines + 1] = locker_label .. ": no suits to time."
-    end
-
-    local function cold_scan()
-        AI.clear_pressure_cache()
-        AI.best_pressure_tier(bot, tag, own)
-    end
-    local cold_label = "Pressure gate, cold best-tier scan (at most once a second per bot, "
-        .. runs .. (runs == 1 and " call)" or " calls)")
-    time_us(cold_label, runs, cold_scan, cold_scan)
-    AI.clear_pressure_cache()
+        return lines
+    end)
+    own.stages_paused = paused
     AI.gate_stats.asked = saved_stats.asked
     AI.gate_stats.demoted = saved_stats.demoted
     AI.gate_stats.depth = saved_stats.depth
-    return lines
+    if not ok_perf then error(perf_result, 0) end
+    return perf_result
 end
 
 local AI_PATCHES = { "FindTargetItemBefore", "CheckItem", "HandlePotentialItems" }
@@ -738,7 +888,7 @@ function AI.install(AS, authoritative)
             -- Collect every match into itemCandidates, so vanilla's HandlePotentialItems drops unreachable ones.
             instance.EvaluateAllItems = true
         end
-        AI.begin_search(instance, bot, bot.Submarine.GetItems(true), AS.Ownership)
+        AI.begin_search(instance, bot, AI.deepdiving_on_sub(bot.Submarine, AS.Ownership), AS.Ownership)
     end
 
     local searching = patch("FindTargetItemBefore", "FindTargetItem", nil, function(instance)
@@ -829,6 +979,9 @@ function AI.install(AS, authoritative)
     end
 
     Hook.Add("roundEnd", "AssignedSuits.AIRoundEnd", AI.clear_state)
+    -- Bots may still ask after roundEnd, which builds facts that hold the old round's suits and submarines, so they are
+    -- dropped here too.
+    Hook.Add("roundStart", "AssignedSuits.AIRoundStart", AI.clear_pressure_cache)
 end
 
 return AI
