@@ -6,7 +6,7 @@ The in-game steps for Barotrauma 1.15.38.1. One package:
 |---|---|---|---|
 | `Assigned Suits` | `AssignedSuits` | `description.bbcode` | `preview.png` (drawn by `tools/make_preview.py`) |
 
-`modversion` is 1.0.1. UI names in quotes are the game's English texts, cited as `EnglishVanilla.xml:<line>`
+`modversion` is 1.0.2. UI names in quotes are the game's English texts, cited as `EnglishVanilla.xml:<line>`
 (in `<Barotrauma>/Content/Texts/English/`). Names marked *(Steam)* are Steam's own web pages, not game texts.
 
 ## Before you start
@@ -46,8 +46,8 @@ The in-game steps for Barotrauma 1.15.38.1. One package:
 | "Preview Image", "Browse..." | `EnglishVanilla.xml:205-206` | `docs/workshop/preview.png` |
 | "Title" | `EnglishVanilla.xml:201` | Leave it: `Assigned Suits` |
 | "Description" | `EnglishVanilla.xml:202` | Paste all of `docs/workshop/description.bbcode` |
-| "Mod version" | `EnglishVanilla.xml:283` | Check it reads `1.0.1`, the filelist's `modversion` |
-| "Change note" | `EnglishVanilla.xml:211` | `1.0.1: bots sent out by Crew Initiative orders now follow suit ownership too (own suit, then an unassigned one, then another crew member's), while every usable suit aboard holds the pressure; new setting rankForOtherMods. Suits not aboard (worn by a station resident, left at a station or wreck, or loose outside) are now listed separately as not aboard and no longer hold a home locker slot, while keeping their owner and home for when they return (once you leave the station they are not loaded and appear in neither list). Station residents no longer take your assigned suits (new setting protectFromResidents). For Barotrauma 1.15.38.1.` |
+| "Mod version" | `EnglishVanilla.xml:283` | Check it reads `1.0.2`, the filelist's `modversion` |
+| "Change note" | `EnglishVanilla.xml:211` | `1.0.2: Performance update. Removed the hitches while bots put things away or look for a diving suit. Which suits and lockers they pick is the same as before.` |
 | "Tags" | `EnglishVanilla.xml:9471-9472` | "Gameplay mechanics", "QOL" |
 | "Visibility" | `EnglishVanilla.xml:259`, `263` | "Hidden" |
 
@@ -73,7 +73,7 @@ make the game publish a new Workshop item instead of updating this one.
 2. The game installs the Workshop copy right after the publish, so it should already be listed. Subscribe to the
    Hidden item on Steam only if it is missing (the owner can see Hidden items).
 3. Enable it with Lua For Barotrauma, start a round and open the console (F3): the line
-   `[AssignedSuits] loaded (v1.0.1, singleplayer)` appears and no red line mentions `AssignedSuits`. Run
+   `[AssignedSuits] loaded (v1.0.2, singleplayer)` appears and no red line mentions `AssignedSuits`. Run
    `assignedsuits`: no patch shows `OFF` or `FAILED`. Press F7 on a suit and F8 once each way.
 4. Disable the Workshop copy and enable the LocalMods copy again for development.
 
@@ -104,4 +104,4 @@ under "Published" (`EnglishVanilla.xml:284`), "Visibility" "Public" (`EnglishVan
 
 | Package | `steamworkshopid` |
 |---|---|
-| Assigned Suits | (not published yet) |
+| Assigned Suits | 3855798324 |
