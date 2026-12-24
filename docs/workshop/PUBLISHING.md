@@ -47,7 +47,7 @@ The in-game steps for Barotrauma 1.15.38.1. One package:
 | "Title" | `EnglishVanilla.xml:201` | Leave it: `Assigned Suits` |
 | "Description" | `EnglishVanilla.xml:202` | Paste all of `docs/workshop/description.bbcode` |
 | "Mod version" | `EnglishVanilla.xml:283` | Check it reads `1.0.2`, the filelist's `modversion` |
-| "Change note" | `EnglishVanilla.xml:211` | `1.0.2: Performance update. Removed the short hitches (about 10 to 30 ms) that came every second or so while bots put things away on a big sub or at a busy outpost, and the longer freeze that came back every five minutes. Bots looking for a diving suit, or putting one away while a home locker is kept free, no longer cause a hitch either. Which suit, locker or container a bot picks is the same as before. On a big sub a bot may take a moment longer to start putting something away. assignedsuits perf now shows how long each part of the mod takes. For Barotrauma 1.15.41.0.` |
+| "Change note" | `EnglishVanilla.xml:211` | `1.0.2: Performance update. Removed the hitches while bots put things away or look for a diving suit. Which suits and lockers they pick is the same as before.` |
 | "Tags" | `EnglishVanilla.xml:9471-9472` | "Gameplay mechanics", "QOL" |
 | "Visibility" | `EnglishVanilla.xml:259`, `263` | "Hidden" |
 
