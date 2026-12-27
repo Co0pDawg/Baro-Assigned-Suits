@@ -66,3 +66,5 @@ Changed a key in `AssignedSuits.json` with an earlier build? That key is not car
 ## For developers
 
 The test, lint and XML check commands are in [docs/development.md](docs/development.md). Run the tests with `lua tests/run_tests.lua` (or `pwsh -NoProfile -File tools/run_moonsharp.ps1` for MoonSharp) and lint with `luacheck --config tests/.luacheckrc AssignedSuits/Lua tests/run_tests.lua`. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+<sub>🤖 Generated with [Claude Code](https://claude.com/claude-code), built with [Orc-istration](https://github.com/Co0pDawg/Orc-istration) 🧌 in [Orca ADE](https://github.com/stablyai/orca) 🐋</sub>
